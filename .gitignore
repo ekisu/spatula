@@ -1,0 +1,7 @@
+/.devenv/
+/.direnv/
+/.opencode/opencode.jsonc
+/target/
+result
+/.envrc
+/AGENTS.local.md

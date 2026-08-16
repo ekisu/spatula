@@ -1,0 +1,30 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "allow" }
+  ],
+  "mcp": {
+    "egui": {
+      "type": "local",
+      "command": ["egui-mcp"],
+      "enabled": true,
+      "environment": {
+        "EGUI_MCP_LOG": "egui_mcp=info,warn"
+      }
+    },
+    "likec4": {
+      "type": "local",
+      "command": ["npx", "-y", "@likec4/mcp"],
+      "enabled": true,
+      "environment": {
+        "LIKEC4_WORKSPACE": "./docs/likec4"
+      }
+    }
+  },
+  "references": {
+    "dioxus": {
+      "repository": "DioxusLabs/dioxus",
+      "description": "Upstream Dioxus framework and examples. This project currently targets the pinned 0.8 alpha release, so verify APIs against that release before implementation."
+    }
+  }
+}

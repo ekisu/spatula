@@ -1,0 +1,52 @@
+// Spatula TFT Launcher — LikeC4 specification.
+// Declares the vocabulary used by model.c4, deployment.c4, and views/*.c4.
+
+specification {
+  element system {
+    notation "System"
+    style { shape rectangle }
+  }
+
+  element container {
+    notation "Container"
+    style { shape component }
+  }
+
+  element component {
+    notation "Component"
+    style { shape component }
+  }
+
+  element actor {
+    notation "Actor"
+    style { shape person }
+  }
+
+  // Custom relationship kinds. The default kind `uses` is used for the
+  // remaining edges and needs no declaration.
+  relationship launches
+  relationship authenticates
+  relationship downloads
+  relationship manages
+  relationship readsWrites
+
+  deploymentNode environment {
+    notation "Environment"
+  }
+
+  deploymentNode node {
+    notation "Deployment Node"
+    style { shape rectangle }
+  }
+
+  tag trusted
+  tag ui
+  tag ops
+  tag state
+  tag use-case
+  tag internal
+
+  color danger #E5484D
+  color warning #F76B15
+  color success #46A758
+}

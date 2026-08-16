@@ -1,0 +1,167 @@
+# Spatula Context
+
+This file is the domain reference for anyone (human or agent) working in this
+repository. `AGENTS.md` is the operational manual - commands, test
+environment, and safety rules. `CONTEXT.md` is the vocabulary and the "why":
+what the pieces are called, what they mean, and which invariants a change must
+not break. Read `AGENTS.md` first, then use this file to decode terms and find
+the right doc or module.
+
+The authoritative screen/design reference is the Penpot file `Spatula`; the
+authoritative code-architecture map is `docs/STRUCTURE.md`; the updater
+mechanics are in `docs/updater-internals.md`.
+
+## Product in one paragraph
+
+Spatula is a Rust desktop launcher (eframe/egui, cross-platform Windows+Linux,
+Linux-first) for the standalone Teamfight Tactics PBE client. It owns
+everything up to TFTClient's frontend: a launcher-managed installation chosen
+from a pinned root, install/update/verify/repair of a trusted release, embedded
+browser login, and supervised launch of the client. Once the client frontend is
+ready, TFTClient owns all later behavior. It deliberately does not emulate Riot
+Client Services or LeagueClient, and does not touch parties, matchmaking,
+social features, or gameplay.
+
+## Managed data layout
+
+Everything launcher-owned derives from one data root
+(`SPATULA_DATA_ROOT` / preferences):
+
+```text
+installs/pbe               the managed TFT install (one active generation)
+cache/                     transient bundle work set (deleted after a successful reconcile)
+verification.sqlite3       the updater verification cache (data root, persistent)
+client/{persistence,integration,sessions}  client-owned runtime data
+auth-profile              the embedded-login browser profile (session-cookie presence decides login-window visibility)
+wine/{runtime,prefix,.runtime-state.json}  managed Wine runtime + prefix (Linux)
+```
+
+## Glossary
+
+Terms are ordered to read as a story. Terms marked *see also* are defined in
+this glossary.
+
+- **Data root** - the single absolute directory all launcher-owned state lives
+  under. Changing it swaps the whole runtime without moving anything.
+- **Trusted target** - the validated result of selecting files out of an
+  authenticated manifest for one locale/component set. The updater's source of
+  truth for "what should be on disk".
+- **RMAN** - the *Riot Manifest*. A zstd-compressed, RSA-SHA256-signed blob
+  describing bundles, chunks, flags, and files. It is authenticated before it
+  is decompressed.
+- **RBUN** - the *Riot Bundle*. A container file of concatenated compressed
+  chunks with a per-chunk metadata table and an `RBUN` footer. Validated
+  byte-for-byte, then chunks are decoded out of it.
+- **Chunk** - the unit of content. A chunk id *is* the first 8 bytes (LE) of
+  the BLAKE3 hash of its decompressed bytes, so chunks are content-addressed.
+  Verification compares the digest prefix to the id.
+- **Manifest id / release id** - `manifest_id` is the 16-hex id of the RMAN
+  manifest; the release must publish the same id. Identity pins in the install
+  state.
+- **Generation** - one immutable snapshot of the managed install. A new
+  generation is staged, verified, and promoted only when the previous one is
+  known good; the last good generation is retained until commit.
+- **Excluded paths** - `Engine/Saved`, `TFT/.sentry-native`, `TFT/Saved`.
+  User/runtime data inside the install that the updater copies between
+  generations instead of replacing. The list is pinned: a manifest or state
+  with a different list is untrusted.
+- **Install state** - `<root>/.tft-launcher-state.json`, the launcher-owned
+  record of what generation is installed, for which manifest, selection, and
+  file set. Its presence distinguishes an owned install from a foreign one.
+- **Verification cache** - `verification.sqlite3` at the data root, keyed by
+  (generation, manifest sha, path). Quick checks reuse an entry only when the
+  platform file identity/size/mtime still match; explicit verification and
+  staging/promotion always content-verify. It is a persistent performance
+  optimization, not a trust input.
+- **Bundle work set** - the RBUN blobs and byte-range partials under `cache/`,
+  kept only while a reconcile is in flight (so retries resume) and cleared
+  after a successful commit. Stale bundles are purged at the start of the next
+  mutating reconcile.
+- **Reconcile** - the single updater engine behind `Ensure`, `Repair`, and
+  `Update`: plan additions/replacements/removals, preflight disk, download
+  bundles, stage, verify, promote, verify again, commit.
+- **Journal / transaction** - the on-disk record of the reconcile's phase
+  (`Prepare` -> `Backup` -> `Promote` -> `Validate` -> `Commit` -> `Cleanup`).
+  A crash leaves a journal that recovery re-reads to finish or roll back. A
+  journal's presence also classifies an install as `Interrupted`.
+- **Verify before promote / verify before commit** - the staged generation is
+  content-verified before it replaces the root, and the now-active generation
+  is content-verified again (Deep) before the transaction commits.
+- **Downgrade refusal** - a target with a comparable, older release version
+  than the installed generation is refused as untrusted.
+- **One-use authorization code / PKCE verifier** - the Riot OAuth
+  authorization-code flow's secrets. Both are memory-only, never persisted,
+  consumed into launch settings, and dropped. Launch settings (which contain
+  the derived authorization key) are never logged.
+- **Authorization key** - `rso_auth.authorization-key`, the value the client
+  consumes at startup. Derived from the one-use code; redacted everywhere.
+- **Opaque browser profile** - the persistent, dedicated profile the embedded
+  login browser uses so Riot cookies can offer login reuse. It is
+  credential-bearing: launcher code deletes the whole profile
+  (`clear-sign-in-data`) and reads only the presence of the Riot session cookie
+  (`ssid`) to decide whether the login window must appear. Cookie contents are
+  never inspected, exported, copied, or migrated.
+- **Auto-login window suppression** - the login window starts hidden. A profile
+  holding a usable `ssid` session redirects the authorize navigation straight to
+  the callback and completes with no window; an absent session reveals the
+  window immediately, and a stale session reveals it when Riot renders a login
+  form (page-load completion). The reveal is event-driven, never timer-based.
+- **Bootstrap / shipping client** - the standalone client is split:
+  `TFTClient.exe` is a handoff *stub* that spawns
+  `TFTClient-Win64-Shipping.exe` (the real client, hosting the CEF frontend)
+  and exits. Supervision must treat a bootstrap exit *after* the shipping
+  process is observed as a normal handoff, not a failure (30 s grace before a
+  bootstrap that never produced a shipping client fails).
+- **Readiness signals** - the three signals that mean launch succeeded: the
+  shipping process is running, the log contains `"loginState":"Authorized"`,
+  and the log contains `Entering state [ETFTFrontendState::Home]`. Process
+  creation alone is never readiness.
+- **Trust stages** - the dependency chain every install must walk: pinned key
+  -> authenticated RMAN -> manifest metadata -> validated RBUN -> verified
+  chunks -> selected layout -> verified staged generation -> verified active
+  generation. See `docs/updater-internals.md`.
+- **steam-run / stub-ld** - on NixOS, Wine must run inside the `steam-run`
+  FHS sandbox. `steam-run` is a symlink into the Nix store, so presence checks
+  must follow symlinks (`Path::is_file`, not `symlink_metadata`). Without it,
+  Wine runs through the `stub-ld` loader and aborts.
+- **DXVK/VKD3D payload** - the graphics DLLs shipped inside the managed Wine
+  runtime (`share/dxvk` x64/x32 and `share/vkd3d-proton` x64). Prefix
+  provisioning installs them byte-verified into `system32`/`syswow64` and
+  repairs length-mismatched copies in place.
+- **`SPATULA_WINE_STDERR`** - development-only env var that redirects Wine
+  stderr to a named file instead of `/dev/null`; the validated-recipe default
+  discards it.
+
+## Updater pipeline at a glance
+
+Discovery (client config -> exactly-one release -> authenticated RMAN) ->
+selection (locale + components -> trusted target) -> plan (classify every file)
+-> preflight (space, volume) -> reconcile (download bundles, stage, verify,
+promote, verify, commit). Every network step is URL- and size-pinned and
+redirect-free for metadata; every path is validated; every boundary is an
+explicit trait so offline tests can replace it. Full mechanics:
+`docs/updater-internals.md`.
+
+## Command surface
+
+`--cli <ensure|verify|repair|update|run|launch|clear-sign-in-data>` is the
+headless entry point. `ensure` (alias `install`) reconciles to current,
+`verify` checks, `repair`/`update` change state, `run` reconciles then
+authorizes and launches, `launch` requires an already-current install,
+`clear-sign-in-data` deletes the login profile. `run` and `launch` retry once
+on authorization rejection.
+
+## Invariants a change must preserve
+
+- Fail closed on untrusted, ambiguous, or foreign state; never invent a "good"
+  outcome from a missing service.
+- Verify before promote; retain the last known-good generation until commit.
+- One-use authorization material and launch settings never reach logs,
+  persistence, diagnostics, or errors.
+- The browser profile stays isolated and user-scoped; whole-profile deletion is
+  the only mutation, and only the session-cookie presence check (for login-window
+  visibility) reads from it.
+- The active client tree is never patched in place.
+- Long-running work never blocks the UI; operations are explicit, cancellable,
+  bounded state machines.
+- Never log Wine command arguments (they can carry the authorization key).

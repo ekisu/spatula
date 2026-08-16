@@ -1,0 +1,128 @@
+# Spatula
+
+Spatula is a cross-platform (Windows + Linux) Rust desktop launcher using
+[egui](https://github.com/emilk/egui) through the
+[eframe](https://github.com/emilk/egui/tree/master/crates/eframe) framework for
+the standalone Teamfight Tactics PBE client. It owns the boundary before
+TFTClient's normal frontend: choosing a launcher-managed installation, checking
+its health, installing or repairing the current trusted release, completing
+interactive browser authentication, and opening TFTClient. After readiness,
+TFTClient owns all later behavior.
+
+Linux is the current development focus; Windows compatibility is kept in mind
+from the start so the product does not grow a Windows-only architecture. The
+validated behavior originated in the external `tft-launcher-experiments`
+reference. Its deterministic boundaries are implemented here; live acceptance
+requirements remain explicitly separate.
+
+## Runtime Configuration
+
+The desktop launcher normally loads strict, versioned preferences from the OS
+configuration directory (`$XDG_CONFIG_HOME/spatula/preferences.json`, with the
+usual home-directory fallback, or the Windows roaming application-data
+directory). Preferences contain only an absolute Unicode data root and locale.
+They never contain authorization material.
+
+All launcher-owned paths are derived from that one root:
+
+```text
+installs/pbe
+cache/verification.sqlite3
+client/{persistence,integration,sessions}
+auth-profile
+wine/{runtime,prefix,.runtime-state.json}
+```
+
+First run presents non-blocking storage onboarding. The selected root is checked
+for path safety, existing symlinks and file types, and write/rename/delete access
+before preferences are saved atomically. Changing the root later prepares a new
+runtime before saving and swaps to it without moving, inspecting, or deleting
+the old installation, browser profile, client data, or Wine prefix.
+
+Development and CLI environments can opt into an explicit read-only adapter:
+
+- `SPATULA_CONFIGURATION_SOURCE=environment`
+- `SPATULA_DATA_ROOT`
+- optional `SPATULA_LOCALE` (defaults to `en_US`)
+- optional `SPATULA_EVIDENCE_LOG`
+- Linux development only: optional `SPATULA_WINE_BINARY`
+
+Legacy independent managed, cache, profile, and prefix roots are not read. In
+environment mode Settings reports that configuration is externally controlled.
+Missing or partial explicit configuration fails closed instead of creating an
+empty operation service.
+
+The embedded Riot login runs in a dedicated subprocess with a persistent
+browser-owned profile. It does not substitute a system browser or a privileged
+loopback listener. The login window starts hidden and only appears when the user
+must authenticate: a profile that still holds a usable Riot session lets the
+authorization redirect complete automatically with no window at all, while a
+missing or no-longer-accepted session reveals the window for interactive login.
+The hidden auto-login path and the window-reveal path were validated live on the
+Linux test host; MFA and code-plus-PKCE consumption by TFTClient remain explicit
+live acceptance requirements.
+
+## Platform Strategy
+
+- **Linux (primary focus):** The app runs through the eframe/egui windowed
+  renderer on Linux today. Linux client compatibility (Wine prefix, DXVK/VKD3D,
+  browser authorization) is documented in
+  `docs/linux-wine-launch-findings.md`. The managed runtime core supports
+  bounded artifact download, SHA-256 verification, safe staged `tar.gz`
+  extraction, strict runtime state, and managed Wine path validation. An
+  external Wine binary remains a development-only override. Product runtime
+  acquisition uses the approved `teamfight-tactics-nix` GitHub latest-release
+  endpoint used by the historical launcher, with bounded metadata and checksum
+  parsing.
+- **Windows (target):** The launcher must run natively on Windows and manage the
+  native `TFTClient.exe` tree without relying on Linux-only primitives. Platform
+  differences are confined to small, explicit boundaries rather than scattered
+  conditionals.
+
+## Development
+
+Prerequisites: Nix with flakes enabled and [devenv](https://devenv.sh/).
+
+```bash
+devenv shell
+dev
+```
+
+Once the shell is entered, the named devenv scripts (`dev`, `check`, etc.) are
+on `PATH`. An opencode agent session already runs inside `devenv shell`, so it
+calls those scripts directly without re-entering the shell.
+
+Run the complete local quality gate with:
+
+```bash
+check
+```
+
+Rust follows the nightly channel resolved by devenv. eframe/egui is
+pinned to `0.35.0`; the app renders with the native eframe window rather than a
+system webview.
+
+Logs go to stderr. Set `RUST_LOG` to tune verbosity (default `info`);
+`RUST_LOG=debug` shows per-variable configuration resolution and operation phase
+transitions, e.g. `RUST_LOG=debug dev`. Log lines never include credentials or
+process arguments.
+
+## Product Boundaries
+
+Spatula owns install, update, verify, repair, browser-login handoff, process
+launch, startup supervision, and clear diagnostics. It does not emulate Riot
+Client Services or LeagueClient, and it does not own parties, matchmaking, ready
+checks, social features, game allocation, match startup, gameplay, or
+post-frontend automation.
+
+## Documentation
+
+- `CONTEXT.md` - domain vocabulary, glossary, and invariants.
+- `docs/STRUCTURE.md` - implemented boundaries and remaining live validation.
+- Penpot file [`Spatula`](https://design.penpot.app/), ID
+  `6f06cb60-262a-804c-8008-6b0ab3f27209` - authoritative screens and design
+  system, accessed through the configured Penpot MCP.
+- `docs/LAUNCHER_BEHAVIOR_PLAN.md` - launcher state and interaction semantics.
+- `docs/updater-internals.md` - updater/patcher mechanics and trust chain.
+- `docs/linux-wine-launch-findings.md` - Linux launch evidence and prefix recipe.
+- `docs/webview-auth-findings.md` - embedded callback-interception evidence.

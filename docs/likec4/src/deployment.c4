@@ -1,0 +1,33 @@
+// Spatula TFT Launcher — deployment topology.
+// Linux is the current development focus; Windows must keep working, so both
+// environments are modeled. On Linux the managed client runs under the
+// launcher-managed Wine runtime and prefix.
+
+deployment {
+  linux-desktop = environment "Linux Desktop" {
+    linux-host = node "Linux Host" {
+      spatula-linux = instanceOf spatula
+      linux-storage = instanceOf file-storage
+      wine-env = node "Wine Runtime + Prefix" {
+        description '''
+          Launcher-managed TFT-specific Wine build with byte-verified DXVK /
+          VKD3D payloads; all Wine commands come from this runtime, never the
+          host PATH.
+        '''
+        tft-on-linux = instanceOf tft-client
+      }
+    }
+
+    // Deployment-level relationship: on Linux the launcher provisions the Wine
+    // runtime (the client running under it is shown by nesting).
+    linux-host.spatula-linux -> linux-host.wine-env "provisions the managed Wine runtime + prefix"
+  }
+
+  windows-desktop = environment "Windows Desktop" {
+    windows-host = node "Windows Host" {
+      spatula-windows = instanceOf spatula
+      windows-storage = instanceOf file-storage
+      tft-on-windows = instanceOf tft-client
+    }
+  }
+}

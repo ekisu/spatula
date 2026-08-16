@@ -1,0 +1,365 @@
+// Spatula TFT Launcher — architecture model.
+// A Rust (eframe/egui 0.35) desktop launcher for the standalone Teamfight
+// Tactics PBE client. Linux-first, Windows-capable. See CONTEXT.md for the
+// domain vocabulary and docs/STRUCTURE.md for the crate layout this mirrors.
+
+model {
+
+  // ── Actors ───────────────────────────────────────────────────────────────
+
+  user = actor "Player" {
+    summary "Wants to install, update, sign in, and play TFT PBE"
+    description '''
+      Operates the launcher to choose a managed install location, run through
+      interactive browser login, and start the standalone TFT PBE client.
+    '''
+  }
+
+  // ── System boundary ──────────────────────────────────────────────────────
+
+  spatula = system "Spatula" {
+    summary "Cross-platform launcher for the standalone TFT PBE client"
+    description '''
+      Owns install, update, verify, repair, browser-login handoff, process
+      launch, and startup supervision. It never owns gameplay automation,
+      Riot Client Services, or LeagueClient emulation, never patches binaries,
+      bypasses anti-cheat, or weakens TLS verification, and never persists
+      authorization material outside the dedicated opaque browser profile.
+    '''
+    style { color primary }
+
+    // ── Containers ─────────────────────────────────────────────────────────
+
+    ui = container "Launcher UI" {
+      #ui
+      technology "Rust · eframe/egui 0.35"
+      summary "Native egui shell: onboarding, settings, home screen"
+      description '''
+        Native window (1100x720 default, 700x640 minimum). Presents onboarding,
+        settings, and a home screen whose primary action reflects install state
+        (Install & play / Play / Update & play / Repair & play / blocked with
+        guidance). Purely a view model: long-running work runs on worker threads
+        and surfaces as typed snapshots.
+      '''
+    }
+
+    operation = container "Operation Service" {
+      technology "Rust"
+      summary "Cancellable, bounded state machines for launcher operations"
+      description '''
+        Maps user intent (Inspect, Run, Ensure, Verify, Repair, Update, Launch,
+        SignIn, ClearSignInData) onto long-running work. One operation at a
+        time per install, cooperative cancellation, bounded timeouts, typed
+        snapshots published to the UI. Composes updater, auth, client, and
+        runtime without letting them call each other directly.
+      '''
+    }
+
+    updater = container "Trusted Updater" {
+      #trusted
+      technology "Rust"
+      summary "Fetches, verifies, and installs trusted client releases safely"
+      description '''
+        Downloads the official PBE release only after its signature checks out,
+        then installs it as a new atomic generation (the old one stays until the
+        new one is fully verified). Never trusts unverified or ambiguous
+        downloads, and refuses to downgrade to an older release.
+      '''
+
+      // ── Updater components ───────────────────────────────────────────────
+
+      inspector = component "Release Inspector" {
+        #trusted
+        technology "Rust"
+        summary "Pins the PBE patchline and resolves exactly-one trusted release"
+        description '''
+          Queries the patchline endpoint, sieve release list, and release
+          manifest; refuses redirects and ambiguous or oversized responses;
+          requires release id == manifest id.
+        '''
+      }
+
+      parser = component "RMAN / RBUN Parser" {
+        #trusted
+        technology "Rust · zstd · blake3"
+        summary "Checks that every downloaded chunk matches its verified content hash"
+        description '''
+          Verifies the Riot signature over the manifest before anything is
+          decompressed, and validates that each downloaded bundle chunk is
+          exactly the file it claims to be (chunks are content-addressed by
+          their hash). Anything that does not match is rejected.
+        '''
+      }
+
+      health = component "Health Verifier" {
+        #trusted
+        technology "Rust"
+        summary "Classifies the installed client: current, outdated, or damaged"
+        description '''
+          A quick pass reuses the saved verification cache when nothing has
+          changed; a thorough pass always re-hashes every file. Together they
+          decide whether the install is current, outdated, or damaged so the
+          home screen can show the right action.
+        '''
+      }
+
+      transaction = component "Transactional Reconcile" {
+        #trusted
+        technology "Rust"
+        summary "Applies installs as one resumable, crash-safe step"
+        description '''
+          Installs a new client generation without ever leaving the old one
+          half-replaced: the last working copy is kept until the new one is
+          fully verified, then swapped in atomically. If anything goes wrong —
+          crash, cancellation, or a failed check — the launcher rolls back to
+          the last working copy. Only one install may run at a time, guarded
+          across processes.
+        '''
+      }
+
+      cache = component "Verification Cache" {
+        technology "Rust · sqlite"
+        summary "Remembers already-verified files so later checks run fast"
+        description '''
+          verification.sqlite3 (schema v1): generation, manifest_sha256, path,
+          size, stamp. Refreshed transactionally; a miss or failure falls back
+          to full content verification.
+        '''
+      }
+
+      // ── Updater internals ────────────────────────────────────────────────
+
+      inspector -> parser "pins release, verifies signature and structure"
+      inspector -> cache "records resolved target"
+      parser -> health "hands verified manifest and bundle set"
+      transaction -> parser "requests bundle fetch and validation"
+      transaction -> health "verifies staged and active trees"
+      health -> cache "reads / refreshes verified-file records"
+    }
+
+    auth = container "Authorization Broker" {
+      technology "Rust"
+      summary "One-use OAuth authorization-code flow with PKCE"
+      description '''
+        Bounded interactive browser login (dedicated embedded webview
+        subprocess: WebKitGTK on Linux, WebView2 via Wry on Windows) returning
+        a one-use authorization key plus PKCE verifier kept only in memory.
+        The login window starts hidden and is shown only when the user must
+        authenticate (a session-cookie presence check, or the rendered login
+        form's page-load completion). The opaque login profile may persist
+        cookies/storage for reuse and is deleted whole by clear-sign-in-data.
+      '''
+
+      // ── Auth components ──────────────────────────────────────────────────
+
+      broker = component "Authorization Broker" {
+        technology "Rust"
+        summary "Drives the bounded OAuth attempt and validates the callback"
+        description '''
+          One bounded authorization-code attempt with S256 PKCE; validates the
+          intercepted http://localhost/redirect callback and returns an
+          ephemeral AuthorizationKey.
+        '''
+      }
+
+      profile = component "Opaque Browser Profile" {
+        #state
+        technology "Rust"
+        summary "Isolated, user-scoped browser profile; whole-profile delete"
+        description '''
+          Created current-user-only and passed only to the browser host; clear
+          removes the entire profile after the webview closes. Only the presence
+          of the Riot session cookie is read (to decide window visibility);
+          contents are never exported or included in diagnostics.
+        '''
+      }
+    }
+
+    client = container "Client Supervisor" {
+      technology "Rust"
+      summary "Builds launch settings, starts and supervises TFTClient"
+      description '''
+        Builds minimal RiotGamesApiSettings whose launch arguments are
+        secret-bearing and never logged, runs preflight, starts the managed
+        bootstrap, and owns only the process tree it started. Readiness
+        requires the shipping process, RiotGamesApi authorization, and the
+        TFT Home frontend state.
+      '''
+    }
+
+    runtime = container "Wine Runtime Manager" {
+      technology "Rust"
+      summary "Managed Linux Wine runtime and prefix provisioning"
+      description '''
+        Bounded download of the TFT-specific Wine build (GitHub release,
+        SHA-256 verified, safe staged extraction) and provisioning of the
+        launcher-managed prefix with byte-verified DXVK/VKD3D payloads.
+        No-op outside Linux.
+      '''
+    }
+
+    platform = container "Platform Integration" {
+      technology "Rust"
+      summary "Concrete OS integrations: processes, browser, Wine, paths"
+      description '''
+        NativePlatform/NativeProcess per OS, the embedded browser broker,
+        LaunchConfiguration (Wine vs native), prerequisites, and path handling.
+      '''
+    }
+
+    services = container "External Services Client" {
+      technology "Rust · ureq"
+      summary "Verified, bounded HTTP boundary to Riot and GitHub"
+      description '''
+        Byte-range bundle downloads with 206/Content-Range validation, checked
+        HTTPS metadata fetches (exact host, port 443, no userinfo), GitHub
+        runtime release/artifact sources. Every response is size-capped and
+        redirect-limited; TLS verification is never weakened.
+      '''
+    }
+
+    config = container "Configuration" {
+      technology "Rust"
+      summary "Strict, versioned preferences and storage layout"
+      description '''
+        LauncherPreferences { schema_version, data_root, locale } loaded from
+        the OS config dir or environment, failing closed. Derives the managed
+        storage layout: installs, cache, verification cache, client dir, auth
+        profile, and Wine dir.
+      '''
+    }
+
+    diagnostics = container "Diagnostics" {
+      technology "Rust"
+      summary "Allowlisted, sanitized typed events"
+      description '''
+        Only allowlisted event types reach logs. Process arguments, callback
+        URLs, account data, authorization material, and profile paths are never
+        emitted.
+      '''
+    }
+  }
+
+  // ── External systems ─────────────────────────────────────────────────────
+
+  riot-publishing = system "Riot Publishing Services" {
+    technology "Riot HTTP endpoints"
+    summary "Patchline config, release sieve, secure CDN for manifests and bundles"
+    description '''
+      clientconfig.rpg.riotgames.com patchline endpoint, sieve.services.riotcdn.net
+      release list, and teamfighttactics.secure.dyn.riotcdn.net channels/public
+      serving signed RMAN manifests and content-addressed RBUN bundles.
+    '''
+    style { color danger }
+  }
+
+  riot-auth = system "Riot Account Authentication" {
+    technology "auth.riotgames.com"
+    summary "Riot account OAuth authorization server"
+    description '''
+      Interactive OAuth authorization-code endpoint opened in the launcher's
+      embedded login webview; the one-use code is consumed by TFTClient.
+    '''
+    style { color danger }
+  }
+
+  runtime-host = system "Wine Runtime Releases" {
+    technology "GitHub releases"
+    summary "teamfight-tactics-nix TFT-specific Wine builds"
+    description '''
+      Latest-release endpoint for the TFT-specific Wine runtime artifact,
+      checksum, release id, version, and digest.
+    '''
+    style { color warning }
+  }
+
+  tft-client = system "TFTClient" {
+    technology "Standalone Teamfight Tactics PBE client"
+    summary "Bootstrap stub TFTClient.exe → TFTClient-Win64-Shipping.exe"
+    description '''
+      The standalone TFT PBE client the launcher manages: started under Wine
+      on Linux or natively on Windows, handed the one-use authorization key,
+      and supervised until the Home frontend is ready.
+    '''
+    style { color success }
+  }
+
+  file-storage = system "Launcher State Store" {
+    #state
+    technology "Local filesystem"
+    summary "Data root: managed install, caches, profile, Wine"
+    description '''
+      Data root holding installs/pbe (immutable generations), cache/ bundle
+      work set, verification.sqlite3, client/ settings dirs, the opaque
+      auth-profile, and the managed Wine runtime and prefix. Preferences live
+      in the OS config dir.
+    '''
+    style { color muted }
+  }
+
+  host-os = system "Host Operating System" {
+    technology "Windows · Linux + Wine"
+    summary "Process, prerequisite, and filesystem substrate"
+    description '''
+      Launches processes (native on Windows, Wine on Linux), provides the
+      graphical login surface, and hosts the launcher's data root.
+    '''
+    style { color muted }
+  }
+
+  // ── System-level edges (for the context view) ────────────────────────────
+
+  user -> spatula "operates the launcher" {
+    technology "GUI"
+  }
+
+  spatula -> riot-publishing "fetches trusted releases"
+  spatula -> riot-auth "authenticates players"
+  spatula -> runtime-host "downloads Wine runtime"
+  spatula -[launches]-> tft-client "manages and launches"
+  spatula -> file-storage "owns launcher state"
+  spatula -> host-os "runs on"
+
+  // ── Container → container edges ──────────────────────────────────────────
+
+  spatula.ui -> spatula.operation "issues operation requests, renders snapshots" {
+    description "Inspect / Run / Ensure / Verify / Repair / Update / Launch / SignIn / ClearSignInData over an internal channel."
+    technology "in-process"
+  }
+  spatula.operation -> spatula.updater "ensures / verifies / repairs / updates" {
+    description "Reconciles the managed install to the resolved trusted target."
+  }
+  spatula.operation -> spatula.auth "acquires one-use authorization"
+  spatula.operation -> spatula.client "launches and supervises TFTClient"
+  spatula.operation -> spatula.runtime "prepares Wine runtime and prefix"
+  spatula.operation -> spatula.config "loads validated preferences and layout"
+  spatula.operation -> spatula.diagnostics "publishes typed events"
+
+  spatula.auth -> spatula.platform "hosts the embedded login webview"
+  spatula.client -> spatula.platform "drives process tree via NativePlatform"
+  spatula.services -> spatula.platform "builds launch configuration and adapters"
+
+  // ── Container → external edges ───────────────────────────────────────────
+
+  spatula.updater -> spatula.services "fetches patchlines, manifests, bundles"
+  spatula.updater -[manages]-> file-storage "stages, verifies, promotes, commits generations"
+  spatula.updater -[readsWrites]-> file-storage "reads/writes install state and verification cache"
+
+  spatula.auth -[authenticates]-> riot-auth "performs OAuth authorization-code + PKCE"
+  spatula.auth -> file-storage "maintains opaque login profile"
+
+  spatula.client -[launches]-> tft-client "starts bootstrap, passes one-use authorization key"
+  spatula.client -> file-storage "writes client settings, reads readiness evidence"
+
+  spatula.runtime -[downloads]-> spatula.services "downloads runtime artifact and checksum"
+  spatula.runtime -[manages]-> file-storage "provisions Wine prefix with DXVK/VKD3D"
+
+  spatula.platform -> host-os "launches Wine/native processes, checks prerequisites"
+
+  spatula.services -> riot-publishing "fetches patchlines, manifests, bundles (verified, capped)"
+  spatula.services -[downloads]-> runtime-host "downloads runtime releases"
+
+  spatula.config -[readsWrites]-> file-storage "reads/writes preferences and layout"
+
+  tft-client -> riot-auth "consumes the one-use authorization key to sign in"
+}

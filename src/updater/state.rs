@@ -1,0 +1,356 @@
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{FailureCode, LauncherError};
+
+use super::model::{
+    EXCLUDED_PATHS, ManagedFile, STATE_FILE, TrustedTarget, is_hex, is_lower_hex, strictly_sorted,
+};
+use super::paths::validate_managed_paths;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstallState {
+    schema: u32,
+    product: String,
+    patchline: String,
+    release_id: String,
+    release_version: String,
+    manifest_sha256: String,
+    rman_version: [u16; 2],
+    selectors: Selectors,
+    excluded_paths: Vec<String>,
+    generation: String,
+    managed_files: Vec<StateFile>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Selectors {
+    locale: String,
+    components: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct StateFile {
+    path: String,
+    chunks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chunk_sizes: Option<Vec<u64>>,
+    flags: Vec<String>,
+    link: Option<String>,
+}
+
+pub(crate) struct StateFileRef<'a> {
+    file: &'a StateFile,
+}
+
+impl InstallState {
+    pub(crate) fn load(root: &Path) -> Result<Self, LauncherError> {
+        let path = root.join(STATE_FILE);
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(LauncherError::of(FailureCode::UnsafePath));
+        }
+        let bytes = fs::read(path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        let state: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        state.validate()?;
+        Ok(state)
+    }
+
+    pub(crate) fn for_target(target: &TrustedTarget, generation: String) -> Self {
+        Self {
+            schema: 2,
+            product: "teamfighttactics".to_string(),
+            patchline: "pbe".to_string(),
+            release_id: format!("{:016X}", target.release_id),
+            release_version: target.release_version.clone(),
+            manifest_sha256: target.manifest_sha256.clone(),
+            rman_version: target.rman_version,
+            selectors: Selectors {
+                locale: target.locale.clone(),
+                components: target.components.clone(),
+            },
+            excluded_paths: EXCLUDED_PATHS
+                .iter()
+                .map(|value| (*value).to_string())
+                .collect(),
+            generation,
+            managed_files: target
+                .files
+                .iter()
+                .map(|file| StateFile {
+                    path: file.path.clone(),
+                    chunks: file
+                        .chunks
+                        .iter()
+                        .map(|chunk| format!("{:016X}", chunk.id))
+                        .collect(),
+                    chunk_sizes: Some(file.chunks.iter().map(|chunk| chunk.size).collect()),
+                    flags: file.flags.iter().cloned().collect(),
+                    link: None,
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn write(&self, root: &Path) -> Result<(), LauncherError> {
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        super::transaction::durable_replace(&root.join(STATE_FILE), &bytes)
+    }
+
+    pub(crate) fn generation(&self) -> &str {
+        &self.generation
+    }
+
+    pub(crate) fn release_version(&self) -> &str {
+        &self.release_version
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn release_id(&self) -> u64 {
+        u64::from_str_radix(&self.release_id, 16).expect("validated release ID")
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn manifest_sha256(&self) -> &str {
+        &self.manifest_sha256
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn rman_version(&self) -> [u16; 2] {
+        self.rman_version
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn selectors(&self) -> (&str, &[String]) {
+        (&self.selectors.locale, &self.selectors.components)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn file_records(&self) -> impl Iterator<Item = StateFileRef<'_>> {
+        self.managed_files.iter().map(|file| StateFileRef { file })
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = (&str, Vec<u64>, &Vec<String>)> {
+        self.managed_files.iter().map(|file| {
+            (
+                file.path.as_str(),
+                file.chunks
+                    .iter()
+                    .map(|value| u64::from_str_radix(value, 16).expect("validated chunk ID"))
+                    .collect(),
+                &file.flags,
+            )
+        })
+    }
+
+    fn validate(&self) -> Result<(), LauncherError> {
+        if !matches!(self.schema, 1 | 2)
+            || self.product != "teamfighttactics"
+            || self.patchline != "pbe"
+            || !is_hex(&self.release_id, 16)
+            || self.release_version.is_empty()
+            || !is_lower_hex(&self.manifest_sha256, 64)
+            || self.rman_version[0] != 2
+            || !matches!(self.rman_version[1], 0 | 1)
+            || self.selectors.locale.is_empty()
+            || !strictly_sorted(&self.selectors.components)
+            || self.excluded_paths != EXCLUDED_PATHS
+            || !is_lower_hex(&self.generation, 32)
+            || self.managed_files.iter().any(|file| {
+                file.chunks.is_empty()
+                    || file.chunks.iter().any(|chunk| !is_hex(chunk, 16))
+                    || match (&file.chunk_sizes, self.schema) {
+                        (None, 1) => false,
+                        (Some(sizes), 2) => sizes.len() != file.chunks.len(),
+                        _ => true,
+                    }
+                    || !strictly_sorted(&file.flags)
+                    || file.link.is_some()
+            })
+        {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+
+        validate_managed_paths(self.managed_files.iter().map(|file| file.path.as_str()))
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        if !self
+            .managed_files
+            .windows(2)
+            .all(|pair| pair[0].path.to_ascii_lowercase() < pair[1].path.to_ascii_lowercase())
+        {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_identity(&self, target: &TrustedTarget) -> bool {
+        self.release_id
+            .eq_ignore_ascii_case(&format!("{:016x}", target.release_id))
+            && self.release_version == target.release_version
+            && self.manifest_sha256 == target.manifest_sha256
+            && self.rman_version == target.rman_version
+    }
+
+    pub(crate) fn matches_selection(&self, target: &TrustedTarget) -> bool {
+        if self.selectors.locale != target.locale
+            || self.selectors.components != target.components
+            || self.managed_files.len() != target.files.len()
+        {
+            return false;
+        }
+
+        self.managed_files
+            .iter()
+            .zip(&target.files)
+            .all(|(state, target)| state.matches(target))
+    }
+}
+
+impl StateFile {
+    fn matches(&self, target: &ManagedFile) -> bool {
+        self.path == target.path
+            && self.flags.iter().eq(target.flags.iter())
+            && self.chunks.len() == target.chunks.len()
+            && self
+                .chunks
+                .iter()
+                .zip(&target.chunks)
+                .all(|(id, chunk)| id.eq_ignore_ascii_case(&format!("{:016x}", chunk.id)))
+            && self.chunk_sizes.as_ref().is_none_or(|sizes| {
+                sizes
+                    .iter()
+                    .zip(&target.chunks)
+                    .all(|(size, chunk)| *size == chunk.size)
+            })
+    }
+}
+
+#[allow(dead_code)]
+impl StateFileRef<'_> {
+    pub(crate) fn path(&self) -> &str {
+        &self.file.path
+    }
+
+    pub(crate) fn chunk_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.file
+            .chunks
+            .iter()
+            .map(|value| u64::from_str_radix(value, 16).expect("validated chunk ID"))
+    }
+
+    pub(crate) fn chunk_sizes(&self) -> Option<&[u64]> {
+        self.file.chunk_sizes.as_deref()
+    }
+
+    pub(crate) fn flags(&self) -> &[String] {
+        &self.file.flags
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::updater::model::Chunk;
+
+    fn target() -> TrustedTarget {
+        TrustedTarget {
+            release_id: 0x0123_4567_89AB_CDEF,
+            release_version: "rls-1.2.3.4".to_string(),
+            manifest_sha256: "a".repeat(64),
+            rman_version: [2, 1],
+            locale: "en_US".to_string(),
+            components: vec!["game".to_string()],
+            files: vec![ManagedFile {
+                path: "TFT/TFTClient.exe".to_string(),
+                chunks: vec![Chunk { id: 1, size: 10 }, Chunk { id: 2, size: 20 }],
+                flags: BTreeSet::from(["executable".to_string()]),
+            }],
+        }
+    }
+
+    fn schema_two_value() -> Value {
+        serde_json::to_value(InstallState::for_target(&target(), "b".repeat(32))).unwrap()
+    }
+
+    #[test]
+    fn newly_created_state_is_schema_two_with_chunk_sizes() {
+        let state = InstallState::for_target(&target(), "b".repeat(32));
+        let value = serde_json::to_value(&state).unwrap();
+
+        assert_eq!(value["schema"], 2);
+        assert_eq!(value["managed_files"][0]["chunk_sizes"], json!([10, 20]));
+        state.validate().unwrap();
+
+        let file = state.file_records().next().unwrap();
+        assert_eq!(file.path(), "TFT/TFTClient.exe");
+        assert_eq!(file.chunk_ids().collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(file.chunk_sizes(), Some([10, 20].as_slice()));
+        assert_eq!(file.flags(), &["executable".to_string()]);
+    }
+
+    #[test]
+    fn schema_one_without_chunk_sizes_remains_valid() {
+        let mut value = schema_two_value();
+        value["schema"] = json!(1);
+        value["managed_files"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("chunk_sizes");
+
+        let state: InstallState = serde_json::from_value(value).unwrap();
+        state.validate().unwrap();
+        assert_eq!(state.file_records().next().unwrap().chunk_sizes(), None);
+        assert!(state.matches_selection(&target()));
+    }
+
+    #[test]
+    fn schema_specific_chunk_size_shape_is_enforced() {
+        let mut missing = schema_two_value();
+        missing["managed_files"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("chunk_sizes");
+        let missing: InstallState = serde_json::from_value(missing).unwrap();
+        assert!(missing.validate().is_err());
+
+        let mut mismatched = schema_two_value();
+        mismatched["managed_files"][0]["chunk_sizes"] = json!([10]);
+        let mismatched: InstallState = serde_json::from_value(mismatched).unwrap();
+        assert!(mismatched.validate().is_err());
+
+        let mut legacy_with_sizes = schema_two_value();
+        legacy_with_sizes["schema"] = json!(1);
+        let legacy_with_sizes: InstallState = serde_json::from_value(legacy_with_sizes).unwrap();
+        assert!(legacy_with_sizes.validate().is_err());
+    }
+
+    #[test]
+    fn unknown_fields_remain_rejected() {
+        let mut value = schema_two_value();
+        value["managed_files"][0]["unexpected"] = json!(true);
+
+        assert!(serde_json::from_value::<InstallState>(value).is_err());
+    }
+
+    #[test]
+    fn schema_two_sizes_participate_in_selection_matching() {
+        let mut value = schema_two_value();
+        value["managed_files"][0]["chunk_sizes"] = json!([10, 21]);
+        let state: InstallState = serde_json::from_value(value).unwrap();
+
+        state.validate().unwrap();
+        assert!(!state.matches_selection(&target()));
+    }
+}
