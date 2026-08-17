@@ -114,9 +114,11 @@ normally reserves ports below 1024, the test temporarily changed
 `net.ipv4.ip_unprivileged_port_start` from `1024` to `80` through `pkexec`.
 The value was restored to `1024` immediately after the callback completed.
 
-This was a test-only workaround. A product implementation must not silently
-make a system-wide sysctl change. It needs an explicit, narrowly privileged
-callback helper or a different Riot-approved redirect contract.
+This was a test-only workaround. It has been superseded by the product's
+embedded navigation interception: the exact callback URL is validated and
+cancelled inside the dedicated webview before a loopback request is made. The
+product does not bind port 80 or change the system-wide sysctl. See
+`docs/webview-auth-findings.md`.
 
 ## Wayland Screenshot Validation
 
@@ -154,8 +156,8 @@ they can contain account identifiers.
   to `reproduced` evidence.
 - Determine whether all native graphics overrides are required through bounded
   one-variable-at-a-time tests using fresh authorization each time.
-- Define a safe Linux callback-port design before treating Linux login as a
-  product feature.
+- Keep the embedded callback interception fail-closed; callback-port planning is
+  superseded and must not be revived without new evidence.
 - Keep browser-session reuse as the only currently demonstrated login
   convenience. Do not design around RiotGamesApi persistence until a launch
   without a fresh authorization key is reproduced.
@@ -196,9 +198,10 @@ client:
   `share/dxvk/x64/{d3d9,d3d10core,d3d11,dxgi}.dll` and
   `share/vkd3d-proton/x64/{d3d12,d3d12core}.dll` into `system32`, plus
   `share/dxvk/x32/{d3d9,d3d10core,d3d11,dxgi}.dll` into `syswow64`.
-  Installation is byte-verified (length match as the fingerprint) and
-  self-healing: missing or mismatched DLLs are recopied, which is what
-  replaced the Wine builtin DLLs that had survived an earlier partial pass.
+  Installation is byte-verified by comparing the complete source and destination
+  contents (with length checked first) and self-healing: missing or mismatched
+  DLLs are recopied, which is what replaced the Wine builtin DLLs that had
+  survived an earlier partial pass.
 - **Wine process construction** (`src/platform/linux.rs`) runs Wine under
   `steam-run` with `WINEESYNC=1`, `DXVK_STATE_CACHE_PATH`/`VKD3D_SHADER_CACHE_PATH`
   under the prefix, and native overrides for `d3d9`, `d3d10core`, `d3d11`,
@@ -234,7 +237,10 @@ client:
 - **`SPATULA_WINE_STDERR`** is a development-only diagnostic: when set, Wine
   stderr is written to that file; otherwise it goes to `Stdio::null()` (the
   validated recipe). Wine's `err:module`/`err:winediag`/`vkd3d-proton` lines
-  were essential for diagnosing the payload issue.
+  were essential for diagnosing the payload issue. This historical bounded
+  investigation does not authorize broad log inspection: production reads only
+  fresh text needed for its allowlisted readiness signals, and agents/tests must
+  not inspect or retain general Riot or Wine logs.
 
 ### Security boundaries
 

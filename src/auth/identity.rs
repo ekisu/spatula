@@ -244,7 +244,14 @@ impl AccountIdentityStore {
                 ))
         })?;
         let temporary = parent.join(format!(".account-{}.tmp", std::process::id()));
-        let mut file = File::create(&temporary).map_err(|source| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary).map_err(|source| {
             LauncherError::of(FailureCode::Filesystem)
                 .caused_by(source)
                 .note(format!(

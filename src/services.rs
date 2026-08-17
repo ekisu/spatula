@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::auth::{
     AccountIdentity, AccountIdentityStore, AuthorizationBroker, AuthorizationFailure,
-    AuthorizationKey, BrokerFailure, OpaqueBrowserProfile, acquire_authorization, acquire_identity,
+    AuthorizationKey, OpaqueBrowserProfile, acquire_authorization, acquire_identity,
 };
 use crate::client::{
     ClientError, ClientFailure, ClientSettingsPaths, RiotGamesApiSettings, StartupPlatform,
@@ -487,7 +487,7 @@ impl OperationAuthorizer for BrokerOperationAuthorizer {
     }
 
     fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
-        let _ = self.store.delete();
+        self.store.delete()?;
         self.profile
             .clear_after_close()
             .map_err(|failure| match failure {
@@ -501,18 +501,6 @@ impl OperationAuthorizer for BrokerOperationAuthorizer {
                     LauncherError::of(FailureCode::Filesystem)
                 }
             })
-    }
-}
-
-pub struct UnavailableAuthorizer;
-
-impl OperationAuthorizer for UnavailableAuthorizer {
-    fn authorize(
-        &self,
-        _cancellation: &CancellationToken,
-        _on_visible: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<OperationAuthorization, AuthorizationFailure> {
-        Err(AuthorizationFailure::Broker(BrokerFailure::Unavailable))
     }
 }
 
@@ -613,6 +601,9 @@ pub fn operation_service_from_environment() -> Result<OperationService, Launcher
 
 pub fn build_operation_service(config: &RuntimeConfig) -> Result<OperationService, LauncherError> {
     let storage = &config.storage;
+    storage
+        .prepare_sensitive_directories()
+        .map_err(map_preferences_error)?;
     let paths = config.launcher_paths();
     let local_installation = inspect_local_install(&paths.managed_root)?;
     let source = Arc::new(UreqSource::new(HttpTimeouts::default())?);
@@ -995,14 +986,6 @@ mod tests {
         assert!(matches!(
             UreqSource::new(timeouts),
             Err(failure) if failure.classification() == FailureCode::MissingPrerequisite
-        ));
-    }
-
-    #[test]
-    fn unavailable_authorizer_reports_an_unavailable_broker() {
-        assert!(matches!(
-            UnavailableAuthorizer.authorize(&CancellationToken::new(), None),
-            Err(AuthorizationFailure::Broker(BrokerFailure::Unavailable))
         ));
     }
 

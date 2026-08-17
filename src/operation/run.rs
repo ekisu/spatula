@@ -10,10 +10,7 @@ use super::model::{
 use crate::auth::{AccountIdentity, AuthorizationFailure};
 use crate::client::{ClientError, ClientFailure};
 use crate::error::{FailureCode, LauncherError};
-use crate::updater::{
-    HealthReport, InstallationHealth, InstallationVerifier, LocalInstallInspection,
-    ReconcileTimings,
-};
+use crate::updater::{HealthReport, InstallationHealth, LocalInstallInspection, ReconcileTimings};
 
 pub type OperationAuthorization = Box<dyn Any + Send>;
 
@@ -217,13 +214,6 @@ impl OperationService {
                 ..OperationSnapshot::idle()
             },
         )
-    }
-
-    pub fn with_verifier(verifier: Arc<dyn InstallationVerifier>) -> Self {
-        Self::with_dependencies_inner(Dependencies {
-            resolver: Some(Arc::new(VerifierResolver(verifier))),
-            ..Dependencies::default()
-        })
     }
 
     fn with_dependencies_inner(dependencies: Dependencies) -> Self {
@@ -1240,10 +1230,7 @@ fn publish_account(
     health: Option<HealthReport>,
     events: &mpsc::Sender<RunEvent>,
 ) {
-    log::info!(
-        "operation {id}: account identified as {}",
-        identity.display_name()
-    );
+    log::info!("operation {id}: account presentation refreshed");
     let _ = events.send(RunEvent::snapshot(OperationSnapshot {
         operation_id: Some(id),
         request: Some(request),
@@ -1437,10 +1424,7 @@ fn publish(
         snapshot.account = current.account.clone();
     }
     if snapshot.request == Some(OperationRequest::ClearSignInData)
-        && matches!(
-            snapshot.phase,
-            OperationPhase::Completed | OperationPhase::Cancelled | OperationPhase::Failed
-        )
+        && snapshot.phase == OperationPhase::Completed
     {
         snapshot.account = None;
     }
@@ -1450,48 +1434,6 @@ fn publish(
         .lock()
         .expect("operation subscribers are not poisoned");
     subscribers.retain(|subscriber| subscriber.send(snapshot.clone()).is_ok());
-}
-
-struct VerifierResolver(Arc<dyn InstallationVerifier>);
-
-impl TargetResolver for VerifierResolver {
-    fn resolve(
-        &self,
-        cancellation: &CancellationToken,
-        _progress: &mut dyn FnMut(OperationProgress),
-    ) -> Result<Box<dyn OperationTarget>, LauncherError> {
-        cancellation_point(cancellation)?;
-        Ok(Box::new(VerifierTarget(Arc::clone(&self.0))))
-    }
-}
-
-struct VerifierTarget(Arc<dyn InstallationVerifier>);
-
-impl OperationTarget for VerifierTarget {
-    fn inspect(
-        &self,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-    ) -> Result<HealthReport, LauncherError> {
-        self.0.verify(cancellation, progress)
-    }
-
-    fn reconcile(
-        &self,
-        _cancellation: &CancellationToken,
-        _progress: &mut dyn FnMut(OperationProgress),
-        _timings: Option<&mut ReconcileTimings>,
-    ) -> Result<HealthReport, LauncherError> {
-        Err(LauncherError::of(FailureCode::MissingPrerequisite))
-    }
-
-    fn verify(
-        &self,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-    ) -> Result<HealthReport, LauncherError> {
-        self.0.verify(cancellation, progress)
-    }
 }
 
 #[cfg(test)]

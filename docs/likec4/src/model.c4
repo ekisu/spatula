@@ -24,7 +24,9 @@ model {
       launch, and startup supervision. It never owns gameplay automation,
       Riot Client Services, or LeagueClient emulation, never patches binaries,
       bypasses anti-cheat, or weakens TLS verification, and never persists
-      authorization material outside the dedicated opaque browser profile.
+      access tokens, authorization codes, or PKCE verifiers. It may retain only
+      a narrow display-only account identity alongside the opaque browser
+      profile's browser-managed cookies and storage.
     '''
     style { color primary }
 
@@ -38,8 +40,9 @@ model {
         Native window (1100x720 default, 700x640 minimum). Presents onboarding,
         settings, and a home screen whose primary action reflects install state
         (Install & play / Play / Update & play / Repair & play / blocked with
-        guidance). Purely a view model: long-running work runs on worker threads
-        and surfaces as typed snapshots.
+        guidance). Owns bootstrap preference load, candidate validation,
+        atomic preference save, and whole-AppRuntime activation on worker
+        threads. Launcher operations surface separately as typed snapshots.
       '''
     }
 
@@ -130,7 +133,6 @@ model {
       // ── Updater internals ────────────────────────────────────────────────
 
       inspector -> parser "pins release, verifies signature and structure"
-      inspector -> cache "records resolved target"
       parser -> health "hands verified manifest and bundle set"
       transaction -> parser "requests bundle fetch and validation"
       transaction -> health "verifies staged and active trees"
@@ -173,6 +175,25 @@ model {
           contents are never exported or included in diagnostics.
         '''
       }
+
+      identity = component "Account Identity Presentation" {
+        #state
+        technology "Rust"
+        summary "Refreshes and retains the last display-only Riot identity"
+        description '''
+          After successful authorization, performs a secondary hidden identity
+          presentation request using the existing browser session. It checks
+          callback state, issuer, audience, and nonce claims but does not
+          cryptographically verify the ID token. It extracts only account id,
+          game name, and tagline; ignores the access token; and atomically
+          persists that narrow record to <data-root>/account.json for title-bar
+          presentation. The record is excluded from logs and diagnostics.
+          Clear-sign-in-data deletes it.
+        '''
+      }
+
+      broker -> profile "uses isolated browser sessions"
+      broker -> identity "refreshes display identity after authorization"
     }
 
     client = container "Client Supervisor" {
@@ -229,15 +250,6 @@ model {
       '''
     }
 
-    diagnostics = container "Diagnostics" {
-      technology "Rust"
-      summary "Allowlisted, sanitized typed events"
-      description '''
-        Only allowlisted event types reach logs. Process arguments, callback
-        URLs, account data, authorization material, and profile paths are never
-        emitted.
-      '''
-    }
   }
 
   // ── External systems ─────────────────────────────────────────────────────
@@ -257,8 +269,9 @@ model {
     technology "auth.riotgames.com"
     summary "Riot account OAuth authorization server"
     description '''
-      Interactive OAuth authorization-code endpoint opened in the launcher's
-      embedded login webview; the one-use code is consumed by TFTClient.
+      Interactive OAuth endpoints opened in the launcher's embedded login
+      webview. The one-use code is consumed by TFTClient; a secondary hidden
+      presentation pass refreshes the launcher's narrow display identity.
     '''
     style { color danger }
   }
@@ -291,8 +304,8 @@ model {
     description '''
       Data root holding installs/pbe (immutable generations), cache/ bundle
       work set, verification.sqlite3, client/ settings dirs, the opaque
-      auth-profile, and the managed Wine runtime and prefix. Preferences live
-      in the OS config dir.
+      auth-profile, display-only account.json, and the managed Wine runtime and
+      prefix. Preferences live in the OS config dir.
     '''
     style { color muted }
   }
@@ -332,8 +345,7 @@ model {
   spatula.operation -> spatula.auth "acquires one-use authorization"
   spatula.operation -> spatula.client "launches and supervises TFTClient"
   spatula.operation -> spatula.runtime "prepares Wine runtime and prefix"
-  spatula.operation -> spatula.config "loads validated preferences and layout"
-  spatula.operation -> spatula.diagnostics "publishes typed events"
+  spatula.ui -> spatula.config "bootstraps, validates, saves, and activates runtime configuration"
 
   spatula.auth -> spatula.platform "hosts the embedded login webview"
   spatula.client -> spatula.platform "drives process tree via NativePlatform"
@@ -346,7 +358,8 @@ model {
   spatula.updater -[readsWrites]-> file-storage "reads/writes install state and verification cache"
 
   spatula.auth -[authenticates]-> riot-auth "performs OAuth authorization-code + PKCE"
-  spatula.auth -> file-storage "maintains opaque login profile"
+  spatula.auth.profile -> file-storage "maintains opaque login profile"
+  spatula.auth.identity -[readsWrites]-> file-storage "loads/saves display-only account.json; deletes it with sign-in data"
 
   spatula.client -[launches]-> tft-client "starts bootstrap, passes one-use authorization key"
   spatula.client -> file-storage "writes client settings, reads readiness evidence"

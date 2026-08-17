@@ -3,18 +3,6 @@ use crate::operation::{OperationPhase, OperationRequest, OperationSnapshot};
 use crate::updater::{InstallationHealth, LocalInstallInspection, LocalInstallStatus};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChannelId {
-    Pbe,
-    Live,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChannelAvailability {
-    Available,
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpdateCheckStatus {
     Idle,
     Checking,
@@ -25,7 +13,6 @@ pub enum UpdateCheckStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChannelState {
-    Unavailable,
     Unknown,
     Absent,
     Installed,
@@ -40,8 +27,6 @@ pub enum ChannelState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChannelStatus {
-    pub channel: ChannelId,
-    pub availability: ChannelAvailability,
     pub update_check: UpdateCheckStatus,
     pub state: ChannelState,
     pub installed_version: Option<String>,
@@ -49,17 +34,6 @@ pub struct ChannelStatus {
 }
 
 impl ChannelStatus {
-    pub fn live() -> Self {
-        Self {
-            channel: ChannelId::Live,
-            availability: ChannelAvailability::Unavailable,
-            update_check: UpdateCheckStatus::Idle,
-            state: ChannelState::Unavailable,
-            installed_version: None,
-            current_version: None,
-        }
-    }
-
     pub fn pbe(
         local: Option<&LocalInstallInspection>,
         health: Option<InstallationHealth>,
@@ -68,8 +42,6 @@ impl ChannelStatus {
     ) -> Self {
         let state = derive_channel_state(local.map(|value| value.status), health, update_check);
         Self {
-            channel: ChannelId::Pbe,
-            availability: ChannelAvailability::Available,
             update_check,
             state,
             installed_version: local.and_then(|value| value.installed_release_version.clone()),
@@ -79,7 +51,6 @@ impl ChannelStatus {
 
     pub fn action_label(&self) -> &'static str {
         match self.state {
-            ChannelState::Unavailable => "Unavailable",
             ChannelState::Unknown | ChannelState::Installed => "Check for updates",
             ChannelState::Absent => "Install",
             ChannelState::Current => "Play",
@@ -94,7 +65,6 @@ impl ChannelStatus {
 
     pub fn state_label(&self) -> &'static str {
         match self.state {
-            ChannelState::Unavailable => "Unavailable",
             ChannelState::Unknown => "Not checked",
             ChannelState::Absent => "Not installed",
             ChannelState::Installed => "Installed, not checked",
@@ -118,18 +88,7 @@ impl ChannelStatus {
             ChannelState::Unknown | ChannelState::Installed | ChannelState::Offline => {
                 Some(OperationRequest::Inspect)
             }
-            ChannelState::Unavailable | ChannelState::Foreign | ChannelState::Checking => None,
-        }
-    }
-
-    pub fn primary_action_label(&self) -> &'static str {
-        match self.state {
-            ChannelState::Absent => "Install & play",
-            ChannelState::Current => "Play",
-            ChannelState::Outdated => "Update & play",
-            ChannelState::Damaged => "Repair & play",
-            ChannelState::Interrupted => "Resume & play",
-            _ => self.action_label(),
+            ChannelState::Foreign | ChannelState::Checking => None,
         }
     }
 }
@@ -225,8 +184,7 @@ impl AppModel {
                     ClientStatus::NotConfigured
                 }
                 ChannelState::Checking => ClientStatus::Working,
-                ChannelState::Unavailable
-                | ChannelState::Outdated
+                ChannelState::Outdated
                 | ChannelState::Damaged
                 | ChannelState::Interrupted
                 | ChannelState::Foreign
@@ -238,22 +196,6 @@ impl AppModel {
             client_status,
             channel,
             operation,
-        }
-    }
-
-    pub fn client_status_label(&self) -> &'static str {
-        self.channel.state_label()
-    }
-
-    pub fn client_status_description(&self) -> String {
-        match self.client_status {
-            ClientStatus::NotConfigured => "Choose a managed installation to begin.".to_owned(),
-            ClientStatus::Working => self.operation.phase.label().to_owned(),
-            ClientStatus::Ready => "The managed client is ready to open.".to_owned(),
-            ClientStatus::NeedsAttention => self.operation.failure.as_ref().map_or_else(
-                || "The installation needs attention.".to_owned(),
-                |failure| failure.to_string(),
-            ),
         }
     }
 }
@@ -358,14 +300,6 @@ mod tests {
     }
 
     #[test]
-    fn live_channel_is_typed_unavailable() {
-        let live = ChannelStatus::live();
-        assert_eq!(live.channel, ChannelId::Live);
-        assert_eq!(live.availability, ChannelAvailability::Unavailable);
-        assert_eq!(live.state, ChannelState::Unavailable);
-    }
-
-    #[test]
     fn primary_requests_follow_channel_safety_policy() {
         for (state, expected) in [
             (ChannelState::Absent, Some(OperationRequest::Run)),
@@ -379,7 +313,7 @@ mod tests {
             (ChannelState::Foreign, None),
             (ChannelState::Checking, None),
         ] {
-            let mut status = ChannelStatus::live();
+            let mut status = ChannelStatus::pbe(None, None, UpdateCheckStatus::Idle, None);
             status.state = state;
             assert_eq!(status.primary_request(), expected);
         }

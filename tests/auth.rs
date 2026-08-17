@@ -8,9 +8,10 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use spatula::auth::{
-    AuthorizationBroker, AuthorizationFailure, AuthorizationRequest, BrokerFailure, BrokerRequest,
-    CallbackFailure, CallbackNavigation, IdentityFailure, IdentityRequest, OpaqueBrowserProfile,
-    ProfileFailure, acquire_authorization, acquire_identity,
+    AccountIdentity, AccountIdentityStore, AuthorizationBroker, AuthorizationFailure,
+    AuthorizationRequest, BrokerFailure, BrokerRequest, CallbackFailure, CallbackNavigation,
+    IdentityFailure, IdentityRequest, OpaqueBrowserProfile, ProfileFailure, acquire_authorization,
+    acquire_identity,
 };
 use spatula::operation::CancellationToken;
 use tempfile::TempDir;
@@ -416,4 +417,29 @@ fn acquire_identity_returns_the_account_from_a_windowless_pass() {
     )
     .unwrap();
     assert_eq!(identity.display_name(), "Test Player#PBE");
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_account_identity_is_private_and_deletable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = TempDir::new().unwrap();
+    let path = temporary.path().join("account.json");
+    let store = AccountIdentityStore::new(&path);
+    let identity = AccountIdentity {
+        account_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+        game_name: "Test Player".to_owned(),
+        tag_line: "PBE".to_owned(),
+    };
+
+    store.save(&identity).unwrap();
+
+    assert_eq!(store.load(), Some(identity));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    store.delete().unwrap();
+    assert!(!path.exists());
 }

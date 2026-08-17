@@ -37,14 +37,6 @@ pub use parsing::{
 pub use paths::validate_managed_paths;
 pub use transaction::{ContentSource, RangeResponse, ReconcileTimings, SpaceProbe, SystemSpace};
 
-pub trait InstallationVerifier: Send + Sync {
-    fn verify(
-        &self,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-    ) -> Result<HealthReport, LauncherError>;
-}
-
 pub fn inspect_local_install(root: &Path) -> Result<LocalInstallInspection, LauncherError> {
     let interrupted = transaction::has_journal(root)?;
     let status = match fs::symlink_metadata(root) {
@@ -267,15 +259,5 @@ impl Updater {
             progress,
             timings,
         )
-    }
-}
-
-impl InstallationVerifier for Updater {
-    fn verify(
-        &self,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-    ) -> Result<HealthReport, LauncherError> {
-        Updater::verify(self, cancellation, progress)
     }
 }

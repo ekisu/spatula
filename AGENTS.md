@@ -6,14 +6,14 @@ then use this file for commands, environment, and safety rules.
 
 ## Mission
 
-Build a small, cross-platform (Windows + Linux) graphical launcher for the
+Maintain a small, cross-platform (Windows + Linux) graphical launcher for the
 standalone Teamfight Tactics PBE client. Linux is the current development focus,
 but the launcher must also work on Windows, so platform choices must not
-silently hard-code Linux-only behavior. This repository is the Rust product
-shell that grows from the validated experiments in the
+silently hard-code Linux-only behavior. This repository contains the Rust
+product implementation derived from validated experiments in the
 `launcher-experiments` opencode reference.
 
-The launcher should eventually present a safe user interface for choosing a
+The launcher presents a safe user interface for choosing a
 launcher-managed installation, checking its health, installing or repairing the
 current trusted release, completing interactive browser authentication, and
 opening TFTClient. Once the normal authorized frontend is ready, TFTClient owns
@@ -21,9 +21,12 @@ all later behavior.
 
 ## Current Stage
 
-- This is an early eframe/egui scaffold targeting desktop, not a working
-  launcher. Use the native eframe window rather than a webview renderer unless a
-  demonstrated blocker requires revisiting that choice.
+- This is a working eframe/egui desktop launcher with persisted configuration,
+  trusted install/update/verification, embedded authentication, managed Linux
+  Wine preparation, direct launch, and startup supervision. Windows and broader
+  live acceptance remain incomplete. Keep the native eframe window rather than
+  replacing it with a webview renderer unless a demonstrated blocker requires
+  revisiting that choice.
 - eframe/egui is pinned to `0.35.0`; keep its crate versions aligned.
 - Rust comes from devenv's nightly channel (used to enable the Cranelift codegen
   backend for fast dev builds) and the generated lock file makes each
@@ -63,7 +66,7 @@ all later behavior.
 ## Product Boundaries
 
 - Own install, update, verify, repair, browser-login handoff, process launch,
-  startup supervision, and clear diagnostics.
+  startup supervision, and actionable status/errors.
 - Do not own parties, matchmaking, ready checks, social features, game
   allocation, match startup, gameplay, or post-frontend automation.
 - Do not emulate Riot Client Services or LeagueClient.
@@ -88,14 +91,22 @@ all later behavior.
   storage solely to provide login reuse. The login window starts hidden: launcher
   code reads only the presence of the Riot session cookie (`ssid`) to decide
   whether the window must appear (a usable session completes auto-login with no
-  window; a missing or stale session reveals the window). It never persists,
-  exports, copies, serializes, backs up, migrates, or includes profile contents
-  in diagnostics. Isolate the profile from configuration and updater data,
-  restrict it to the current OS user, and provide a clear sign-in-data action
+  window; a missing or stale session reveals the window). Launcher code never
+  persists, exports, copies, serializes, backs up, migrates, or includes profile
+  contents in diagnostics. Isolate the profile from configuration and updater
+  data, restrict it to the current OS user, and provide a clear sign-in-data action
   that deletes the whole profile after its webview closes.
-- Outside that dedicated browser-engine profile, do not persist access tokens,
-  passwords, cookies, lockfile secrets, account identifiers, or authenticated
-  traffic. If a validated future flow requires a launcher-managed refresh
+- The one approved exception outside the profile is `<data-root>/account.json`:
+  a display-only record containing exactly the Riot account id (`sub`), game
+  name, and tagline read by the dedicated auth flow. It may be loaded at startup
+  solely to display/reuse the account presentation. Restrict it to the current
+  OS user; delete it with Clear sign-in data; and exclude it from diagnostics,
+  support output, logs, backup, and migration. Do not treat the current claim
+  decoding as cryptographic ID-token signature validation.
+- Outside that account presentation record and the dedicated browser-engine
+  profile, do not persist access or refresh tokens, passwords, cookies, auth
+  codes, PKCE verifiers, lockfile secrets, or authenticated traffic. If a
+  validated future flow requires a launcher-managed refresh
   credential, store it only through Windows protected credential storage, never
   in files or updater state, and define expiry, rotation, revocation, and
   deletion behavior before implementation.
@@ -166,8 +177,9 @@ when validating release packaging behavior; release builds do not enable
   agent shell itself: its working directory and devenv paths may contain
   "spatula". Use the exact process name match only, never a
   substring/full-command match:
-  `for p in $(pgrep -x spatula); do kill "$p"; done` (this also kills the wrapper
-  shells whose `comm` is `bash`, so nothing else). Do not use `pkill -f spatula`.
+  `for p in $(pgrep -x spatula); do kill "$p"; done`. This matches only processes
+  whose `comm` is exactly `spatula`; it does not match wrapper shells whose
+  `comm` is `bash`. Do not use `pkill -f spatula`.
   The host-specific background relaunch command is in `AGENTS.local.md`. The
   egui MCP server reconnects on `tools.egui.attach`, but disconnect first if the
   app was relaunched.
@@ -187,7 +199,8 @@ accepted as an alias for `ensure`. `verify` checks the managed installation,
 while `ensure`, `repair`, and `update` may change it. `run` reconciles the
 installation and then performs interactive authorization and launch; `launch`
 requires an already-current installation but still authorizes and starts the
-client. `clear-sign-in-data` deletes the dedicated login profile. Treat commands
+client. `clear-sign-in-data` deletes the dedicated login profile and
+`account.json`. Treat commands
 that mutate state, open authentication, or launch TFTClient as explicit live
 operations subject to the same safety rules as their GUI equivalents.
 

@@ -10,7 +10,7 @@ interactive browser authentication, and opening TFTClient. After readiness,
 TFTClient owns all later behavior.
 
 Linux is the current development focus; Windows compatibility is kept in mind
-from the start so the product does not grow a Windows-only architecture. The
+from the start so the product does not grow a Linux-only architecture. The
 validated behavior originated in the external `tft-launcher-experiments`
 reference. Its deterministic boundaries are implemented here; live acceptance
 requirements remain explicitly separate.
@@ -27,7 +27,9 @@ All launcher-owned paths are derived from that one root:
 
 ```text
 installs/pbe
-cache/verification.sqlite3
+cache/
+verification.sqlite3
+account.json
 client/{persistence,integration,sessions}
 auth-profile
 wine/{runtime,prefix,.runtime-state.json}
@@ -59,8 +61,16 @@ must authenticate: a profile that still holds a usable Riot session lets the
 authorization redirect complete automatically with no window at all, while a
 missing or no-longer-accepted session reveals the window for interactive login.
 The hidden auto-login path and the window-reveal path were validated live on the
-Linux test host; MFA and code-plus-PKCE consumption by TFTClient remain explicit
-live acceptance requirements.
+Linux test host. Separately, one managed run was observed reaching the client's
+Authorized and Home readiness signals; this does not establish repeatability or
+complete ordinary-login/MFA acceptance.
+
+The auth flow may also read a display-only account identity and persist exactly
+the account id, game name, and tagline in `<data-root>/account.json` for display
+across launcher startup. The file is current-user-only, deleted with Clear sign-in
+data, and excluded from diagnostics, support output, logs, backup, and migration.
+It contains no access/refresh token, password, cookie, auth code, or PKCE verifier,
+and the current claim decoding is not cryptographic ID-token signature validation.
 
 ## Platform Strategy
 
@@ -102,15 +112,18 @@ Rust follows the nightly channel resolved by devenv. eframe/egui is
 pinned to `0.35.0`; the app renders with the native eframe window rather than a
 system webview.
 
-Logs go to stderr. Set `RUST_LOG` to tune verbosity (default `info`);
+Launcher logs go to stderr. Set `RUST_LOG` to tune verbosity (default `info`);
 `RUST_LOG=debug` shows per-variable configuration resolution and operation phase
 transitions, e.g. `RUST_LOG=debug dev`. Log lines never include credentials or
-process arguments.
+process arguments. The production readiness adapter reads only fresh content
+needed to detect the allowlisted Authorized, Unauthorized, and Home signals; it
+retains only a bounded matching tail. Agents and tests must not broadly inspect
+or retain Riot/Wine logs, which can contain sensitive account or session data.
 
 ## Product Boundaries
 
 Spatula owns install, update, verify, repair, browser-login handoff, process
-launch, startup supervision, and clear diagnostics. It does not emulate Riot
+launch, startup supervision, and actionable status/errors. It does not emulate Riot
 Client Services or LeagueClient, and it does not own parties, matchmaking, ready
 checks, social features, game allocation, match startup, gameplay, or
 post-frontend automation.

@@ -40,14 +40,25 @@ That presence check drives whether the login window is shown (see "Login window
 visibility" below). Cookie contents are never persisted, exported, copied, or
 edited by launcher code. This knowingly trades standards conformance and
 additional credential-bearing local state for an unprivileged callback
-interception path and cross-launch login reuse. Riot acceptance and the complete
-TFT code-plus-PKCE flow still require live validation.
+interception path and cross-launch login reuse. This callback/window evidence is
+separate from the later observed managed run that reached the client's Authorized
+and Home signals.
 
 The profile is isolated from launcher configuration, updater state, diagnostics,
 support archives, backup, and migration. A clear-sign-in-data action destroys
 the entire profile after browser processes release it. This design does not
 claim that WebKitGTK encrypts its profile at rest; on Linux, OS-user file
 permissions are part of the accepted local-security trade-off.
+
+The approved account presentation feature is separate from the opaque profile.
+The dedicated auth flow may read account id (`sub`), game name, and tagline and
+persist exactly those fields in `<data-root>/account.json` for display across
+launcher startup. That current-user-only record is deleted with Clear sign-in
+data and excluded from diagnostics, support output, logs, backup, and migration.
+It may not contain access/refresh tokens, passwords, cookies, auth codes, or PKCE
+verifiers. The current implementation checks issuer, audience, nonce, and required
+claims but does not cryptographically verify the ID-token signature; it must not
+be presented as validated proof of account ownership.
 
 ## Login window visibility
 
@@ -169,10 +180,12 @@ bounded, opt-in runs:
   run was terminated after confirming the window.
 
 The one-use authorization code from the live hidden-path run was observed but
-not persisted, printed, or retained. The complete login and MFA experience,
-whether `teamfighttactics-client` accepts the embedded user-agent over the full
-flow, and whether TFTClient consumes the intercepted code plus verifier remain
-explicit live acceptance requirements.
+not persisted, printed, or retained. This run validates hidden-profile callback
+interception and visibility only. Separately, a managed launcher run was observed
+reaching the shipping-process, Authorized, and Home readiness boundary, showing
+that TFTClient accepted launch authorization in that run. The complete ordinary
+login/MFA experience and repeatability remain explicit live acceptance
+requirements.
 
 No credential or cookie contents, account data, authenticated traffic, Riot
 logs, or installed-client private state were read or retained during this

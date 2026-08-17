@@ -18,23 +18,20 @@ views {
     '''
 
     user -> spatula.ui "opens launcher for the first time"
-    spatula.ui -> spatula.operation "starts onboarding, no storage yet"
-    spatula.operation -> spatula.config "reports missing / invalid preferences"
+    spatula.ui -> spatula.config "loads preferences; reports missing / invalid"
 
     user -> spatula.ui "picks a storage directory in the native picker"
-    spatula.ui -> spatula.operation "validates storage candidate"
-    spatula.operation -> spatula.config "derives and validates layout"
+    spatula.ui -> spatula.config "derives and validates candidate layout on a worker"
     spatula.config -[readsWrites]-> file-storage "probes the candidate root"
-    spatula.config <- file-storage "layout valid; free space checked"
+    spatula.config <- file-storage "layout valid; storage access confirmed"
 
-    spatula.ui <- spatula.operation "validation result (Continue enabled)"
+    spatula.ui <- spatula.config "validation result (Continue enabled)"
 
     user -> spatula.ui "chooses 'Finish setup' or 'Sign in when I play'"
-    spatula.ui -> spatula.operation "persist preferences"
-    spatula.operation -> spatula.config "save preferences atomically"
+    spatula.ui -> spatula.config "build runtime, save preferences atomically"
     spatula.config -[readsWrites]-> file-storage "writes preferences.json"
 
-    spatula.ui <- spatula.operation "setup complete; home ready"
+    spatula.ui <- spatula.config "activate AppRuntime; home ready"
   }
 
   // ── Install & play ───────────────────────────────────────────────────────
@@ -43,16 +40,16 @@ views {
     #use-case
     title "Use case · Install & play"
     description '''
-      Home shows 'Install & play' when the managed install is absent. Ensure
-      resolves the trusted PBE target and reconciles the install, then the
-      player is authorized and the client launched.
+      Home shows 'Install & play' when the managed install is absent. The home
+      action requests Run: Run resolves and reconciles the trusted PBE target,
+      prepares the runtime, authorizes the player, and launches the client.
+      Standalone Ensure reconciles only and does not authorize or launch.
     '''
 
     user -> spatula.ui "clicks 'Install & play'"
-    spatula.ui -> spatula.operation "requests Ensure" {
-      description "Ensure makes sure the client is installed, current, and healthy, then authorizes and launches it."
+    spatula.ui -> spatula.operation "requests Run" {
+      description "Run reconciles the client to a current healthy release, then authorizes and launches it. Standalone Ensure stops after reconcile."
     }
-    spatula.operation -> spatula.config "loads preferences and layout"
     spatula.operation -> spatula.updater "resolves trusted target"
     spatula.updater.inspector -> spatula.services "resolve patchline and release"
     spatula.services -> riot-publishing "GET patchline + release list + manifest"
@@ -61,11 +58,15 @@ views {
     }
     spatula.updater.inspector <- spatula.services "exactly-one trusted release"
 
-    spatula.updater.transaction -> file-storage "stage verified generation"
-    spatula.updater.transaction -> file-storage "promote and commit; write install state"
+    spatula.updater.transaction -> file-storage "stage replacement; write and reload install state"
+    spatula.updater.transaction -> spatula.updater.health "verify staged tree (uncached)"
+    spatula.updater.transaction -> file-storage "back up old root; promote staged generation"
+    spatula.updater.transaction -> spatula.updater.health "deep-verify active tree"
+    spatula.updater.transaction -> file-storage "commit; remove backup and work set"
     spatula.operation <- spatula.updater "reconcile done: install current + healthy" {
       description "The staged client generation passed verification, was promoted into place, and was committed. The install now classifies as current and healthy."
     }
+    spatula.operation -> spatula.runtime "finish managed runtime and prefix preparation"
 
     spatula.operation -> spatula.auth "acquire one-use authorization"
     spatula.auth.broker -> spatula.platform "open embedded login webview"
@@ -73,6 +74,7 @@ views {
     spatula.platform <- riot-auth "one-use authorization code"
     spatula.auth.broker <- spatula.platform "validated callback"
     spatula.operation <- spatula.auth "ephemeral AuthorizationKey"
+    spatula.operation -> spatula.auth.identity "best-effort refresh of display identity"
 
     spatula.operation -> spatula.client "launch with authorization key"
     spatula.client -[launches]-> tft-client "start bootstrap; hand over the key"
@@ -101,12 +103,14 @@ views {
     }
     spatula.operation -> spatula.updater "quick-verify current install"
     spatula.updater.health -> file-storage "reuse verification cache when fresh"
+    spatula.operation -> spatula.runtime "finish managed runtime and prefix preparation"
 
     spatula.operation -> spatula.auth "acquire one-use authorization"
     spatula.auth.broker -> spatula.platform "open embedded login webview"
     spatula.platform -> riot-auth "authorization-code + PKCE flow"
     spatula.platform <- riot-auth "one-use authorization code"
     spatula.operation <- spatula.auth "ephemeral AuthorizationKey"
+    spatula.operation -> spatula.auth.identity "best-effort refresh of display identity"
 
     spatula.operation -> spatula.client "launch with authorization key"
     spatula.client -[launches]-> tft-client "start bootstrap; hand over the key"
@@ -125,30 +129,32 @@ views {
     title "Use case · Update & play"
     description '''
       Home shows 'Update & play' when the installed release is older than the
-      trusted current one. Update reconciles to the newer generation (backing
-      up and keeping the last known-good until commit), then authorizes and
-      launches.
+      trusted current one. The home action requests Run: Run stages and verifies
+      the replacement before backing up the last known-good and promoting it,
+      then authorizes and launches. Standalone Update stops after reconcile.
     '''
 
     user -> spatula.ui "clicks 'Update & play'"
-    spatula.ui -> spatula.operation "requests Update" {
-      description "Update installs the newer client release while keeping the last working copy until the swap is confirmed safe, then authorizes and launches."
+    spatula.ui -> spatula.operation "requests Run" {
+      description "Run reconciles to the newer release while keeping the last working copy until commit, then authorizes and launches. Standalone Update does not launch."
     }
     spatula.operation -> spatula.updater "resolve trusted target"
     spatula.updater.inspector -> spatula.services "fetch latest release"
     spatula.services <- riot-publishing "current release manifest"
     spatula.updater.inspector <- spatula.services "newer release; downgrade refused"
 
-    spatula.updater.transaction -> file-storage "back up current generation"
     spatula.updater.transaction -> file-storage "stage and verify new generation"
+    spatula.updater.transaction -> file-storage "back up current generation"
     spatula.updater.transaction -> file-storage "promote staged generation"
     spatula.updater.transaction -> file-storage "deep-verify active tree, commit"
     spatula.updater.transaction -> file-storage "drop backup, clear bundle work set"
+    spatula.operation -> spatula.runtime "finish managed runtime and prefix preparation"
 
     spatula.operation -> spatula.auth "acquire one-use authorization"
     spatula.auth.broker -> spatula.platform "open embedded login webview"
     spatula.platform <- riot-auth "one-use authorization code"
     spatula.operation <- spatula.auth "ephemeral AuthorizationKey"
+    spatula.operation -> spatula.auth.identity "best-effort refresh of display identity"
 
     spatula.operation -> spatula.client "launch with authorization key"
     spatula.client -[launches]-> tft-client "start bootstrap; hand over the key"
@@ -167,23 +173,28 @@ views {
     title "Use case · Repair & play"
     description '''
       Home shows 'Repair & play' when the managed install is damaged (missing,
-      modified, or obsolete files). Repair re-materializes the damaged files
-      from verified bundles without touching excluded user-data paths.
+      modified, or obsolete files). The home action requests Run: Run reconciles
+      a verified replacement generation without touching excluded user-data
+      paths, then authorizes and launches. Standalone Repair stops after
+      reconcile.
     '''
 
     user -> spatula.ui "clicks 'Repair & play'"
-    spatula.ui -> spatula.operation "requests Repair" {
-      description "Repair re-materialises only the damaged files from the original content-addressed bundles without touching user data, then authorizes and launches."
+    spatula.ui -> spatula.operation "requests Run" {
+      description "Run repairs through the common reconcile engine, then authorizes and launches. Standalone Repair does not launch."
     }
     spatula.operation -> spatula.updater "inspect: classification is Damaged"
     spatula.updater.health -> file-storage "report missing / damaged paths"
-    spatula.updater.transaction -> file-storage "re-stage damaged files from bundles"
-    spatula.updater.transaction -> file-storage "verify staged tree, promote, commit"
+    spatula.updater.transaction -> file-storage "stage replacement from verified bundles"
+    spatula.updater.transaction -> spatula.updater.health "verify staged tree (uncached)"
+    spatula.updater.transaction -> file-storage "back up old root; promote; deep-verify; commit"
+    spatula.operation -> spatula.runtime "finish managed runtime and prefix preparation"
 
     spatula.operation -> spatula.auth "acquire one-use authorization"
     spatula.auth.broker -> spatula.platform "open embedded login webview"
     spatula.platform <- riot-auth "one-use authorization code"
     spatula.operation <- spatula.auth "ephemeral AuthorizationKey"
+    spatula.operation -> spatula.auth.identity "best-effort refresh of display identity"
 
     spatula.operation -> spatula.client "launch with authorization key"
     spatula.client -[launches]-> tft-client "start bootstrap; hand over the key"
@@ -201,27 +212,18 @@ views {
     #use-case
     title "Use case · Verify"
     description '''
-      Manual / status check. Quick verification reuses the verification cache
-      when stamp and size match; a stale or absent record falls back to full
-      content hashing (Deep). The result drives the home-screen action.
+      Explicit Verify is a read-only Deep verification. It ignores the
+      verification cache and content-hashes managed files. Routine Inspect and
+      Run health classification may use the Quick cache-backed path instead.
     '''
 
     user -> spatula.ui "runs a status check / verify"
     spatula.ui -> spatula.operation "requests Verify" {
       description "Verify classifies the managed installation as current, outdated, or damaged without changing anything."
     }
-    spatula.operation -> spatula.updater "inspect install"
-    spatula.updater.health -> file-storage "read verification cache"
-
-    alt {
-      when "stamp + size match" {
-        spatula.updater.health <- file-storage "cached hash reused"
-      }
-      else "stale or absent record" {
-        spatula.updater.health -> file-storage "deep content hash"
-        spatula.updater.health <- file-storage "verified paths recorded"
-      }
-    }
+    spatula.operation -> spatula.updater "deep-verify install"
+    spatula.updater.health -> file-storage "hash managed content; ignore cache reads"
+    spatula.updater.health -> spatula.updater.cache "refresh file verification metadata"
 
     spatula.operation <- spatula.updater "HealthReport (Current / Outdated / Damaged / ...)"
     spatula.ui <- spatula.operation "action updated accordingly"
@@ -234,8 +236,10 @@ views {
     title "Use case · Sign in"
     description '''
       Interactive login. A single bounded OAuth attempt runs in the embedded
-      login webview; the one-use authorization key and PKCE verifier live in
-      memory only and are discarded after launch. Unused material is zeroized.
+      login webview. SignIn does not launch the client: it drops the unused
+      one-use authorization key, then attempts a secondary hidden account
+      identity presentation refresh. Authorization material and access tokens
+      are never persisted.
     '''
 
     user -> spatula.ui "chooses to sign in"
@@ -243,21 +247,18 @@ views {
       description "SignIn opens the interactive browser login. A single bounded OAuth attempt runs in the embedded webview; the one-use authorization key and PKCE verifier are kept in memory only and zeroized after use."
     }
     spatula.operation -> spatula.auth "acquire authorization (bounded attempt)"
-    spatula.auth.broker -> spatula.profile "prepare isolated login profile"
+    spatula.auth.broker -> spatula.auth.profile "prepare isolated login profile"
     spatula.auth.broker -> spatula.platform "open embedded login webview"
     spatula.platform -> riot-auth "authorization-code + PKCE (S256)"
     spatula.platform <- riot-auth "intercepted localhost callback"
     spatula.auth.broker <- spatula.platform "validated one-use code"
     spatula.operation <- spatula.auth "AuthorizationKey (memory only)"
-
-    alt {
-      when "authorization accepted" {
-        spatula.ui <- spatula.operation "'Sign in when I play' → authorized for this launch"
-      }
-      else "rejected" {
-        spatula.ui <- spatula.operation "'Sign-in failed'; one retry allowed"
-      }
-    }
+    spatula.operation -> spatula.auth.identity "refresh account presentation using browser session"
+    spatula.auth.identity -> spatula.platform "run hidden identity authorize navigation"
+    spatula.platform -> riot-auth "implicit identity presentation request"
+    spatula.auth.identity <- spatula.platform "callback with ID token and access token"
+    spatula.auth.identity -[readsWrites]-> file-storage "persist only account id + game name + tagline to account.json"
+    spatula.ui <- spatula.operation "show refreshed identity when available; SignIn completed"
   }
 
   // ── Clear sign-in data ───────────────────────────────────────────────────
@@ -267,8 +268,8 @@ views {
     #state
     title "Use case · Clear sign-in data"
     description '''
-      Deletes the entire opaque browser profile after its webview closes. The
-      profile is never inspected; only whole-profile removal is supported.
+      Deletes the entire opaque browser profile after its webview closes and
+      deletes the narrow display-only account.json record.
     '''
 
     user -> spatula.ui "chooses 'Clear sign-in data'"
@@ -276,9 +277,10 @@ views {
       description "ClearSignInData removes the whole opaque login profile after its webview closes, so the next launch signs in fresh."
     }
     spatula.operation -> spatula.auth "clear sign-in data"
-    spatula.auth.broker -> spatula.profile "delete whole profile after webview closes"
-    spatula.profile -[manages]-> file-storage "remove auth-profile directory"
-    spatula.operation <- spatula.auth "profile removed"
+    spatula.auth.identity -[manages]-> file-storage "remove account.json"
+    spatula.auth.broker -> spatula.auth.profile "delete whole profile after webview closes"
+    spatula.auth.profile -[manages]-> file-storage "remove auth-profile directory"
+    spatula.operation <- spatula.auth "profile and display identity removed"
     spatula.ui <- spatula.operation "shows 'Sign-in data cleared'"
   }
 
@@ -294,16 +296,14 @@ views {
     '''
 
     user -> spatula.ui "opens Settings, picks a new data root"
-    spatula.ui -> spatula.operation "revalidate candidate root"
-    spatula.operation -> spatula.config "derive and validate layout"
+    spatula.ui -> spatula.config "derive and revalidate candidate layout on a worker"
     spatula.config -[readsWrites]-> file-storage "probe the candidate root"
-    spatula.ui <- spatula.operation "validation result"
+    spatula.ui <- spatula.config "validation result"
 
     user -> spatula.ui "confirms the change"
-    spatula.ui -> spatula.operation "save new preferences"
-    spatula.operation -> spatula.config "save atomically, activate new runtime"
+    spatula.ui -> spatula.config "build replacement runtime; save atomically"
     spatula.config -[readsWrites]-> file-storage "write preferences.json"
-    spatula.ui <- spatula.operation "new AppRuntime active; old root untouched"
+    spatula.ui <- spatula.config "activate new AppRuntime; old root untouched"
   }
 
   // ── Transactional reconcile (internals) ──────────────────────────────────

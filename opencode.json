@@ -20,11 +20,5 @@
         "LIKEC4_WORKSPACE": "./docs/likec4"
       }
     }
-  },
-  "references": {
-    "dioxus": {
-      "repository": "DioxusLabs/dioxus",
-      "description": "Upstream Dioxus framework and examples. This project currently targets the pinned 0.8 alpha release, so verify APIs against that release before implementation."
-    }
   }
 }

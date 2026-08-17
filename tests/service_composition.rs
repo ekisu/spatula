@@ -18,6 +18,20 @@ fn service_composes_without_a_wine_runtime_and_can_clear_an_absent_profile() {
     .unwrap();
 
     let service = build_operation_service(&config).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in [
+            config.storage.client(),
+            config.storage.auth_profile(),
+            config.storage.wine_prefix(),
+        ] {
+            assert_eq!(
+                std::fs::metadata(directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
     let snapshots = service.subscribe();
     snapshots.recv().unwrap();
     service.request(OperationRequest::ClearSignInData).unwrap();
@@ -33,7 +47,39 @@ fn service_composes_without_a_wine_runtime_and_can_clear_an_absent_profile() {
             break;
         }
     }
-    assert!(!data_root.exists());
+    assert!(data_root.join("client").is_dir());
+    assert!(!config.storage.auth_profile().exists());
+    assert!(config.storage.wine_prefix().is_dir());
+}
+
+#[test]
+fn clear_sign_in_data_fails_when_account_identity_cannot_be_deleted() {
+    let temporary = TempDir::new().unwrap();
+    let data_root = temporary.path().join("launcher-data");
+    let config = RuntimeConfig::new(
+        ConfigurationSource::Environment,
+        LauncherPreferences::new(&data_root, "en_US").unwrap(),
+        CapabilitySources::default(),
+    )
+    .unwrap();
+    let service = build_operation_service(&config).unwrap();
+    std::fs::create_dir(config.storage.account_identity()).unwrap();
+    let snapshots = service.subscribe();
+    snapshots.recv().unwrap();
+
+    service.request(OperationRequest::ClearSignInData).unwrap();
+
+    loop {
+        let snapshot = snapshots.recv_timeout(Duration::from_secs(1)).unwrap();
+        if snapshot.phase == OperationPhase::Failed {
+            assert_eq!(
+                snapshot.failure.unwrap().classification(),
+                FailureCode::Filesystem
+            );
+            break;
+        }
+    }
+    assert!(config.storage.auth_profile().is_dir());
 }
 
 #[test]

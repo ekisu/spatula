@@ -35,8 +35,9 @@ views {
     description '''
       Operation Service is the sole composer: updater, auth, client, and
       runtime never call each other directly. Platform Integration provides
-      concrete OS behavior; External Services Client is the only outbound
-      network boundary.
+      concrete OS behavior; External Services Client is the launcher's bounded
+      HTTP boundary for managed release and runtime acquisition. The embedded
+      browser and TFTClient separately contact Riot account authentication.
     '''
 
     include *
@@ -52,7 +53,7 @@ views {
     style spatula.ui { color primary }
     style spatula.operation { color primary }
     style spatula.updater, spatula.auth, spatula.client, spatula.runtime { color secondary }
-    style spatula.platform, spatula.services, spatula.config, spatula.diagnostics { color muted }
+    style spatula.platform, spatula.services, spatula.config { color muted }
     style tft-client { color success }
   }
 
@@ -88,7 +89,9 @@ views {
     description '''
       Broker drives the bounded OAuth authorization-code attempt with PKCE and
       validates the localhost callback; Opaque Browser Profile isolates the
-      credential-bearing login surface and is deleted whole on sign-out.
+      credential-bearing login surface. A secondary hidden presentation pass
+      refreshes a narrow display-only account identity. Clear-sign-in-data
+      deletes both the profile and account.json; access tokens are not retained.
     '''
 
     include *
@@ -97,7 +100,7 @@ views {
     include file-storage
 
     style spatula.auth.broker { color primary }
-    style spatula.auth.profile { color muted }
+    style spatula.auth.profile, spatula.auth.identity { color muted }
   }
 
   // ── Deployment ───────────────────────────────────────────────────────────

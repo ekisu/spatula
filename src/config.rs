@@ -258,6 +258,7 @@ impl StorageLayout {
         }
         validate_expected_file(self.wine_runtime_state())?;
         validate_expected_file(self.verification_cache())?;
+        validate_expected_file(self.account_identity())?;
         probe_storage_access(&self.data_root)
     }
 

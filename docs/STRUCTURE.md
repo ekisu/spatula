@@ -6,22 +6,23 @@ The modular-monolith structure and its deterministic offline vertical slices are
 implemented. This remains an implementation guide, not a claim that rewriting
 experimental behavior promoted its evidence to production readiness.
 
-The trusted updater, transactional reconcile, PKCE/callback boundary, browser-
-profile lifecycle, direct-client settings, startup supervision, platform process
-ownership, operation orchestration, diagnostics, and UI actions are covered by
-offline tests. Strict persisted preferences or an explicit environment adapter
-produce one immutable runtime configuration and one derived storage layout.
+The trusted release discovery/updater, transactional reconcile, PKCE/callback
+boundary, display-only account identity, browser-profile lifecycle, direct-client
+settings, startup supervision, platform process ownership, operation
+orchestration, and UI actions are covered by offline tests. Strict persisted
+preferences or an explicit environment adapter produce one immutable runtime
+configuration and one derived storage layout.
 The managed Linux runtime core also has offline coverage for bounded download,
 digest verification, safe staged extraction, strict state, and managed Wine path
 validation, and a live `run` has reached `phase Client ready` and handed off to
 a running TFT client (observed; see `docs/linux-wine-launch-findings.md`).
-Client RMAN/RBUN release discovery and product activation remain blocked on an
-approved publisher and provenance policy.
 Updater services remain available when launch-only runtime capabilities are
 missing. The dedicated embedded Riot browser host runs in a
-separate event-loop process and preserves the validated callback interception,
-but login, MFA, profile reuse, and code consumption require explicit live
-acceptance. Windows execution, clean-machine
+separate event-loop process and preserves the validated callback interception.
+Hidden-profile callback/window behavior has bounded live observations; separately,
+one managed run observed the client reach Authorized and Home. Repeatable
+ordinary login/MFA remains an explicit live acceptance gate. Windows execution,
+clean-machine
 prerequisites, a retained signed old-to-new release transition, and exhaustive
 full-size crash injection also remain live validation requirements.
 
@@ -41,13 +42,13 @@ platform, and UI contracts are established.
 - Keep Windows and Linux differences behind explicit implementations rather
   than scattered platform conditionals.
 - Keep one-use authorization material out of UI state, persisted state,
-  diagnostics, and general-purpose errors.
+  logs, support output, and general-purpose errors.
 - Make the default test suite deterministic and independent of Riot services,
   installed clients, Wine prefixes, accounts, and browsers.
 - Split modules when responsibilities differ; split crates only after their
   contracts are proven.
 
-## Target Layout
+## Current Layout
 
 ```text
 spatula/
@@ -82,6 +83,7 @@ spatula/
 |   |   |-- mod.rs
 |   |   |-- broker.rs
 |   |   |-- callback.rs
+|   |   |-- identity.rs
 |   |   |-- profile.rs
 |   |   |-- request.rs
 |   |   `-- secret.rs
@@ -96,7 +98,6 @@ spatula/
 |   |   `-- linux.rs
 |   |-- runtime.rs
 |   |-- config.rs
-|   |-- diagnostics.rs
 |   |-- error.rs
 |   `-- services.rs
 `-- tests/
@@ -108,7 +109,7 @@ spatula/
     |-- updater_safety.rs
     |-- updater_transaction.rs
     |-- client_supervision.rs
-    `-- diagnostics.rs
+    `-- live_clean_install_benchmark.rs
 ```
 
 Files are introduced only when their responsibility is implemented. RMAN, RBUN,
@@ -179,7 +180,7 @@ The operation layer owns sequencing, operation-wide cancellation, retry policy,
 and conversion of subsystem events into user-facing snapshots. It does not
 implement RMAN parsing, OAuth callback validation, or process discovery.
 
-`operation/model.rs` should define typed requests, phases, progress, outcomes,
+`operation/model.rs` defines typed requests, phases, progress, outcomes,
 and cancellation state. Human-readable messages supplement these types; they
 must not be the protocol between the UI and launcher.
 
@@ -206,7 +207,7 @@ must not be the protocol between the UI and launcher.
 - Install locking, staging, journal recovery, promotion, validation, rollback,
   commit, and cleanup.
 
-Its public surface should be narrow: inspect/verify, plan, and reconcile. The
+Its public surface is narrow: inspect/verify, plan, and reconcile. The
 transaction implementation remains internal so callers cannot skip stage
 verification or promote content directly.
 
@@ -240,10 +241,11 @@ validates `bin/wine` and `bin/wineserver`, and records strict
 Runtime archive traversal paths, external links, special files, duplicate
 entries, and oversized extractions are rejected. Relative links that resolve
 inside the staged archive are preserved and revalidated before activation.
-Runtime replacement and prefix provisioning (including the byte-verified
-DXVK/VKD3D payload install) are implemented and live-observed; broader UI
-status reporting for runtime state remains follow-up work until host packaging
-is approved.
+Initial runtime installation and prefix provisioning (including the byte-verified
+DXVK/VKD3D payload install) are implemented and live-observed. `UpdateAvailable`
+and invalid installed runtimes are currently refused; safe replacement,
+prefix migration/recreation, repair, rollback, and runtime generations remain
+unimplemented.
 
 ### `auth`
 
@@ -252,14 +254,25 @@ generates state and a verifier, opens a dedicated embedded login surface,
 validates the intercepted callback, and returns ephemeral authorization
 material directly to the caller.
 
-`auth/secret.rs` should define purpose-specific secret wrappers that cannot be
+`auth/secret.rs` defines purpose-specific secret wrappers that cannot be
 serialized and do not reveal their contents through `Debug` or `Display`.
 Authorization code and verifier values must never enter app snapshots,
-configuration, diagnostics, updater state, or generic error context. They are
+configuration, logs, support output, updater state, or generic error context.
+They are
 consumed when client launch settings are constructed and dropped immediately
 after startup no longer needs them.
 
-The module does not collect a password, exchange the code for tokens, or define
+The module also owns a separate display-identity request and
+`AccountIdentityStore`. It reads account id (`sub`), game name, and tagline from
+the dedicated auth flow and may persist exactly those fields to
+`<data-root>/account.json` for display across startup. Callback target, state,
+issuer, audience, nonce, and required claims are checked, but the current code
+does not cryptographically verify the ID-token signature. This record is
+presentation metadata, not a credential or proof of account ownership. It is
+current-user-only, deleted with Clear sign-in data, and excluded from
+diagnostics, support output, logs, backup, and migration.
+
+The module does not collect a password, maintain access/refresh tokens, or define
 a launcher-managed token session. The browser engine owns a dedicated persistent
 profile so Riot's login cookies and browser storage can provide reuse across
 launcher runs. Launcher code may choose the profile location and delete the
@@ -273,8 +286,8 @@ The profile is credential-bearing state. It must be separate from configuration,
 updater state, diagnostics, and support archives; restricted to the current OS
 user; and excluded from backup and migration features. Clearing sign-in data
 first closes the login surface and releases browser-engine processes, then
-deletes the entire profile. Codes and PKCE verifiers remain memory-only even
-when the browser profile persists.
+deletes the entire profile and `account.json`. Codes and PKCE verifiers remain
+memory-only even when the browser profile persists.
 
 Spatula intentionally uses an embedded user-agent to avoid the reproduced
 system-browser flow's privileged port-80 listener. This is an explicit deviation
@@ -300,9 +313,11 @@ hidden-window auto-login and page-load-driven reveal behave as designed (the
 `research/webview-redirect-probe` `--hidden-auto` and `--hidden-login` modes).
 The production flow applies that policy to the exact `http://localhost/redirect`
 URI and retains the same state, issuer, error, and code validation as the
-reproduced callback server. Acceptance by Riot's `teamfighttactics-client`,
-complete login and MFA behavior, and code-plus-verifier consumption by TFTClient
-remain live validation requirements.
+reproduced callback server. This probe establishes only callback/window
+mechanics. Separately, the observed managed run reached the client's Authorized
+and Home signals, showing launch authorization was accepted in that run.
+Repeatability and complete ordinary login/MFA behavior remain live validation
+requirements.
 
 ### `client`
 
@@ -357,19 +372,18 @@ time, free-space queries, and process supervision. Define each interface near
 the module that consumes it; avoid a generic abstraction layer that merely
 renames `std` APIs.
 
-### `config`, `diagnostics`, and `error`
+### `config` and `error`
 
-`config.rs` owns schema-versioned, non-sensitive user preferences and resolved
-launcher paths, such as managed root, cache root, locale, and explicit Wine
-configuration. It does not own updater generation state, credentials, or the
-embedded-login profile.
+`config.rs` owns schema-versioned, non-sensitive user preferences and the derived
+storage layout, including the path of `account.json`, managed root, cache root,
+locale, and explicit Wine configuration. It does not own account record contents,
+updater generation state, credentials, or the embedded-login profile.
 
-`diagnostics.rs` receives typed, already-sanitized events and produces bounded
-support information. It should allowlist fields rather than trying to redact
-arbitrary strings after collection. Process arguments, callback URLs, account
-data, private client state, logs, authorization material, and tokens are outside
-its input contract. Browser-profile paths, metadata, files, cookies, and storage
-are also outside its input contract.
+There is currently no diagnostics module or generated support archive. Runtime
+observability consists of typed operation snapshots, typed errors, and launcher
+logs. Errors discard sensitive context at subsystem boundaries; launcher logs
+must not include account fields, callback URLs, profile contents, private client
+state, process arguments, or authorization material.
 
 `error.rs` defines actionable error categories shared at the operation boundary.
 Subsystems can keep more specific internal errors, but conversion must preserve
@@ -395,7 +409,6 @@ operation
   -> auth
   -> client
   -> config
-  -> diagnostics
 
 updater, auth, client
   -> narrow external-service interfaces
@@ -404,8 +417,8 @@ platform
   -> implementations of those interfaces
 ```
 
-No updater, authentication, client, platform, configuration, or diagnostics
-module may depend on the UI framework. `updater`, `auth`, and `client` must not call one
+No updater, authentication, client, platform, or configuration module may depend
+on the UI framework. `updater`, `auth`, and `client` must not call one
 another directly; `operation` composes them. This keeps standalone verification,
 repair, and launch refusal testable without constructing a UI.
 
@@ -442,8 +455,8 @@ Integration tests under `tests/` exercise boundaries through public APIs:
 
 - `operation.rs`: sequencing, refusal paths, one retry with fresh
   authorization, and cancellation propagation.
-- `auth.rs`: PKCE shape, callback host/path/state/issuer checks, timeout, and
-  secret non-disclosure.
+- `auth.rs`: PKCE shape, launch and identity callback validation, display-identity
+  extraction, timeout, profile lifecycle, and secret non-disclosure.
 - `configuration.rs`: strict preferences, environment-adapter fail-closed
   behavior, and derived storage layout.
 - `service_composition.rs`: the operation service wiring, embedded-browser
@@ -456,8 +469,8 @@ Integration tests under `tests/` exercise boundaries through public APIs:
   phase, recovery, commit, and rollback.
 - `client_supervision.rs`: process ownership, timeout/cleanup, log freshness,
   and every readiness-signal combination.
-- `diagnostics.rs`: allowlisted output and regression checks that secrets,
-  arguments, callback URLs, and private paths are never retained.
+- `live_clean_install_benchmark.rs`: explicit opt-in Linux clean-install timing,
+  deep verification, canonical inventory comparison, and transient cleanup.
 
 Tests use temporary synthetic install trees, retained sanitized signed fixtures,
 fake HTTP/browser/process boundaries, and a controllable clock. Normal
@@ -468,9 +481,8 @@ interactive, bounded, and preserve the evidence labels `hypothesis`, `observed`,
 
 ## Growth Rules
 
-Start by extracting the current UI component into `app` and introducing the
-typed `operation` boundary. Port one complete vertical slice at a time rather
-than translating the Python experiment file-for-file.
+Preserve the current modular-monolith boundaries and add behavior as complete
+vertical slices rather than translating the Python experiment file-for-file.
 
 Keep the package as one crate until a module has all of the following:
 
@@ -482,7 +494,7 @@ Keep the package as one crate until a module has all of the following:
 The updater is the most likely future extraction candidate, but only after its
 manifest model, I/O interfaces, event/cancellation contract, and cross-platform
 filesystem semantics stabilize. Do not create separate crates for UI,
-authentication, diagnostics, platform implementations, RMAN, or RBUN merely to
+authentication, platform implementations, RMAN, or RBUN merely to
 mirror conceptual layers.
 
 ## Explicit Non-Goals
@@ -491,4 +503,6 @@ This structure does not add or reserve modules for party, lobby, queue,
 matchmaking, ready-check, game allocation, social, store, inventory, gameplay,
 or post-frontend automation. It does not provide RCS or LeagueClient emulation,
 binary patching, anti-cheat bypass, Vanguard impersonation, TLS weakening, or a
-place to persist account credentials.
+place to persist account credentials. The narrowly scoped display-only
+`account.json` record is not a credential store and must not grow beyond account
+id, game name, and tagline.

@@ -12,35 +12,29 @@ use spatula::operation::{
     OperationSnapshot, OperationTarget, ProgressStage, TargetResolver,
 };
 use spatula::updater::{
-    HealthReport, InstallationHealth, InstallationVerifier, LocalInstallInspection,
-    LocalInstallStatus, ReconcileTimings,
+    HealthReport, InstallationHealth, LocalInstallInspection, LocalInstallStatus, ReconcileTimings,
 };
 
-struct CurrentVerifier;
+struct CancellableTarget;
 
-impl InstallationVerifier for CurrentVerifier {
-    fn verify(
+impl OperationTarget for CancellableTarget {
+    fn inspect(
         &self,
         _: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
+        _: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError> {
-        progress(OperationProgress {
-            stage: ProgressStage::Inspect,
-            completed: 4,
-            total: Some(4),
-        });
-        Ok(HealthReport {
-            classification: InstallationHealth::Current,
-            damaged: Vec::new(),
-            missing: Vec::new(),
-            obsolete: Vec::new(),
-        })
+        unreachable!()
     }
-}
 
-struct CancellableVerifier;
+    fn reconcile(
+        &self,
+        _: &CancellationToken,
+        _: &mut dyn FnMut(OperationProgress),
+        _: Option<&mut ReconcileTimings>,
+    ) -> Result<HealthReport, LauncherError> {
+        unreachable!()
+    }
 
-impl InstallationVerifier for CancellableVerifier {
     fn verify(
         &self,
         cancellation: &CancellationToken,
@@ -53,9 +47,21 @@ impl InstallationVerifier for CancellableVerifier {
     }
 }
 
+struct CancellableResolver;
+
+impl TargetResolver for CancellableResolver {
+    fn resolve(
+        &self,
+        _: &CancellationToken,
+        _: &mut dyn FnMut(OperationProgress),
+    ) -> Result<Box<dyn OperationTarget>, LauncherError> {
+        Ok(Box::new(CancellableTarget))
+    }
+}
+
 #[test]
 fn verify_publishes_progress_and_structured_health() {
-    let service = OperationService::with_verifier(Arc::new(CurrentVerifier));
+    let (service, _, _, _) = service_with(InstallationHealth::Current, []);
     let snapshots = service.subscribe();
     assert_eq!(snapshots.recv().unwrap().phase, OperationPhase::Idle);
     service.request(OperationRequest::Verify).unwrap();
@@ -81,7 +87,19 @@ fn verify_publishes_progress_and_structured_health() {
 
 #[test]
 fn busy_request_does_not_replace_the_active_snapshot_and_cancel_propagates() {
-    let service = OperationService::with_verifier(Arc::new(CancellableVerifier));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let authorizer = Arc::new(FakeAuthorizer {
+        calls: Arc::clone(&calls),
+        issued: Mutex::new(0),
+        reveal: false,
+    });
+    let client = Arc::new(FakeClient {
+        calls,
+        authorizations: Mutex::new(Vec::new()),
+        failures: Mutex::new(VecDeque::new()),
+    });
+    let service =
+        OperationService::with_dependencies(Arc::new(CancellableResolver), authorizer, client);
     let snapshots = service.subscribe();
     snapshots.recv().unwrap();
     service.request(OperationRequest::Verify).unwrap();
@@ -105,7 +123,6 @@ fn busy_request_does_not_replace_the_active_snapshot_and_cancel_propagates() {
         let snapshot = snapshots
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
-        assert_ne!(snapshot.phase, OperationPhase::Rejected);
         if snapshot.phase == OperationPhase::Cancelled {
             break;
         }

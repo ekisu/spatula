@@ -15,8 +15,6 @@ Entry points are named so you can find them in the crate. Read this document
 when changing any code that a client generation passes through, so the
 guarantees stay intact.
 
-_Last verified against commit `5a09dac` (2026-08-02)._
-
 ## The trust chain
 
 The pipeline enforces a dependency chain of trust stages. Each stage must

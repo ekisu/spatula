@@ -4,8 +4,8 @@ This file is the domain reference for anyone (human or agent) working in this
 repository. `AGENTS.md` is the operational manual - commands, test
 environment, and safety rules. `CONTEXT.md` is the vocabulary and the "why":
 what the pieces are called, what they mean, and which invariants a change must
-not break. Read `AGENTS.md` first, then use this file to decode terms and find
-the right doc or module.
+not break. Read this file first, then use `AGENTS.md` for commands, environment,
+and operational safety rules.
 
 The authoritative screen/design reference is the Penpot file `Spatula`; the
 authoritative code-architecture map is `docs/STRUCTURE.md`; the updater
@@ -31,6 +31,7 @@ Everything launcher-owned derives from one data root
 installs/pbe               the managed TFT install (one active generation)
 cache/                     transient bundle work set (deleted after a successful reconcile)
 verification.sqlite3       the updater verification cache (data root, persistent)
+account.json               display-only account id + game name/tagline
 client/{persistence,integration,sessions}  client-owned runtime data
 auth-profile              the embedded-login browser profile (session-cookie presence decides login-window visibility)
 wine/{runtime,prefix,.runtime-state.json}  managed Wine runtime + prefix (Linux)
@@ -95,6 +96,15 @@ this glossary.
   the derived authorization key) are never logged.
 - **Authorization key** - `rso_auth.authorization-key`, the value the client
   consumes at startup. Derived from the one-use code; redacted everywhere.
+- **Account presentation record** - `<data-root>/account.json`, containing only
+  the Riot account id (`sub`), game name, and tagline read through the dedicated
+  auth flow. It is persisted solely for account display/reuse across launcher
+  startup, restricted to the current OS user, deleted with Clear sign-in data,
+  and excluded from diagnostics, support output, logs, backup, and migration.
+  Its claims are checked for expected issuer, audience, nonce, and required
+  fields, but the current implementation does not cryptographically verify the
+  ID-token signature. It is presentation metadata, not a credential or proof of
+  account ownership.
 - **Opaque browser profile** - the persistent, dedicated profile the embedded
   login browser uses so Riot cookies can offer login reuse. It is
   credential-bearing: launcher code deletes the whole profile
@@ -148,7 +158,8 @@ explicit trait so offline tests can replace it. Full mechanics:
 headless entry point. `ensure` (alias `install`) reconciles to current,
 `verify` checks, `repair`/`update` change state, `run` reconciles then
 authorizes and launches, `launch` requires an already-current install,
-`clear-sign-in-data` deletes the login profile. `run` and `launch` retry once
+`clear-sign-in-data` deletes the login profile and account presentation record.
+`run` and `launch` retry once
 on authorization rejection.
 
 ## Invariants a change must preserve
@@ -158,9 +169,12 @@ on authorization rejection.
 - Verify before promote; retain the last known-good generation until commit.
 - One-use authorization material and launch settings never reach logs,
   persistence, diagnostics, or errors.
+- The account presentation exception is limited to account id, game name, and
+  tagline in `account.json`; no access/refresh token, password, cookie, auth
+  code, or PKCE verifier may enter it.
 - The browser profile stays isolated and user-scoped; whole-profile deletion is
-  the only mutation, and only the session-cookie presence check (for login-window
-  visibility) reads from it.
+  the only launcher mutation. Outside the browser engine, only the
+  session-cookie presence check for login-window visibility reads from it.
 - The active client tree is never patched in place.
 - Long-running work never blocks the UI; operations are explicit, cancellable,
   bounded state machines.

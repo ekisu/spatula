@@ -52,7 +52,6 @@ pub enum OperationPhase {
     Ready,
     Completed,
     Cancelled,
-    Rejected,
     Failed,
 }
 
@@ -71,7 +70,6 @@ impl OperationPhase {
             Self::Ready => "Client ready",
             Self::Completed => "Operation complete",
             Self::Cancelled => "Operation cancelled",
-            Self::Rejected => "Operation refused",
             Self::Failed => "Operation failed",
         }
     }
@@ -148,38 +146,6 @@ impl OperationSnapshot {
         }
     }
 
-    pub const fn running(
-        operation_id: OperationId,
-        request: OperationRequest,
-        phase: OperationPhase,
-    ) -> Self {
-        Self {
-            operation_id: Some(operation_id),
-            request: Some(request),
-            phase,
-            progress: None,
-            failure: None,
-            health: None,
-            local_installation: None,
-            current_release_version: None,
-            account: None,
-        }
-    }
-
-    pub const fn rejected(request: OperationRequest, failure: OperationFailure) -> Self {
-        Self {
-            operation_id: None,
-            request: Some(request),
-            phase: OperationPhase::Rejected,
-            progress: None,
-            failure: Some(failure),
-            health: None,
-            local_installation: None,
-            current_release_version: None,
-            account: None,
-        }
-    }
-
     pub const fn failed(
         operation_id: OperationId,
         request: OperationRequest,
@@ -198,24 +164,6 @@ impl OperationSnapshot {
         }
     }
 
-    pub const fn completed(
-        operation_id: OperationId,
-        request: OperationRequest,
-        health: HealthReport,
-    ) -> Self {
-        Self {
-            operation_id: Some(operation_id),
-            request: Some(request),
-            phase: OperationPhase::Completed,
-            progress: None,
-            failure: None,
-            health: Some(health),
-            local_installation: None,
-            current_release_version: None,
-            account: None,
-        }
-    }
-
     pub fn is_active(&self) -> bool {
         self.phase.is_active()
     }
@@ -224,9 +172,7 @@ impl OperationSnapshot {
         match self.phase {
             OperationPhase::Completed | OperationPhase::Ready => Some(OperationOutcome::Completed),
             OperationPhase::Cancelled => Some(OperationOutcome::Cancelled),
-            OperationPhase::Failed | OperationPhase::Rejected => {
-                self.failure.clone().map(OperationOutcome::Failed)
-            }
+            OperationPhase::Failed => self.failure.clone().map(OperationOutcome::Failed),
             OperationPhase::Idle
             | OperationPhase::ResolvingTarget
             | OperationPhase::ReconcilingInstallation

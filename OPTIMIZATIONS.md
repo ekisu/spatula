@@ -398,10 +398,13 @@ be promoted into a trust input.
 
 1. Measure prefix bootstrap independently. `wineboot` is now the largest
    remaining Wine stage at 57-96 seconds, and the leading serial stage after
-   Wine acquisition stopped being the critical path. Investigate unnecessary
-   `wineboot` work; the graphics payload is already reflink-backed and
-   byte-verified, so no copying remains to remove there. Any prefix seed must
-   exclude user, authentication, and host-generated sensitive state.
+   Wine acquisition stopped being the critical path. First validate it with a
+   stable launcher-owned working directory rather than the installed PBE tree;
+   if clean-prefix readiness and an explicit interactive launch still succeed,
+   overlap Wine acquisition, `wineboot`, and graphics setup with PBE reconcile.
+   Current measurements suggest that could hide most of the serial bootstrap.
+   Any prefix seed must exclude user, authentication, account presentation, and
+   host-generated sensitive state.
 2. Improve runtime delivery only for bandwidth and resilience, not wall time:
    download plus extract now totals roughly 36-48 seconds. The release tarball
    still ships unused content (`include/` and the `bin/` dev tools total about
@@ -416,7 +419,16 @@ be promoted into a trust input.
    or unverified Wine stream remains out of scope.
 4. Publish trusted extracted-size metadata so combined disk preflight can be
    accurate without a 32 GiB worst-case reservation.
+5. Consider batching completed-range durability only after defining the required
+   crash-resume guarantee. Each range currently syncs its file and cache
+   directory; a Linux batch barrier could reduce stalls, but this changes resume
+   durability rather than content trust and has no measured benefit yet.
+6. If repeated measurements show the two mandatory tree-verification gates are a
+   critical path, evaluate larger read buffers, storage-aware bounded parallel
+   hashing, and traversal/read ordering. Never replace active Deep verification
+   with cache metadata or remove either staged or active trust gate.
 
-The retained production decision is therefore: keep `3+1` for `Run`, keep four
-PBE workers for standalone updater operations, and target the prefix bootstrap
-stage next rather than broadening updater concurrency.
+The current production decision is therefore: keep `3+1` for `Run`, keep four
+PBE workers and serial materialization for standalone updater operations, retain
+both verification gates, and target safe prefix-bootstrap overlap next rather
+than broadly increasing updater concurrency.
