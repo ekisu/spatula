@@ -3,11 +3,13 @@
 Spatula is a cross-platform (Windows + Linux) Rust desktop launcher using
 [egui](https://github.com/emilk/egui) through the
 [eframe](https://github.com/emilk/egui/tree/master/crates/eframe) framework for
-the standalone Teamfight Tactics PBE client. It owns the boundary before
-TFTClient's normal frontend: choosing a launcher-managed installation, checking
-its health, installing or repairing the current trusted release, completing
-interactive browser authentication, and opening TFTClient. After readiness,
-TFTClient owns all later behavior.
+the standalone Teamfight Tactics client. It owns the boundary before TFTClient's
+normal frontend: choosing a launcher-managed installation, checking its health,
+installing or repairing the current trusted release, completing interactive
+browser authentication, and opening TFTClient. PBE and Live use the same direct
+launch boundary; Live release selection and client settings are pinned to the
+freshly confirmed account region. After readiness, TFTClient owns all later
+behavior.
 
 Linux is the current development focus; Windows compatibility is kept in mind
 from the start so the product does not grow a Linux-only architecture. The
@@ -20,15 +22,18 @@ requirements remain explicitly separate.
 The desktop launcher normally loads strict, versioned preferences from the OS
 configuration directory (`$XDG_CONFIG_HOME/spatula/preferences.json`, with the
 usual home-directory fallback, or the Windows roaming application-data
-directory). Preferences contain only an absolute Unicode data root and locale.
-They never contain authorization material.
+directory). Preferences contain only an absolute Unicode data root, locale,
+selected channel, and optional account-confirmed Live region. They never contain
+authorization material or an account identifier.
 
 All launcher-owned paths are derived from that one root:
 
 ```text
 installs/pbe
+installs/live
 cache/
 verification.sqlite3
+verification-live.sqlite3
 account.json
 client/{persistence,integration,sessions}
 auth-profile
@@ -71,6 +76,12 @@ across launcher startup. The file is current-user-only, deleted with Clear sign-
 data, and excluded from diagnostics, support output, logs, backup, and migration.
 It contains no access/refresh token, password, cookie, auth code, or PKCE verifier,
 and the current claim decoding is not cryptographic ID-token signature validation.
+
+Live setup uses the same dedicated browser profile to obtain a validated ID-token
+account and bearer-authorized Riot `userinfo` response. The subjects and platform
+claims must agree, and the supported region is shown for confirmation before the
+region-specific Live track is selected. A persisted Live selection must be
+reconfirmed once per desktop process before mutating its installation.
 
 ## Platform Strategy
 
@@ -116,9 +127,10 @@ Launcher logs go to stderr. Set `RUST_LOG` to tune verbosity (default `info`);
 `RUST_LOG=debug` shows per-variable configuration resolution and operation phase
 transitions, e.g. `RUST_LOG=debug dev`. Log lines never include credentials or
 process arguments. The production readiness adapter reads only fresh content
-needed to detect the allowlisted Authorized, Unauthorized, and Home signals; it
-retains only a bounded matching tail. Agents and tests must not broadly inspect
-or retain Riot/Wine logs, which can contain sensitive account or session data.
+needed to detect the allowlisted Authorized, Unauthorized, Home, Lobby, and
+active-game reconnect signals; it retains only a bounded matching tail. Agents
+and tests must not broadly inspect or retain Riot/Wine logs, which can contain
+sensitive account or session data.
 
 ## Product Boundaries
 

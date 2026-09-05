@@ -3,12 +3,13 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use serde_json::json;
+use spatula::channel::{LiveRegion, ReleaseTrack};
 use spatula::error::{FailureCode, LauncherError};
 use spatula::operation::CancellationToken;
 use spatula::updater::{
     Bundle, ManifestAuthenticator, MetadataResponse, PinnedRmanKey, PublicMetadataSource, Release,
-    ReleaseInspector, RmanChunk, decode_chunk, parse_rman, resolve_artifact, resolve_release,
-    select_target, sieve_url,
+    ReleaseInspector, RmanChunk, decode_chunk, parse_rman, resolve_artifact, resolve_artifact_for,
+    resolve_release, select_target, sieve_url, sieve_url_for,
 };
 
 struct Accept;
@@ -210,6 +211,58 @@ fn public_policy_and_release_are_strictly_allowlisted() {
         .is_err()
     );
     assert!(resolve_release(&json!({"releases": [{"id": "1234567890ABCDEF", "version": "x", "download": {"url": "https://example.com/channels/public/releases/1234567890ABCDEF.manifest"}}]})).is_err());
+}
+
+#[test]
+fn live_discovery_requires_the_explicit_account_region_track() {
+    let config = json!({
+        "keystone.products.teamfighttactics.patchlines.live": {
+            "locale_data": {"available_locales": ["en_US", "pt_BR"], "default_locale": "en_US"},
+            "platforms": {"win": {"configurations": [
+                {
+                    "id": "BR1",
+                    "patch_artifacts": [{
+                        "id": "teamfighttactics",
+                        "type": "patchsieve",
+                        "patchsieve": {
+                            "product": "teamfighttactics",
+                            "version_set": "live-BR1",
+                            "parameters": {"artifact_type_id": "client", "platform": "windows"}
+                        },
+                        "tags": ["videos_pc"]
+                    }],
+                    "excluded_paths": ["TFT/Saved", "Engine/Saved", "TFT/.sentry-native"],
+                    "dependencies": [{"id": "vanguard"}]
+                },
+                {
+                    "id": "NA1",
+                    "patch_artifacts": [{
+                        "id": "teamfighttactics",
+                        "type": "patchsieve",
+                        "patchsieve": {
+                            "product": "teamfighttactics",
+                            "version_set": "live-NA1",
+                            "parameters": {"artifact_type_id": "client", "platform": "windows"}
+                        },
+                        "tags": ["videos_pc"]
+                    }],
+                    "excluded_paths": ["TFT/Saved", "Engine/Saved", "TFT/.sentry-native"],
+                    "dependencies": [{"id": "vanguard"}]
+                }
+            ]}}
+        }
+    });
+    let br1 = ReleaseTrack::live(LiveRegion::Br1);
+    let (artifact, policy) = resolve_artifact_for(&config, br1).unwrap();
+
+    assert_eq!(artifact.version_set, "live-BR1");
+    assert_eq!(policy.components, ["videos_pc"]);
+    assert_eq!(
+        sieve_url_for(&artifact, br1).unwrap(),
+        "https://sieve.services.riotcdn.net/api/v1/products/teamfighttactics/version-sets/live-BR1?q%5Bartifact_type_id%5D=client&q%5Bplatform%5D=windows&q%5Bpublished%5D=true"
+    );
+    assert!(resolve_artifact_for(&config, ReleaseTrack::live(LiveRegion::Euw1)).is_err());
+    assert!(resolve_artifact(&config).is_err());
 }
 
 #[test]

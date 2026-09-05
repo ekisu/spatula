@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::channel::{LiveRegion, ReleaseTrack, TftChannel};
 use crate::error::{FailureCode, LauncherError};
 
-pub const PREFERENCES_SCHEMA_VERSION: u32 = 1;
+pub const PREFERENCES_SCHEMA_VERSION: u32 = 2;
 pub const MAX_PREFERENCES_BYTES: u64 = 64 * 1024;
 const MAX_LOCALE_LENGTH: usize = 32;
 const PREFERENCES_FILE_NAME: &str = "preferences.json";
@@ -20,6 +21,9 @@ pub struct LauncherPreferences {
     schema_version: u32,
     data_root: PathBuf,
     locale: String,
+    channel: TftChannel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_region: Option<LiveRegion>,
 }
 
 impl LauncherPreferences {
@@ -37,6 +41,8 @@ impl LauncherPreferences {
             schema_version: PREFERENCES_SCHEMA_VERSION,
             data_root,
             locale,
+            channel: TftChannel::Pbe,
+            live_region: None,
         })
     }
 
@@ -51,14 +57,25 @@ impl LauncherPreferences {
             schema_version: u32,
             data_root: PathBuf,
             locale: String,
+            #[serde(default)]
+            channel: Option<TftChannel>,
+            #[serde(default)]
+            live_region: Option<LiveRegion>,
         }
 
         let stored: StoredPreferences =
             serde_json::from_slice(bytes).map_err(|_| PreferencesFailure::Malformed)?;
-        if stored.schema_version != PREFERENCES_SCHEMA_VERSION {
-            return Err(PreferencesFailure::UnsupportedSchema(stored.schema_version));
+        match stored.schema_version {
+            1 if stored.channel.is_none() && stored.live_region.is_none() => {
+                Self::new(stored.data_root, stored.locale)
+            }
+            PREFERENCES_SCHEMA_VERSION => Self::new(stored.data_root, stored.locale)?
+                .with_selection(
+                    stored.channel.ok_or(PreferencesFailure::Malformed)?,
+                    stored.live_region,
+                ),
+            version => Err(PreferencesFailure::UnsupportedSchema(version)),
         }
-        Self::new(stored.data_root, stored.locale)
     }
 
     pub fn schema_version(&self) -> u32 {
@@ -71,6 +88,41 @@ impl LauncherPreferences {
 
     pub fn locale(&self) -> &str {
         &self.locale
+    }
+
+    pub const fn channel(&self) -> TftChannel {
+        self.channel
+    }
+
+    pub const fn live_region(&self) -> Option<LiveRegion> {
+        self.live_region
+    }
+
+    pub const fn release_track(&self) -> ReleaseTrack {
+        match (self.channel, self.live_region) {
+            (TftChannel::Live, Some(region)) => ReleaseTrack::live(region),
+            _ => ReleaseTrack::pbe(),
+        }
+    }
+
+    pub fn with_selection(
+        mut self,
+        channel: TftChannel,
+        live_region: Option<LiveRegion>,
+    ) -> Result<Self, PreferencesFailure> {
+        if channel == TftChannel::Live && live_region.is_none() {
+            return Err(PreferencesFailure::Malformed);
+        }
+        self.channel = channel;
+        self.live_region = live_region;
+        Ok(self)
+    }
+
+    pub fn with_data_root(
+        &self,
+        data_root: impl Into<PathBuf>,
+    ) -> Result<Self, PreferencesFailure> {
+        Self::new(data_root, self.locale.clone())?.with_selection(self.channel, self.live_region)
     }
 }
 
@@ -258,6 +310,7 @@ impl StorageLayout {
         }
         validate_expected_file(self.wine_runtime_state())?;
         validate_expected_file(self.verification_cache())?;
+        validate_expected_file(self.live_verification_cache())?;
         validate_expected_file(self.account_identity())?;
         probe_storage_access(&self.data_root)
     }
@@ -282,12 +335,31 @@ impl StorageLayout {
         self.installs().join("pbe")
     }
 
+    pub fn live_install(&self) -> PathBuf {
+        self.installs().join("live")
+    }
+
+    pub fn channel_install(&self, channel: TftChannel) -> PathBuf {
+        match channel {
+            TftChannel::Pbe => self.pbe_install(),
+            TftChannel::Live => self.live_install(),
+        }
+    }
+
     pub fn cache(&self) -> PathBuf {
         self.data_root.join("cache")
     }
 
     pub fn verification_cache(&self) -> PathBuf {
         self.data_root.join("verification.sqlite3")
+    }
+
+    pub fn live_cache(&self) -> PathBuf {
+        self.cache().join("live")
+    }
+
+    pub fn live_verification_cache(&self) -> PathBuf {
+        self.data_root.join("verification-live.sqlite3")
     }
 
     pub fn client(&self) -> PathBuf {
@@ -331,6 +403,17 @@ impl StorageLayout {
     }
 
     pub fn launcher_paths(&self) -> LauncherPaths {
+        self.launcher_paths_for(TftChannel::Pbe)
+    }
+
+    pub fn launcher_paths_for(&self, channel: TftChannel) -> LauncherPaths {
+        if channel == TftChannel::Live {
+            return LauncherPaths {
+                managed_root: self.live_install(),
+                cache_root: self.live_cache(),
+                verification_cache: self.live_verification_cache(),
+            };
+        }
         LauncherPaths {
             managed_root: self.pbe_install(),
             cache_root: self.cache(),
@@ -338,11 +421,13 @@ impl StorageLayout {
         }
     }
 
-    fn derived_directories(&self) -> [PathBuf; 12] {
+    fn derived_directories(&self) -> [PathBuf; 14] {
         [
             self.installs(),
             self.pbe_install(),
+            self.live_install(),
             self.cache(),
+            self.live_cache(),
             self.client(),
             self.client_persistence(),
             self.client_integration(),
@@ -440,6 +525,10 @@ impl RuntimeConfig {
 
     pub fn launcher_paths(&self) -> LauncherPaths {
         self.storage.launcher_paths()
+    }
+
+    pub fn launcher_paths_for(&self, channel: TftChannel) -> LauncherPaths {
+        self.storage.launcher_paths_for(channel)
     }
 }
 

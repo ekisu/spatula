@@ -12,6 +12,8 @@ Persisted configuration, storage onboarding, local and authenticated install
 inspection, transactional reconciliation, embedded authorization, display-only
 account identity, managed Linux Wine preparation, direct launch, readiness
 supervision, Settings root replacement, and clear-sign-in-data are implemented.
+Account-derived Live-region confirmation and isolated Live install management
+are also implemented, including region-bound Live launch.
 This does not promote live evidence: Windows execution, clean-machine support,
 repeatable interactive login/MFA, and broader release-transition acceptance
 remain incomplete.
@@ -20,10 +22,10 @@ remain incomplete.
 
 | State | Location | Contract |
 | --- | --- | --- |
-| User preferences | OS configuration directory | Strict, versioned, non-sensitive data root and locale |
-| Install state | `<root>/installs/pbe/.tft-launcher-state.json` | Updater ownership, release, selection, and generation metadata |
-| Verification cache | `<root>/verification.sqlite3` | Persistent disposable optimization; never a trust input |
-| Bundle work set | `<root>/cache/` | Transient reconcile ranges and partials |
+| User preferences | OS configuration directory | Strict, versioned, non-sensitive data root, locale, selected channel, and optional Live region |
+| Install state | `<root>/installs/{pbe,live}/.tft-launcher-state.json` | Track-pinned updater ownership, release, selection, and generation metadata |
+| Verification cache | `<root>/verification{,-live}.sqlite3` | Channel-isolated disposable optimization; never a trust input |
+| Bundle work set | `<root>/cache/` and `<root>/cache/live/` | Channel-isolated transient reconcile ranges and partials |
 | Account presentation | `<root>/account.json` | Account id, game name, and tagline only; display/reuse across startup |
 | Login profile | `<root>/auth-profile/` | Opaque browser-owned cookie/storage profile |
 | Client state | `<root>/client/` | Opaque private client state |
@@ -61,6 +63,12 @@ links, Riot-tree conflicts, and bounded write/rename/delete access off the UI
 thread. Finishing setup saves preferences atomically and enters the home screen;
 it does not install, authenticate, or launch automatically.
 
+Preferences schema 2 persists the selected channel and optional Live region;
+schema 1 migrates to PBE. Live without a supported region is malformed. A
+persisted Live selection is inspectable at startup but must be reconfirmed from
+the authenticated account once per desktop process before install, update, or
+repair.
+
 Explicit environment mode is a read-only configuration source for CLI,
 development, and bounded experiments. It requires
 `SPATULA_CONFIGURATION_SOURCE=environment` and `SPATULA_DATA_ROOT`; optional
@@ -92,9 +100,13 @@ The home action follows typed state:
 - network failure with owned state: retain the installed version while current
   status remains unknown.
 
-PBE is the only operational channel. Live remains unavailable. One configured
-locale is used for both trusted target selection and client settings; unsupported
-locale selection fails closed.
+PBE and Live support the complete reconcile/authenticate/launch route. Live
+install, update, verify, repair, and launch require account confirmation and use
+region-bound RiotGamesApi settings. CLI Live operations also require an explicit
+`--region` and refuse it unless a fresh authenticated account probe returns the
+same region.
+One configured locale is used for trusted target selection and client settings;
+unsupported locale selection fails closed.
 
 `Ensure`, `Repair`, and `Update` are intents over one transactional reconcile
 engine. Explicit Verify uses deep content verification. `Run` resolves and
@@ -113,9 +125,19 @@ timer.
 Launch authorization uses `teamfighttactics-client`, an authorization code, and
 S256 PKCE. The separate display identity read uses the dedicated profile and the
 `lol` implicit-flow claims only to obtain account id, game name, and tagline.
+After launch authorization closes its browser, this optional presentation flow
+overlaps client startup. It is joined before retrying authorization or completing
+the operation, so browser-profile use stays exclusive and failures remain
+non-fatal. Sign In still finishes the identity read before completing.
 Successful identity reads refresh `account.json`; startup may display the stored
 record before another auth operation runs. Profile existence alone never means an
 account is connected.
+
+Live setup additionally uses the implicit flow's access token only in memory for
+the bounded Riot `userinfo` request. Its `sub` must equal the validated ID-token
+subject and its active platform must agree with the ID-token platform. Only then
+is a supported region presented for confirmation and `account.json` refreshed;
+tokens and raw responses are never persisted.
 
 The hidden-profile callback/window behavior is automated offline and was observed
 live in bounded hidden/reveal runs. Separately, one managed launcher run was
@@ -126,8 +148,8 @@ cryptographic identity validation.
 
 ## Runtime And Readiness
 
-On Linux, `Run` overlaps bounded Wine release discovery/acquisition with PBE
-reconciliation, then initializes the prefix and installs byte-verified
+On Linux, `Run` overlaps bounded Wine release discovery/acquisition with game
+target resolution and reconciliation, then initializes the prefix and installs byte-verified
 DXVK/VKD3D payloads. A missing runtime may be installed atomically. A runtime
 classified `UpdateAvailable` or `Invalid` is currently refused: automatic runtime
 replacement, prefix migration/recreation, repair, rollback, and runtime
@@ -135,12 +157,12 @@ generations remain future work. Windows uses native launch and must not create
 Wine state.
 
 Client readiness requires all three allowlisted signals: the shipping process is
-running, the fresh client log contains Authorized, and it contains the TFT Home
-state. The production adapter captures a start cursor, reads only fresh text for
-those signal checks, and retains only a bounded matching tail. It does not expose
-general log content to diagnostics. Agents and tests must not broadly inspect or
-retain Riot/Wine logs, private client state, process arguments, or authenticated
-traffic.
+running, the fresh client log contains Authorized, and it either enters the known
+ready TFT frontend state Home or Lobby or begins an active-game reconnect. The
+production adapter captures a start cursor, reads only fresh text for those signal
+checks, and retains only a bounded matching tail. It does not expose general log
+content to diagnostics. Agents and tests must not broadly inspect or retain
+Riot/Wine logs, private client state, process arguments, or authenticated traffic.
 
 ## Remaining Work
 

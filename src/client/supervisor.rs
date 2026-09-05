@@ -14,8 +14,9 @@
 //! [`ClientFailure::BootstrapExited`].
 //!
 //! Readiness requires all three signals together - the shipping process
-//! running, `"loginState":"Authorized"` in the log, and
-//! `Entering state [ETFTFrontendState::Home]` - never process creation alone.
+//! running, `"loginState":"Authorized"` in the log, and entry into a known
+//! ready frontend state (`Home` or `Lobby`) or an active-game reconnect - never
+//! process creation alone.
 //! On timeout, cancellation, startup failure, or explicit authorization
 //! rejection the loop terminates only the process tree it started (through the
 //! [`StartupPlatform::terminate_tree`] boundary). On success it hands off and
@@ -40,8 +41,13 @@ const BOOTSTRAP_PATH: &str = "TFTClient.exe";
 const SHIPPING_PATH: &str = "TFT/Binaries/Win64/TFTClient-Win64-Shipping.exe";
 const AUTHORIZED_SIGNAL: &str = "\"loginState\":\"Authorized\"";
 const UNAUTHORIZED_SIGNAL: &str = "\"loginState\":\"Unauthorized\"";
-const HOME_SIGNAL: &str = "Entering state [ETFTFrontendState::Home]";
-const MAX_SIGNAL_LENGTH: usize = HOME_SIGNAL.len();
+// Builds may decorate the enum value before the closing bracket. These
+// transition prefixes still uniquely identify entry into a ready TFT frontend.
+// Reconnect bypasses the frontend states when an active game already exists.
+const HOME_SIGNAL: &str = "Entering state [ETFTFrontendState::Home";
+const LOBBY_SIGNAL: &str = "Entering state [ETFTFrontendState::Lobby";
+const RECONNECT_SIGNAL: &str = "Reconnecting to GameId[";
+const MAX_SIGNAL_LENGTH: usize = LOBBY_SIGNAL.len();
 /// How long to keep waiting for the shipping client to appear after the
 /// bootstrap has exited before declaring the startup a failure.
 const BOOTSTRAP_HANDOFF_GRACE: Duration = Duration::from_secs(30);
@@ -67,7 +73,7 @@ pub trait StartupPlatform {
         arguments: &LaunchArguments,
     ) -> Result<Self::Process, PlatformError>;
     fn bootstrap_state(&mut self, process: &Self::Process)
-    -> Result<BootstrapState, PlatformError>;
+        -> Result<BootstrapState, PlatformError>;
     fn shipping_running(&mut self, process: &Self::Process) -> Result<bool, PlatformError>;
     fn read_fresh_log(
         &mut self,
@@ -83,6 +89,8 @@ pub trait StartupPlatform {
 pub enum ClientFailure {
     #[error("The client runtime is not available.")]
     RuntimeUnavailable,
+    #[error("Another client is already using the managed runtime.")]
+    ProcessConflict,
     #[error("The managed installation is not current.")]
     InstallationNotCurrent,
     #[error("An unfinished install transaction needs recovery.")]
@@ -162,7 +170,7 @@ pub fn start_and_supervise<P: StartupPlatform>(
     let started = platform.now();
     let mut shipping_seen = false;
     let mut authorized = false;
-    let mut home_seen = false;
+    let mut ready_state_seen = false;
     let mut evidence_tail = String::new();
 
     let mut bootstrap_exited_at = None;
@@ -171,6 +179,9 @@ pub fn start_and_supervise<P: StartupPlatform>(
             return fail(platform, process, ClientFailure::Cancelled);
         }
         if platform.now().saturating_sub(started) >= timeout {
+            log::error!(
+                "TFT client readiness timed out: shipping={shipping_seen} authorized={authorized} ready_state={ready_state_seen}"
+            );
             return fail(platform, process, ClientFailure::Timeout);
         }
         let shipping = match platform.shipping_running(&process) {
@@ -216,7 +227,7 @@ pub fn start_and_supervise<P: StartupPlatform>(
             return fail(platform, process, ClientFailure::AuthorizationRejected);
         }
         if !authorized && evidence_tail.contains(AUTHORIZED_SIGNAL) {
-            log::info!("TFT client authorized; waiting for the frontend");
+            log::info!("TFT client authorized; waiting for a ready state");
             progress(OperationProgress {
                 stage: ProgressStage::Supervise,
                 completed: 1,
@@ -224,16 +235,19 @@ pub fn start_and_supervise<P: StartupPlatform>(
             });
         }
         authorized |= evidence_tail.contains(AUTHORIZED_SIGNAL);
-        if !home_seen && evidence_tail.contains(HOME_SIGNAL) {
-            log::info!("TFT frontend reached the home state");
+        let ready_state = evidence_tail.contains(HOME_SIGNAL)
+            || evidence_tail.contains(LOBBY_SIGNAL)
+            || evidence_tail.contains(RECONNECT_SIGNAL);
+        if !ready_state_seen && ready_state {
+            log::info!("TFT client reached a ready state");
             progress(OperationProgress {
                 stage: ProgressStage::Supervise,
                 completed: 2,
                 total: Some(3),
             });
         }
-        home_seen |= evidence_tail.contains(HOME_SIGNAL);
-        if shipping_seen && authorized && home_seen {
+        ready_state_seen |= ready_state;
+        if shipping_seen && authorized && ready_state_seen {
             progress(OperationProgress {
                 stage: ProgressStage::Supervise,
                 completed: 3,

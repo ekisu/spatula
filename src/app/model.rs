@@ -1,3 +1,4 @@
+use crate::channel::{ReleaseTrack, TftChannel};
 use crate::error::FailureCode;
 use crate::operation::{OperationPhase, OperationRequest, OperationSnapshot};
 use crate::updater::{InstallationHealth, LocalInstallInspection, LocalInstallStatus};
@@ -50,6 +51,10 @@ impl ChannelStatus {
     }
 
     pub fn action_label(&self) -> &'static str {
+        self.action_label_for(TftChannel::Pbe)
+    }
+
+    pub fn action_label_for(&self, _channel: TftChannel) -> &'static str {
         match self.state {
             ChannelState::Unknown | ChannelState::Installed => "Check for updates",
             ChannelState::Absent => "Install",
@@ -79,6 +84,10 @@ impl ChannelStatus {
     }
 
     pub fn primary_request(&self) -> Option<OperationRequest> {
+        self.primary_request_for(TftChannel::Pbe)
+    }
+
+    pub fn primary_request_for(&self, _channel: TftChannel) -> Option<OperationRequest> {
         match self.state {
             ChannelState::Absent
             | ChannelState::Current
@@ -137,12 +146,17 @@ pub enum ClientStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppModel {
     pub client_status: ClientStatus,
+    pub track: ReleaseTrack,
     pub channel: ChannelStatus,
     pub operation: OperationSnapshot,
 }
 
 impl AppModel {
     pub fn from_snapshot(operation: OperationSnapshot) -> Self {
+        Self::from_snapshot_for(operation, ReleaseTrack::pbe())
+    }
+
+    pub fn from_snapshot_for(operation: OperationSnapshot, track: ReleaseTrack) -> Self {
         let update_check = match (
             operation.request,
             operation.phase,
@@ -194,6 +208,7 @@ impl AppModel {
 
         Self {
             client_status,
+            track,
             channel,
             operation,
         }
@@ -316,6 +331,21 @@ mod tests {
             let mut status = ChannelStatus::pbe(None, None, UpdateCheckStatus::Idle, None);
             status.state = state;
             assert_eq!(status.primary_request(), expected);
+        }
+    }
+
+    #[test]
+    fn live_uses_the_same_reconcile_and_launch_route_after_region_confirmation() {
+        let mut status = ChannelStatus::pbe(None, None, UpdateCheckStatus::Idle, None);
+        for (state, expected) in [
+            (ChannelState::Absent, Some(OperationRequest::Run)),
+            (ChannelState::Outdated, Some(OperationRequest::Run)),
+            (ChannelState::Damaged, Some(OperationRequest::Run)),
+            (ChannelState::Interrupted, Some(OperationRequest::Run)),
+            (ChannelState::Current, Some(OperationRequest::Run)),
+        ] {
+            status.state = state;
+            assert_eq!(status.primary_request_for(TftChannel::Live), expected);
         }
     }
 }

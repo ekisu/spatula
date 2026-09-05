@@ -31,6 +31,36 @@ pub struct AccountIdentity {
     pub tag_line: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountRegionObservation {
+    pub id_token_platform: Option<String>,
+    pub userinfo_platform: Option<String>,
+}
+
+pub(crate) struct IdentityCredentials {
+    identity: AccountIdentity,
+    access_token: Zeroizing<String>,
+    platform: Option<String>,
+}
+
+impl IdentityCredentials {
+    pub(crate) fn identity(&self) -> &AccountIdentity {
+        &self.identity
+    }
+
+    pub(crate) fn access_token(&self) -> &str {
+        &self.access_token
+    }
+
+    pub(crate) fn platform(&self) -> Option<&str> {
+        self.platform.as_deref()
+    }
+
+    pub(crate) fn into_identity(self) -> AccountIdentity {
+        self.identity
+    }
+}
+
 impl AccountIdentity {
     pub fn display_name(&self) -> String {
         format!("{}#{}", self.game_name, self.tag_line)
@@ -79,7 +109,6 @@ impl IdentityRequest {
             .append_pair("scope", IDENTITY_SCOPES)
             .append_pair("nonce", nonce.expose())
             .append_pair("state", state.expose());
-
         Ok(Self {
             authorization_url: AuthorizationUrl::from_secret(url.into()),
             state,
@@ -95,6 +124,22 @@ impl IdentityRequest {
         self,
         callback: CallbackNavigation,
     ) -> Result<AccountIdentity, IdentityFailure> {
+        self.complete_inner(callback, false)
+            .map(IdentityCredentials::into_identity)
+    }
+
+    pub(crate) fn complete_with_access(
+        self,
+        callback: CallbackNavigation,
+    ) -> Result<IdentityCredentials, IdentityFailure> {
+        self.complete_inner(callback, true)
+    }
+
+    fn complete_inner(
+        self,
+        callback: CallbackNavigation,
+        require_access_token: bool,
+    ) -> Result<IdentityCredentials, IdentityFailure> {
         let uri = callback.uri();
         let (target, fragment) = uri.split_once('#').ok_or(IdentityFailure::InvalidUri)?;
         if target != CALLBACK_URI {
@@ -137,10 +182,19 @@ impl IdentityRequest {
         if claims.sub.is_empty() || game_name.is_empty() || tag_line.is_empty() {
             return Err(IdentityFailure::MissingClaims);
         }
-        Ok(AccountIdentity {
-            account_id: claims.sub,
-            game_name: game_name.to_owned(),
-            tag_line: tag_line.to_owned(),
+        let access_token = exactly_one(&pairs, "access_token").filter(|token| !token.is_empty());
+        if require_access_token && access_token.is_none() {
+            return Err(IdentityFailure::MissingClaims);
+        }
+        let platform = platform_from_claims(&claims.raw)?;
+        Ok(IdentityCredentials {
+            identity: AccountIdentity {
+                account_id: claims.sub,
+                game_name: game_name.to_owned(),
+                tag_line: tag_line.to_owned(),
+            },
+            access_token: Zeroizing::new(access_token.unwrap_or_default().to_owned()),
+            platform,
         })
     }
 }
@@ -165,6 +219,84 @@ struct IdTokenClaims {
     sub: String,
     #[serde(default)]
     acct: Option<AcctClaims>,
+    #[serde(flatten)]
+    raw: serde_json::Map<String, Value>,
+}
+
+pub(crate) fn account_region_from_userinfo(
+    bytes: &[u8],
+    expected_subject: &str,
+    id_token_platform: Option<&str>,
+) -> Result<AccountRegionObservation, IdentityFailure> {
+    let value: Value = if bytes.first() == Some(&b'{') {
+        serde_json::from_slice(bytes).map_err(|_| IdentityFailure::InvalidIdToken)?
+    } else {
+        let token = std::str::from_utf8(bytes).map_err(|_| IdentityFailure::InvalidIdToken)?;
+        let payload = token
+            .trim()
+            .split('.')
+            .nth(1)
+            .ok_or(IdentityFailure::InvalidIdToken)?;
+        let decoded = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| IdentityFailure::InvalidIdToken)?;
+        serde_json::from_slice(&decoded).map_err(|_| IdentityFailure::InvalidIdToken)?
+    };
+    let object = value.as_object().ok_or(IdentityFailure::InvalidIdToken)?;
+    if object.get("sub").and_then(Value::as_str) != Some(expected_subject) {
+        return Err(IdentityFailure::MissingClaims);
+    }
+    let userinfo_platform = platform_from_claims(object)?;
+    if let (Some(id_token), Some(userinfo)) = (id_token_platform, userinfo_platform.as_deref())
+        && id_token != userinfo
+    {
+        return Err(IdentityFailure::MissingClaims);
+    }
+    Ok(AccountRegionObservation {
+        id_token_platform: id_token_platform.map(str::to_owned),
+        userinfo_platform,
+    })
+}
+
+fn platform_from_claims(
+    claims: &serde_json::Map<String, Value>,
+) -> Result<Option<String>, IdentityFailure> {
+    let mut candidates = Vec::new();
+    if let Some(cpid) = claims
+        .get("lol")
+        .and_then(Value::as_object)
+        .and_then(|lol| lol.get("cpid"))
+        .and_then(Value::as_str)
+    {
+        candidates.push(cpid);
+    }
+    if let Some(regions) = claims.get("lol_region").and_then(Value::as_array) {
+        for region in regions.iter().filter_map(Value::as_object) {
+            if region.get("active").and_then(Value::as_bool) == Some(true)
+                && let Some(cpid) = region.get("cpid").and_then(Value::as_str)
+            {
+                candidates.push(cpid);
+            }
+        }
+    }
+    let candidates = candidates
+        .into_iter()
+        .map(str::to_ascii_uppercase)
+        .collect::<std::collections::BTreeSet<_>>();
+    if candidates.len() > 1 {
+        return Err(IdentityFailure::MissingClaims);
+    }
+    let platform = candidates.into_iter().next();
+    if platform.as_deref().is_some_and(|value| {
+        value.is_empty()
+            || value.len() > 4
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    }) {
+        return Err(IdentityFailure::MissingClaims);
+    }
+    Ok(platform)
 }
 
 #[derive(Deserialize)]
@@ -291,5 +423,27 @@ impl AccountIdentityStore {
                     self.path.display()
                 ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IdentityFailure, account_region_from_userinfo};
+
+    #[test]
+    fn userinfo_region_is_bound_to_the_id_token_subject_and_platform() {
+        let bytes = br#"{"sub":"account-a","lol":{"cpid":"br1"}}"#;
+        let observation = account_region_from_userinfo(bytes, "account-a", Some("BR1")).unwrap();
+        assert_eq!(observation.id_token_platform.as_deref(), Some("BR1"));
+        assert_eq!(observation.userinfo_platform.as_deref(), Some("BR1"));
+
+        assert_eq!(
+            account_region_from_userinfo(bytes, "account-b", Some("BR1")),
+            Err(IdentityFailure::MissingClaims)
+        );
+        assert_eq!(
+            account_region_from_userinfo(bytes, "account-a", Some("NA1")),
+            Err(IdentityFailure::MissingClaims)
+        );
     }
 }

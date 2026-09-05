@@ -20,6 +20,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::channel::ReleaseTrack;
 use crate::config::LauncherPaths;
 use crate::error::{FailureCode, LauncherError};
 use crate::operation::{CancellationToken, OperationProgress};
@@ -31,14 +32,25 @@ pub use model::{
 pub use parsing::{
     Artifact, AuthenticatedManifest, Bundle, ManifestAuthenticator, ManifestFile, MetadataResponse,
     PinnedRmanKey, PublicMetadataSource, PublicPolicy, Release, ReleaseInspector, RmanChunk,
-    decode_chunk, parse_rman, resolve_artifact, resolve_release, select_target, sieve_url,
-    validate_bundle, validate_bundle_file,
+    decode_chunk, parse_rman, resolve_artifact, resolve_artifact_for, resolve_release,
+    select_target, select_target_for, sieve_url, sieve_url_for, validate_bundle,
+    validate_bundle_file,
 };
 pub use paths::validate_managed_paths;
 pub use transaction::{ContentSource, RangeResponse, ReconcileTimings, SpaceProbe, SystemSpace};
 
 pub fn inspect_local_install(root: &Path) -> Result<LocalInstallInspection, LauncherError> {
+    inspect_local_install_for(root, ReleaseTrack::pbe())
+}
+
+pub fn inspect_local_install_for(
+    root: &Path,
+    track: ReleaseTrack,
+) -> Result<LocalInstallInspection, LauncherError> {
     let interrupted = transaction::has_journal(root)?;
+    let journal_is_foreign = interrupted
+        && transaction::journal_release_track(root)
+            .is_ok_and(|journal| journal.is_some_and(|journal| journal != track));
     let status = match fs::symlink_metadata(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => LocalInstallStatus::Absent,
         Err(_) => return Err(LauncherError::of(FailureCode::Filesystem)),
@@ -56,7 +68,7 @@ pub fn inspect_local_install(root: &Path) -> Result<LocalInstallInspection, Laun
         Ok(_) => LocalInstallStatus::Foreign,
     };
 
-    let state = if root.join(model::STATE_FILE).is_file() {
+    let loaded_state = if root.join(model::STATE_FILE).is_file() {
         match state::InstallState::load(root) {
             Ok(state) => Some(state),
             Err(failure)
@@ -72,10 +84,16 @@ pub fn inspect_local_install(root: &Path) -> Result<LocalInstallInspection, Laun
     } else {
         None
     };
+    let state_is_foreign = loaded_state
+        .as_ref()
+        .is_some_and(|state| !state.matches_track(track));
+    let state = loaded_state.filter(|state| state.matches_track(track));
     let installed_release_version = state
         .as_ref()
         .map(|state| state.release_version().to_owned());
-    let status = if interrupted {
+    let status = if journal_is_foreign || (interrupted && state_is_foreign) {
+        LocalInstallStatus::Foreign
+    } else if interrupted {
         LocalInstallStatus::Interrupted
     } else if state.is_some() {
         LocalInstallStatus::Owned
@@ -112,7 +130,25 @@ impl Updater {
         locale: &str,
         components: &[String],
     ) -> Result<Self, LauncherError> {
-        let target = select_target(release, &manifest, locale, components)?;
+        Self::from_authenticated_for(
+            paths,
+            ReleaseTrack::pbe(),
+            release,
+            manifest,
+            locale,
+            components,
+        )
+    }
+
+    pub fn from_authenticated_for(
+        paths: LauncherPaths,
+        track: ReleaseTrack,
+        release: &Release,
+        manifest: AuthenticatedManifest,
+        locale: &str,
+        components: &[String],
+    ) -> Result<Self, LauncherError> {
+        let target = select_target_for(track, release, &manifest, locale, components)?;
         Ok(Self {
             paths,
             target: Arc::new(target),
@@ -136,7 +172,10 @@ impl Updater {
     }
 
     pub fn inspect_local(&self) -> Result<LocalInstallInspection, LauncherError> {
-        inspect_local_install(&self.paths.managed_root)
+        let track =
+            ReleaseTrack::from_state(self.target.channel.slug(), Some(&self.target.version_set))
+                .expect("validated updater target");
+        inspect_local_install_for(&self.paths.managed_root, track)
     }
 
     pub fn current_release_version(&self) -> &str {

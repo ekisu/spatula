@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::channel::ReleaseTrack;
 use crate::error::{FailureCode, LauncherError};
 
 use super::model::{
@@ -16,6 +17,8 @@ pub(crate) struct InstallState {
     schema: u32,
     product: String,
     patchline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_set: Option<String>,
     release_id: String,
     release_version: String,
     manifest_sha256: String,
@@ -65,9 +68,10 @@ impl InstallState {
 
     pub(crate) fn for_target(target: &TrustedTarget, generation: String) -> Self {
         Self {
-            schema: 2,
+            schema: 3,
             product: "teamfighttactics".to_string(),
-            patchline: "pbe".to_string(),
+            patchline: target.channel.slug().to_string(),
+            version_set: Some(target.version_set.clone()),
             release_id: format!("{:016X}", target.release_id),
             release_version: target.release_version.clone(),
             manifest_sha256: target.manifest_sha256.clone(),
@@ -152,9 +156,15 @@ impl InstallState {
     }
 
     fn validate(&self) -> Result<(), LauncherError> {
-        if !matches!(self.schema, 1 | 2)
+        let track = ReleaseTrack::from_state(&self.patchline, self.version_set.as_deref());
+        let schema_matches_track = match self.schema {
+            1 | 2 => self.patchline == "pbe" && self.version_set.is_none(),
+            3 => self.version_set.is_some(),
+            _ => false,
+        };
+        if !schema_matches_track
             || self.product != "teamfighttactics"
-            || self.patchline != "pbe"
+            || track.is_none()
             || !is_hex(&self.release_id, 16)
             || self.release_version.is_empty()
             || !is_lower_hex(&self.manifest_sha256, 64)
@@ -169,7 +179,7 @@ impl InstallState {
                     || file.chunks.iter().any(|chunk| !is_hex(chunk, 16))
                     || match (&file.chunk_sizes, self.schema) {
                         (None, 1) => false,
-                        (Some(sizes), 2) => sizes.len() != file.chunks.len(),
+                        (Some(sizes), 2 | 3) => sizes.len() != file.chunks.len(),
                         _ => true,
                     }
                     || !strictly_sorted(&file.flags)
@@ -192,11 +202,21 @@ impl InstallState {
     }
 
     pub(crate) fn matches_identity(&self, target: &TrustedTarget) -> bool {
-        self.release_id
+        self.matches_track(
+            ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
+                .expect("validated target track"),
+        ) && self
+            .release_id
             .eq_ignore_ascii_case(&format!("{:016x}", target.release_id))
             && self.release_version == target.release_version
             && self.manifest_sha256 == target.manifest_sha256
             && self.rman_version == target.rman_version
+    }
+
+    pub(crate) fn matches_track(&self, expected: ReleaseTrack) -> bool {
+        self.product == "teamfighttactics"
+            && ReleaseTrack::from_state(&self.patchline, self.version_set.as_deref())
+                == Some(expected)
     }
 
     pub(crate) fn matches_selection(&self, target: &TrustedTarget) -> bool {
@@ -266,6 +286,8 @@ mod tests {
 
     fn target() -> TrustedTarget {
         TrustedTarget {
+            channel: crate::channel::TftChannel::Pbe,
+            version_set: "pbe-global".to_owned(),
             release_id: 0x0123_4567_89AB_CDEF,
             release_version: "rls-1.2.3.4".to_string(),
             manifest_sha256: "a".repeat(64),
@@ -280,16 +302,17 @@ mod tests {
         }
     }
 
-    fn schema_two_value() -> Value {
+    fn schema_three_value() -> Value {
         serde_json::to_value(InstallState::for_target(&target(), "b".repeat(32))).unwrap()
     }
 
     #[test]
-    fn newly_created_state_is_schema_two_with_chunk_sizes() {
+    fn newly_created_state_is_schema_three_with_track_and_chunk_sizes() {
         let state = InstallState::for_target(&target(), "b".repeat(32));
         let value = serde_json::to_value(&state).unwrap();
 
-        assert_eq!(value["schema"], 2);
+        assert_eq!(value["schema"], 3);
+        assert_eq!(value["version_set"], "pbe-global");
         assert_eq!(value["managed_files"][0]["chunk_sizes"], json!([10, 20]));
         state.validate().unwrap();
 
@@ -302,8 +325,9 @@ mod tests {
 
     #[test]
     fn schema_one_without_chunk_sizes_remains_valid() {
-        let mut value = schema_two_value();
+        let mut value = schema_three_value();
         value["schema"] = json!(1);
+        value.as_object_mut().unwrap().remove("version_set");
         value["managed_files"][0]
             .as_object_mut()
             .unwrap()
@@ -317,7 +341,7 @@ mod tests {
 
     #[test]
     fn schema_specific_chunk_size_shape_is_enforced() {
-        let mut missing = schema_two_value();
+        let mut missing = schema_three_value();
         missing["managed_files"][0]
             .as_object_mut()
             .unwrap()
@@ -325,32 +349,51 @@ mod tests {
         let missing: InstallState = serde_json::from_value(missing).unwrap();
         assert!(missing.validate().is_err());
 
-        let mut mismatched = schema_two_value();
+        let mut mismatched = schema_three_value();
         mismatched["managed_files"][0]["chunk_sizes"] = json!([10]);
         let mismatched: InstallState = serde_json::from_value(mismatched).unwrap();
         assert!(mismatched.validate().is_err());
 
-        let mut legacy_with_sizes = schema_two_value();
+        let mut legacy_with_sizes = schema_three_value();
         legacy_with_sizes["schema"] = json!(1);
+        legacy_with_sizes
+            .as_object_mut()
+            .unwrap()
+            .remove("version_set");
         let legacy_with_sizes: InstallState = serde_json::from_value(legacy_with_sizes).unwrap();
         assert!(legacy_with_sizes.validate().is_err());
     }
 
     #[test]
     fn unknown_fields_remain_rejected() {
-        let mut value = schema_two_value();
+        let mut value = schema_three_value();
         value["managed_files"][0]["unexpected"] = json!(true);
 
         assert!(serde_json::from_value::<InstallState>(value).is_err());
     }
 
     #[test]
-    fn schema_two_sizes_participate_in_selection_matching() {
-        let mut value = schema_two_value();
+    fn schema_three_sizes_participate_in_selection_matching() {
+        let mut value = schema_three_value();
         value["managed_files"][0]["chunk_sizes"] = json!([10, 21]);
         let state: InstallState = serde_json::from_value(value).unwrap();
 
         state.validate().unwrap();
         assert!(!state.matches_selection(&target()));
+    }
+
+    #[test]
+    fn live_state_pins_region_and_cannot_match_pbe() {
+        let mut live = target();
+        live.channel = crate::channel::TftChannel::Live;
+        live.version_set = "live-BR1".to_owned();
+        let state = InstallState::for_target(&live, "b".repeat(32));
+
+        state.validate().unwrap();
+        assert!(state.matches_identity(&live));
+        assert!(!state.matches_identity(&target()));
+        assert!(state.matches_track(crate::channel::ReleaseTrack::live(
+            crate::channel::LiveRegion::Br1
+        )));
     }
 }

@@ -48,10 +48,11 @@ All discovery work lives in `ReleaseInspector::inspect`. Every failure returns
    followed**.
 2. `checked_https` pins the transport contract for every endpoint: scheme
    `https`, exact host, no userinfo, port 443 or default.
-3. **`resolve_artifact`** walks the config for the
-   `keystone.products.teamfighttactics.patchlines.pbe` namespace. It requires
-   *exactly one* `global` configuration and *exactly one* candidate whose
-   product is pinned to `teamfighttactics` and version set to `pbe-global`.
+3. **`resolve_artifact_for`** walks the config for the selected closed namespace:
+   `keystone.products.teamfighttactics.patchlines.pbe` or `.live`. It requires
+   *exactly one* matching configuration and *exactly one* candidate whose
+   product is pinned to `teamfighttactics`. PBE pins `global` / `pbe-global`;
+   Live pins the account region / `live-<region>`.
    `excluded_paths` must equal `["Engine/Saved", "TFT/.sentry-native",
    "TFT/Saved"]` exactly. Locale and component contracts are read here.
 4. `sieve_url` builds the release-list URL against `sieve.services.riotcdn.net`,
@@ -155,7 +156,9 @@ Rules enforced in `health.rs`:
 - A cache miss or cache-open failure falls back to content verification
   (warn-only; the operation never fails because the cache is broken).
 - Refresh is transactional (replace for a `Current` outcome) or an
-  `invalidate`; update failures are warn-only.
+  `invalidate`; update failures are warn-only. A successful Quick inspection
+  skips replacement when its freshly checked entries equal the loaded map.
+  Deep verification still refreshes the cache after hashing.
 
 ## Health inspection and classification
 
@@ -164,10 +167,11 @@ inspect) vs `VerificationMode::Deep` (explicit verify, staged verify,
 verify-before-commit).
 
 Top-level gates (`inspect`), in order: cancellation, unfinished journal
-(`Interrupted`), missing root (`Absent`), non-directory root (`Foreign`), empty
-root (`Absent`), missing state file (`Foreign`), invalid state (`Foreign`),
-identity mismatch vs. target (`Outdated`), selection mismatch (`Damaged`), then
-the per-file tree walk.
+(`Interrupted`, or `Foreign` when the journal/active state belongs to another
+track), missing root (`Absent`), non-directory root (`Foreign`), empty root
+(`Absent`), missing state file (`Foreign`), invalid state (`Foreign`), track
+mismatch (`Foreign`), release identity mismatch (`Outdated`), selection mismatch
+(`Damaged`), then the per-file tree walk.
 
 Per-file walk:
 
@@ -200,6 +204,10 @@ installed chunks and plans only missing compressed ranges. Computes download
 (only missing range suffixes), staging, and backup bytes, a
 promotion overhead (`staging_bytes / 20` with a 64 MiB floor), and the
 `required_install_free` / `required_cache_free` figures preflight will check.
+Reconcile keeps this local-chunk selection and range plan within its root-lock
+lifetime instead of re-hashing candidates to rebuild it. Copy-time local-chunk
+verification and both generation-verification gates remain independent checks;
+a public preview plan is never reused as execution authority.
 
 ### Preflight
 
@@ -213,7 +221,8 @@ promotion overhead (`staging_bytes / 20` with a 64 MiB floor), and the
 `reconcile` runs under a cross-process `RootLock` (`ProcessConflict` on
 contention) and is fully journaled:
 
-1. `recover` first (crash recovery, below).
+1. Refuse an installed or journaled release track different from the target,
+   then `recover` (crash recovery, below).
 2. Quick health inspect; `Current` exits early (no-op), `Foreign` refuses.
 3. **Downgrade refusal**: a comparable target older than the installed
    generation is refused (`UntrustedRelease`). The release-order parser
@@ -236,7 +245,12 @@ contention) and is fully journaled:
    `Commit`; journal to `Cleanup`; delete backup, clear the bundle work set,
    then delete the journal.
 8. Final report comes from a Quick inspect (a reporting pass, not a fresh
-   verification gate - it may reuse the just-refreshed cache).
+    verification gate - it may reuse the just-refreshed cache).
+
+Per-substage timings are recorded and logged for production reconciliation even
+when the caller does not provide a `ReconcileTimings` record. A no-op reports its
+health/planning duration and zero for the mutating stages. A supplied record is
+reset for each call so prior update timings cannot leak into a later no-op.
 
 ### Bundle work set
 
@@ -281,12 +295,16 @@ only for the duration of a reconcile, not as a persistent cache:
 - No journal -> done.
 - Journal at `Prepare`/`Backup`: roll back without touching the (still intact)
   old root.
-- Journal at `Promote`/`Validate`/`Commit`/`Cleanup`: re-run active-tree
-  verification (Deep). Success -> keep the active tree, remove leftovers and
-  clear the bundle work set. Failure -> roll back and restore the backup.
-- The journal itself is strictly validated: no symlink, schema 1, generation is
-  exactly 32 lowercase hex, staging/backup live in the root's parent with the
-  expected prefixes, and unknown fields are rejected.
+- Journal at `Promote`/`Validate`: re-run active-tree verification (Deep).
+  Success keeps the active tree; failure rolls back to the backup.
+- Journal at `Commit`/`Cleanup`: the active tree already passed Deep verification.
+  A valid matching generation is retained and cleanup finishes without comparing
+  it to a newer discovered release; otherwise recovery restores an available
+  backup or fails closed without deleting the only active tree.
+- New journals use schema 2 and pin channel plus version set. Legacy schema 1 is
+  accepted only as PBE. The journal also requires a 32-lowercase-hex generation,
+  sibling staging/backup paths with expected prefixes, no symlink, and no unknown
+  fields.
 
 ### Rollback
 
@@ -322,14 +340,14 @@ Other platforms use `fs::copy`; managed files are never hardlinked.
 
 ## Install state
 
-`<root>/.tft-launcher-state.json` (schema 2) records: product/patchline pins
-(`teamfighttactics` / `pbe`), release identity (id, version), manifest digest,
+`<root>/.tft-launcher-state.json` (schema 3) records: product, channel, and
+version-set pins (`pbe-global` or `live-<region>`), release identity (id, version), manifest digest,
 RMAN version, locale/components selection, the pinned excluded-paths list, the
 install `generation`, and the full selected file manifest (paths, chunk ids,
 chunk sizes, flags, links-absent). Loading refuses symlinks and any validation failure.
 Identity vs selection matching classifies `Outdated` vs `Damaged`.
 
-Schema 2's chunk sizes allow reconcile to map an old content-addressed chunk id
+Schema 2/3 chunk sizes allow reconcile to map an old content-addressed chunk id
 to its source path, offset, and size, then content-verify it before selecting it
 for reuse. Materialization opens and verifies the local chunk again while
 copying, so mutation between planning and staging fails closed. For a schema 1
@@ -338,7 +356,8 @@ the exact pinned release URL and accepts its chunk boundaries only after the
 normal signature, release-id, manifest-digest, and RMAN-version checks. If that
 old metadata is unavailable or untrusted, the update still proceeds and limits
 legacy reuse to chunks with the same id and position in the same path, tested
-at the target file's boundaries. Every successful reconcile writes schema 2.
+at the target file's boundaries. Every successful reconcile writes schema 3;
+legacy schemas 1 and 2 are accepted only for PBE.
 
 ## Path safety
 

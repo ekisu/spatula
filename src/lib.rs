@@ -1,5 +1,6 @@
 pub mod app;
 pub mod auth;
+pub mod channel;
 pub mod client;
 pub mod config;
 pub mod error;

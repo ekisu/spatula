@@ -1,7 +1,11 @@
 use std::any::Any;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::model::{
     CancellationToken, OperationId, OperationPhase, OperationProgress, OperationRequest,
@@ -131,7 +135,7 @@ enum Command {
 
 enum RunEvent {
     Snapshot(Box<OperationSnapshot>),
-    Finished(OperationId),
+    Terminal(Box<OperationSnapshot>),
 }
 
 impl RunEvent {
@@ -157,6 +161,7 @@ pub struct OperationService {
     commands: mpsc::Sender<Command>,
     current: Arc<Mutex<OperationSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<OperationSnapshot>>>>,
+    busy: Arc<AtomicBool>,
 }
 
 impl OperationService {
@@ -227,9 +232,11 @@ impl OperationService {
         let (commands, command_receiver) = mpsc::channel();
         let current = Arc::new(Mutex::new(initial));
         let subscribers = Arc::new(Mutex::new(Vec::new()));
+        let busy = Arc::new(AtomicBool::new(false));
 
         let worker_current = Arc::clone(&current);
         let worker_subscribers = Arc::clone(&subscribers);
+        let worker_busy = Arc::clone(&busy);
         thread::Builder::new()
             .name("spatula-operation".to_string())
             .spawn(move || {
@@ -237,6 +244,7 @@ impl OperationService {
                     command_receiver,
                     worker_current,
                     worker_subscribers,
+                    worker_busy,
                     dependencies,
                 )
             })
@@ -246,6 +254,7 @@ impl OperationService {
             commands,
             current,
             subscribers,
+            busy,
         }
     }
 
@@ -266,6 +275,10 @@ impl OperationService {
         self.commands
             .send(Command::Cancel)
             .map_err(|_| OperationRequestError::Closed)
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self) -> mpsc::Receiver<OperationSnapshot> {
@@ -294,6 +307,7 @@ fn worker_loop(
     command_receiver: mpsc::Receiver<Command>,
     current: Arc<Mutex<OperationSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<OperationSnapshot>>>>,
+    busy: Arc<AtomicBool>,
     dependencies: Dependencies,
 ) {
     let (event_sender, event_receiver) = mpsc::channel();
@@ -327,6 +341,7 @@ fn worker_loop(
                             id,
                             cancellation: cancellation.clone(),
                         });
+                        busy.store(true, Ordering::Release);
                         let _ = response.send(Ok(id));
                         spawn_operation(
                             id,
@@ -349,10 +364,15 @@ fn worker_loop(
         while let Ok(event) = event_receiver.try_recv() {
             match event {
                 RunEvent::Snapshot(snapshot) => publish(*snapshot, &current, &subscribers),
-                RunEvent::Finished(id) => {
-                    if active.as_ref().is_some_and(|operation| operation.id == id) {
+                RunEvent::Terminal(snapshot) => {
+                    if active
+                        .as_ref()
+                        .is_some_and(|operation| Some(operation.id) == snapshot.operation_id)
+                    {
                         active = None;
+                        busy.store(false, Ordering::Release);
                     }
+                    publish(*snapshot, &current, &subscribers);
                 }
             }
         }
@@ -389,7 +409,9 @@ fn run_operation(
     dependencies: &Dependencies,
 ) {
     log::info!("operation {id} started: {}", request.label());
+    let started = Instant::now();
     let result = orchestrate(id, request, &cancellation, events, dependencies);
+    log::info!("operation {id} elapsed: {:?}", started.elapsed());
     match result {
         Ok(()) => {}
         Err(failure) if failure.classification() == FailureCode::Cancelled => {
@@ -444,10 +466,17 @@ fn orchestrate(
         if let Some(authorizer) = dependencies.authorizer.as_deref()
             && let Ok(identity) = authorizer.identity(cancellation)
         {
-            publish_account(id, request, identity, None, events);
+            publish_account(
+                id,
+                request,
+                OperationPhase::AcquiringAuthorization,
+                identity,
+                None,
+                events,
+            );
         }
         drop(authorization);
-        let _ = events.send(RunEvent::snapshot(OperationSnapshot {
+        let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
             operation_id: Some(id),
             request: Some(request),
             phase: OperationPhase::Completed,
@@ -457,8 +486,7 @@ fn orchestrate(
             local_installation: None,
             current_release_version: None,
             account: None,
-        }));
-        let _ = events.send(RunEvent::Finished(id));
+        })));
         return Ok(());
     }
     if request == OperationRequest::ClearSignInData {
@@ -477,7 +505,7 @@ fn orchestrate(
             .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?
             .clear_sign_in_data()?;
         cancellation_point(cancellation)?;
-        let _ = events.send(RunEvent::snapshot(OperationSnapshot {
+        let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
             operation_id: Some(id),
             request: Some(request),
             phase: OperationPhase::Completed,
@@ -487,8 +515,7 @@ fn orchestrate(
             local_installation: None,
             current_release_version: None,
             account: None,
-        }));
-        let _ = events.send(RunEvent::Finished(id));
+        })));
         return Ok(());
     }
     let mut progress = ProgressAggregator::new(request);
@@ -504,27 +531,19 @@ fn orchestrate(
         .resolver
         .as_deref()
         .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?;
-    let target = {
-        let mut resolving = progress_publisher(
+    let target = if request == OperationRequest::Run {
+        resolve_and_reconcile_while_acquiring_runtime(
             id,
             request,
-            OperationPhase::ResolvingTarget,
+            resolver,
+            cancellation,
             events,
+            dependencies,
             &mut progress,
-        );
-        resolver.resolve(cancellation, &mut resolving)
-    }
-    .map_err(|failure| cancelled_or(cancellation, failure))?;
-    cancellation_point(cancellation)?;
-    send_metadata(
-        id,
-        request,
-        OperationPhase::ResolvingTarget,
-        None,
-        target.as_ref(),
-        Some(&progress),
-        events,
-    )?;
+        )?
+    } else {
+        resolve(id, request, resolver, cancellation, events, &mut progress)?
+    };
 
     match request {
         OperationRequest::Inspect => {
@@ -561,15 +580,6 @@ fn orchestrate(
             send_completed_with_metadata(id, request, health, target.as_ref(), events)?;
         }
         OperationRequest::Run => {
-            reconcile_while_acquiring_runtime(
-                id,
-                request,
-                target.as_ref(),
-                cancellation,
-                events,
-                dependencies,
-                &mut progress,
-            )?;
             let health = inspect(
                 id,
                 request,
@@ -626,15 +636,47 @@ fn orchestrate(
     Ok(())
 }
 
-fn reconcile_while_acquiring_runtime(
+fn resolve(
     id: OperationId,
     request: OperationRequest,
-    target: &dyn OperationTarget,
+    resolver: &dyn TargetResolver,
+    cancellation: &CancellationToken,
+    events: &mpsc::Sender<RunEvent>,
+    progress: &mut ProgressAggregator,
+) -> Result<Box<dyn OperationTarget>, LauncherError> {
+    let target = {
+        let mut resolving = progress_publisher(
+            id,
+            request,
+            OperationPhase::ResolvingTarget,
+            events,
+            progress,
+        );
+        resolver.resolve(cancellation, &mut resolving)
+    }
+    .map_err(|failure| cancelled_or(cancellation, failure))?;
+    cancellation_point(cancellation)?;
+    send_metadata(
+        id,
+        request,
+        OperationPhase::ResolvingTarget,
+        None,
+        target.as_ref(),
+        Some(progress),
+        events,
+    )?;
+    Ok(target)
+}
+
+fn resolve_and_reconcile_while_acquiring_runtime(
+    id: OperationId,
+    request: OperationRequest,
+    resolver: &dyn TargetResolver,
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     dependencies: &Dependencies,
     progress: &mut ProgressAggregator,
-) -> Result<HealthReport, LauncherError> {
+) -> Result<Box<dyn OperationTarget>, LauncherError> {
     let client = dependencies
         .client
         .as_deref()
@@ -648,7 +690,18 @@ fn reconcile_while_acquiring_runtime(
             result
         });
         let reconcile =
-            reconcile_with_download_workers(id, request, target, 3, cancellation, events, progress);
+            resolve(id, request, resolver, cancellation, events, progress).and_then(|target| {
+                reconcile_with_download_workers(
+                    id,
+                    request,
+                    target.as_ref(),
+                    3,
+                    cancellation,
+                    events,
+                    progress,
+                )?;
+                Ok(target)
+            });
         if reconcile.is_err() {
             cancellation.cancel();
         }
@@ -663,7 +716,7 @@ fn reconcile_while_acquiring_runtime(
             }
             (Err(failure), _) => Err(failure),
             (Ok(_), Err(failure)) => Err(failure),
-            (Ok(health), Ok(())) => Ok(health),
+            (Ok(target), Ok(())) => Ok(target),
         }
     })
 }
@@ -911,14 +964,16 @@ fn launch(
                 }));
             }
         };
+        let authorization_started = Instant::now();
         let authorization = authorizer
             .authorize(cancellation, Some(Box::new(on_visible)))
             .map_err(map_authorization_failure)
             .map_err(|failure| cancelled_or(cancellation, failure))?;
+        log::info!(
+            "operation {id}: launch authorization elapsed: {:?}",
+            authorization_started.elapsed()
+        );
         cancellation_point(cancellation)?;
-        if let Ok(identity) = authorizer.identity(cancellation) {
-            publish_account(id, request, identity, Some(health.clone()), events);
-        }
         let mut supervising = |event: OperationProgress| {
             let phase = match event.stage {
                 ProgressStage::Start => OperationPhase::StartingClient,
@@ -942,17 +997,52 @@ fn launch(
             completed: 0,
             total: Some(2),
         });
-        match client.launch_and_supervise(authorization, health, cancellation, &mut supervising) {
-            Ok(()) => {
-                cancellation_point(cancellation)?;
-                send_phase(
-                    id,
-                    request,
-                    OperationPhase::Ready,
-                    Some(health.clone()),
-                    events,
+        // Presentation uses a separate browser flow, not the one-use launch code.
+        // Join it before retrying authorization or releasing the operation/profile.
+        let (result, identity) = thread::scope(|scope| {
+            let identity = scope.spawn(|| {
+                let started = Instant::now();
+                let result = authorizer.identity(cancellation);
+                log::info!(
+                    "operation {id}: account refresh elapsed: {:?}",
+                    started.elapsed()
                 );
-                let _ = events.send(RunEvent::Finished(id));
+                result
+            });
+            let started = Instant::now();
+            let result =
+                client.launch_and_supervise(authorization, health, cancellation, &mut supervising);
+            log::info!(
+                "operation {id}: client startup elapsed: {:?}",
+                started.elapsed()
+            );
+            (result, identity.join().ok().and_then(Result::ok))
+        });
+        if let Some(identity) = identity {
+            publish_account(
+                id,
+                request,
+                OperationPhase::SupervisingStartup,
+                identity,
+                Some(health.clone()),
+                events,
+            );
+        }
+        match result {
+            Ok(()) => {
+                // Success means the client was handed off. Cancellation while
+                // joining presentation must not relabel that running client.
+                let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
+                    operation_id: Some(id),
+                    request: Some(request),
+                    phase: OperationPhase::Ready,
+                    progress: None,
+                    failure: None,
+                    health: Some(health.clone()),
+                    local_installation: None,
+                    current_release_version: None,
+                    account: None,
+                })));
                 return Ok(());
             }
             Err(error)
@@ -1226,32 +1316,12 @@ impl ProgressAggregator {
 fn publish_account(
     id: OperationId,
     request: OperationRequest,
+    phase: OperationPhase,
     identity: AccountIdentity,
     health: Option<HealthReport>,
     events: &mpsc::Sender<RunEvent>,
 ) {
     log::info!("operation {id}: account presentation refreshed");
-    let _ = events.send(RunEvent::snapshot(OperationSnapshot {
-        operation_id: Some(id),
-        request: Some(request),
-        phase: OperationPhase::AcquiringAuthorization,
-        progress: None,
-        failure: None,
-        health,
-        local_installation: None,
-        current_release_version: None,
-        account: Some(identity),
-    }));
-}
-
-fn send_phase(
-    id: OperationId,
-    request: OperationRequest,
-    phase: OperationPhase,
-    health: Option<HealthReport>,
-    events: &mpsc::Sender<RunEvent>,
-) {
-    log::debug!("operation {id} phase: {}", phase.label());
     let _ = events.send(RunEvent::snapshot(OperationSnapshot {
         operation_id: Some(id),
         request: Some(request),
@@ -1261,7 +1331,7 @@ fn send_phase(
         health,
         local_installation: None,
         current_release_version: None,
-        account: None,
+        account: Some(identity),
     }));
 }
 
@@ -1318,23 +1388,33 @@ fn send_completed_with_metadata(
     events: &mpsc::Sender<RunEvent>,
 ) -> Result<(), LauncherError> {
     log::info!("operation {id} completed: {}", request.label());
-    send_metadata(
-        id,
-        request,
-        OperationPhase::Completed,
-        Some(health),
-        target,
-        None,
-        events,
-    )?;
-    let _ = events.send(RunEvent::Finished(id));
+    let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
+        operation_id: Some(id),
+        request: Some(request),
+        phase: OperationPhase::Completed,
+        progress: None,
+        failure: None,
+        health: Some(health),
+        local_installation: target.local_installation()?,
+        current_release_version: target.current_release_version().map(str::to_owned),
+        account: None,
+    })));
     Ok(())
 }
 
 fn send_cancelled(id: OperationId, request: OperationRequest, events: &mpsc::Sender<RunEvent>) {
     log::info!("operation {id} cancelled: {}", request.label());
-    send_phase(id, request, OperationPhase::Cancelled, None, events);
-    let _ = events.send(RunEvent::Finished(id));
+    let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
+        operation_id: Some(id),
+        request: Some(request),
+        phase: OperationPhase::Cancelled,
+        progress: None,
+        failure: None,
+        health: None,
+        local_installation: None,
+        current_release_version: None,
+        account: None,
+    })));
 }
 
 fn send_failed(
@@ -1348,10 +1428,9 @@ fn send_failed(
         request.label(),
         failure.chain()
     );
-    let _ = events.send(RunEvent::snapshot(OperationSnapshot::failed(
+    let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot::failed(
         id, request, failure,
-    )));
-    let _ = events.send(RunEvent::Finished(id));
+    ))));
 }
 
 fn cancellation_point(cancellation: &CancellationToken) -> Result<(), LauncherError> {
@@ -1392,6 +1471,7 @@ fn map_client_error(error: ClientError) -> LauncherError {
     let code = match error.failure {
         ClientFailure::Cancelled => FailureCode::Cancelled,
         ClientFailure::RuntimeUnavailable => FailureCode::RuntimeUnavailable,
+        ClientFailure::ProcessConflict => FailureCode::ProcessConflict,
         ClientFailure::InstallationNotCurrent => FailureCode::InstallationNotCurrent,
         ClientFailure::UnresolvedTransaction => FailureCode::UnresolvedTransaction,
         ClientFailure::AuthorizationRejected => FailureCode::Authentication,
@@ -1442,10 +1522,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
+    #[derive(Clone)]
     struct ConcurrentTarget {
         reconcile_started: Arc<AtomicBool>,
         runtime_started: Arc<AtomicBool>,
         workers: Arc<AtomicUsize>,
+    }
+
+    impl TargetResolver for ConcurrentTarget {
+        fn resolve(
+            &self,
+            _cancellation: &CancellationToken,
+            _progress: &mut dyn FnMut(OperationProgress),
+        ) -> Result<Box<dyn OperationTarget>, LauncherError> {
+            Ok(Box::new(self.clone()))
+        }
     }
 
     impl OperationTarget for ConcurrentTarget {
@@ -1545,7 +1636,7 @@ mod tests {
         };
         let (events, _receiver) = mpsc::channel();
 
-        let health = reconcile_while_acquiring_runtime(
+        resolve_and_reconcile_while_acquiring_runtime(
             1,
             OperationRequest::Run,
             &target,
@@ -1556,8 +1647,108 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(health.classification, InstallationHealth::Current);
         assert_eq!(workers.load(Ordering::Acquire), 3);
+    }
+
+    #[test]
+    fn run_overlaps_target_resolution_and_joins_runtime_on_resolution_failure() {
+        struct ResolvingRuntime {
+            target: ConcurrentTarget,
+            resolve_started: AtomicBool,
+            runtime_finished: AtomicBool,
+            fail_resolution: bool,
+        }
+
+        impl TargetResolver for ResolvingRuntime {
+            fn resolve(
+                &self,
+                _cancellation: &CancellationToken,
+                _progress: &mut dyn FnMut(OperationProgress),
+            ) -> Result<Box<dyn OperationTarget>, LauncherError> {
+                self.resolve_started.store(true, Ordering::Release);
+                // Neither branch can finish unless runtime acquisition overlaps resolution.
+                wait_for(&self.target.runtime_started)?;
+                if self.fail_resolution {
+                    Err(LauncherError::of(FailureCode::RetryableNetwork))
+                } else {
+                    Ok(Box::new(self.target.clone()))
+                }
+            }
+        }
+
+        impl ClientReadiness for ResolvingRuntime {
+            fn acquire_runtime(
+                &self,
+                cancellation: &CancellationToken,
+                _progress: &mut dyn FnMut(OperationProgress),
+            ) -> Result<(), LauncherError> {
+                wait_for(&self.resolve_started)?;
+                self.target.runtime_started.store(true, Ordering::Release);
+                if self.fail_resolution {
+                    let deadline = Instant::now() + Duration::from_secs(1);
+                    while !cancellation.is_cancelled() {
+                        assert!(Instant::now() < deadline, "resolution must cancel runtime");
+                        thread::yield_now();
+                    }
+                }
+                self.runtime_finished.store(true, Ordering::Release);
+                cancellation_point(cancellation)
+            }
+
+            fn launch_and_supervise(
+                &self,
+                _authorization: OperationAuthorization,
+                _health: &HealthReport,
+                _cancellation: &CancellationToken,
+                _supervising: &mut dyn FnMut(OperationProgress),
+            ) -> Result<(), ClientError> {
+                unreachable!()
+            }
+        }
+
+        for fail_resolution in [false, true] {
+            let runtime = Arc::new(ResolvingRuntime {
+                target: ConcurrentTarget {
+                    reconcile_started: Arc::new(AtomicBool::new(false)),
+                    runtime_started: Arc::new(AtomicBool::new(false)),
+                    workers: Arc::new(AtomicUsize::new(0)),
+                },
+                resolve_started: AtomicBool::new(false),
+                runtime_finished: AtomicBool::new(false),
+                fail_resolution,
+            });
+            let dependencies = Dependencies {
+                client: Some(runtime.clone()),
+                ..Dependencies::default()
+            };
+            let (events, _receiver) = mpsc::channel();
+            let cancellation = CancellationToken::new();
+            let result = resolve_and_reconcile_while_acquiring_runtime(
+                1,
+                OperationRequest::Run,
+                runtime.as_ref(),
+                &cancellation,
+                &events,
+                &dependencies,
+                &mut ProgressAggregator::new(OperationRequest::Run),
+            );
+
+            assert!(runtime.runtime_finished.load(Ordering::Acquire));
+            assert_eq!(cancellation.is_cancelled(), fail_resolution);
+            assert_eq!(
+                runtime.target.reconcile_started.load(Ordering::Acquire),
+                !fail_resolution
+            );
+            if fail_resolution {
+                assert_eq!(
+                    result.err().unwrap().classification(),
+                    FailureCode::RetryableNetwork
+                );
+            } else {
+                assert!(result.is_ok());
+                assert_eq!(runtime.target.workers.load(Ordering::Acquire), 3);
+            }
+        }
     }
 
     #[test]

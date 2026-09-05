@@ -1,4 +1,166 @@
-# First-Install Optimizations
+# Launcher Performance
+
+## Update And Repeat Play
+
+The September 2026 changes target avoidable work on an existing installation,
+rather than increasing transfer or disk concurrency:
+
+- Reconcile retains the verified local-chunk selection and download ranges
+  produced by its own planning pass. It no longer hashes those candidates a
+  second time merely to rebuild the same plan. Public preview plans are still
+  separate from execution, and materialization re-verifies local bytes while
+  copying. Staged verification and active Deep verification remain mandatory.
+- Local-chunk planning indexes target sizes and legacy records instead of
+  repeatedly scanning all target chunks and installed files for each candidate.
+- A healthy Quick inspection skips the verification-cache DELETE/INSERT
+  transaction when all freshly checked entries equal the loaded map. Deep
+  inspection still hashes content and refreshes the cache; misses refresh and
+  damaged installs invalidate it as before.
+- After fresh launch authorization closes its browser, the optional account
+  presentation flow runs alongside client startup instead of delaying process
+  creation. Both branches retain the operation cancellation token and their
+  existing timeouts. The identity worker is joined before an authorization retry
+  or a terminal operation event, keeping browser-profile use exclusive. An
+  identity failure remains non-fatal; no credential is cached or persisted.
+
+The startup scheduling changes the serial `account refresh + client startup`
+wait into overlapping work, ideally `max(account refresh, client startup)`.
+TFT can open before presentation refresh finishes; the launcher still waits for
+both branches before publishing Ready.
+Cancellation during that final presentation wait cannot relabel an already
+handed-off client as Cancelled. Total operation, launch authorization,
+account refresh, and client-startup durations are logged without account data,
+authorization material, or process arguments.
+
+Offline regression tests check overlap, profile-use ordering across the one
+authorization retry, cancellation, optional identity failure, cache write
+counts, and update trust boundaries. These establish removed work, not a live
+speedup percentage. The live follow-up below measures actual launcher behavior;
+the older clean-install measurements do not measure warm-update planning or
+repeat-Play latency.
+
+The ignored Linux-only `planning_reads_local_content_once_per_reconcile`
+synthetic benchmark uses a disposable 32 MiB reusable chunk and stops at
+preflight. An offline run read 33,556,076 bytes for public planning and
+33,559,117 bytes for locked reconcile planning, confirming that execution
+planning reads that chunk once, not twice. These are process read-volume
+counters, not physical disk throughput or end-to-end update timings.
+
+### Live Follow-Up (2026-09-04)
+
+An explicitly authorized Live BR1 Update & play reached the shipping process,
+fresh Authorized evidence, and a ready frontend state in 213.069 s. About
+162.104 s preceded authorization, launch authorization took 0.828 s, and client
+startup took 50.135 s. This was a **development build**, not release performance.
+The updater's detailed timings were previously conditional on a caller-provided
+record, which production omitted, so that first update cannot be accurately
+split into download, materialization, and verification timings. Production now
+records those timings even without an external record, including no-op checks;
+ready-prefix graphics timings also include healthy DLL comparisons.
+
+A separate development warm Run reached ready in 56.476 s (3.516 s before client
+startup, 52.960 s startup). A refused ProcessConflict attempt was excluded from
+performance results. Cleanup review exposed that a newly created native platform
+could signal prefix processes even without owning a child; Drop now requires
+owned children, with an offline regression test preserving an existing process.
+
+Release-mode A/B used the same current Live build
+`rls-18.1.0.5423749.Set18.Shipping.live`, manifest `D326ABF36A2869A7`, and managed
+Wine installation. Each trial freshly confirmed the Live region before starting
+the timed Run operation, then used the normal authorization and full readiness
+gate. Build time, that process-level region confirmation, and cleanup are outside
+the Run timer; therefore these are Play-operation equivalents, not CLI
+process-start wall times. No account data, general client logs, arguments, or
+authenticated UI captures were collected.
+
+The candidate starts Wine acquisition alongside TFT target resolution instead
+of after it. It still overlaps reconcile, uses the existing 3+1 budget, joins
+before post-reconcile inspection/prefix preparation, and cancels/joins on failure.
+No release freshness cache or credential reuse was introduced.
+
+| Trial Order | Discovery Schedule | Before Client Startup | Client Startup | Run To Ready |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Serial | 2.179 s | 16.707 s | 18.886 s |
+| 2 | Overlapped | 1.367 s | 15.882 s | 17.249 s |
+| 3 | Overlapped | 1.335 s | 16.400 s | 17.735 s |
+| 4 | Serial | 1.595 s | 15.884 s | 17.479 s |
+
+Mean pre-client time fell from 1.887 s to 1.351 s (0.536 s), while mean Run time
+fell from 18.183 s to 17.492 s (0.691 s). Only two trials per schedule were run;
+network and client variance remain visible, and one overlapped trial had a longer
+end-to-end time than its serial counterpart. This supports removing the small
+serialization, **not a stable end-to-end speedup percentage**. The remaining
+15.9-16.7 s in these controlled runs belongs predominantly to TFT startup, beyond
+the launcher's frontend-readiness boundary. An additional untabulated release
+warm-up reached ready in 17.609 s and is not mixed into the A/B means.
+
+A release no-op Update completed in 0.685 s, with about 0.01 s in local reconcile
+inspection. It did not install a new release and must not be compared to the
+213-second development Update & play. Every test-owned client/prefix process
+was stopped after its bounded trial, and the launch lease was allowed to drain
+before the next one.
+
+### Real PBE Update Comparison
+
+The standalone [iteration scenario](docs/benchmarks/real-pbe-update.md) records the
+exact local command, expected release identities, validation gates, and baseline.
+
+`tests/live_update_benchmark.rs` performs an explicitly opted-in old-to-current
+PBE update on disposable same-filesystem reflinks. Only validated managed game
+files and install state are cloned; excluded client data, Wine, browser profiles,
+and account presentation are never copied. Source content is read-only. Resolution
+and reconcile are timed; an additional Deep verification and independent sorted
+SHA-256 inventory comparison run afterward, outside the timer. Each trial root
+is removed, and release/manifest drift invalidates comparisons.
+
+The source was `rls-18.1.0.5372836.Set18.Shipping.pbe`, and all accepted trials
+resolved `rls-18.2.0.5450971.Set18.Shipping.pbe`, manifest SHA-256
+`310fd1af1137c1bc96b77a25e3bf645eb312bacb55dee082f9b4e8b9ea879d80`.
+Each final inventory contained 173 files and 6,077,317,687 bytes, with aggregate
+SHA-256 `a74244531a8d691d818bc877fb1e8b0541e1711e10a3f7831484120cab6c7eb4`.
+
+The control restored only the redundant local-chunk verification/range-planning
+pass; both variants retained the indexed chunk lookup, cache-write optimization,
+and all copy/staging/active verification gates. Release builds, four update
+transfer workers, and the same Btrfs volume were used throughout.
+
+| Stage | Retained Plan T1 | Retained Plan T2 | Duplicate-Pass T1 | Duplicate-Pass T2 |
+| --- | ---: | ---: | ---: | ---: |
+| Planning | 22.519 s | 18.420 s | 37.939 s | 32.807 s |
+| Acquisition | 62.178 s | 49.458 s | 56.010 s | 71.014 s |
+| Materialization | 73.888 s | 70.936 s | 76.795 s | 75.707 s |
+| Staged verification | 39.522 s | 35.885 s | 38.667 s | 35.650 s |
+| Active Deep verification | 34.253 s | 32.786 s | 35.211 s | 34.203 s |
+| **Resolve + update** | **234.257 s** | **209.653 s** | **246.457 s** | **251.124 s** |
+
+Mean planning time fell by 14.903 s (35.373 s to 20.470 s), corroborating the
+removed read pass. Mean total time fell by 26.836 s (248.791 s to 221.955 s,
+10.8% observed), but CDN/disk/cache variance affects other stages: do not attribute
+all of that wall-time difference to planning or advertise it as a stable speedup.
+Trials were not interleaved. The server restart interrupted the original second
+optimized trial; it is excluded. The completed first result was preserved, the
+abandoned disposable root removed, and one replacement trial completed. All four
+accepted inventories match, including across the resumed command.
+
+The remaining largest stages are serial materialization and the two mandatory
+verification gates. Prior parallel-materialization experiments regressed on this
+host's spinning disk, so worker counts and verification policy remain unchanged.
+
+Run this separately from offline checks, with an existing scratch parent on the
+source's reflink-capable filesystem:
+
+```text
+SPATULA_LIVE_UPDATE_BENCH=1 \
+SPATULA_BENCH_SOURCE=/absolute/path/to/old/managed/pbe \
+SPATULA_BENCH_PARENT=/absolute/path/to/scratch \
+SPATULA_BENCH_REPETITIONS=2 \
+cargo test --release --test live_update_benchmark -- --ignored --nocapture
+```
+
+The local run used `/mnt/data1/tft-test` as its scratch parent because the older
+canonical clean-install scratch path no longer existed. No benchmark directory
+was left behind. This release-mode command is intentional; compilation is outside
+the measured interval. Failed network or drift samples are invalid, not retries.
 
 ## Current pipeline
 

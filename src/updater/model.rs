@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::channel::{ReleaseTrack, TftChannel};
 use crate::error::{FailureCode, LauncherError};
 
 use super::paths::validate_managed_paths;
@@ -36,6 +37,8 @@ impl ManagedFile {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrustedTarget {
+    pub channel: TftChannel,
+    pub version_set: String,
     pub release_id: u64,
     pub release_version: String,
     pub manifest_sha256: String,
@@ -47,7 +50,9 @@ pub struct TrustedTarget {
 
 impl TrustedTarget {
     pub fn validate(&self) -> Result<(), LauncherError> {
-        if self.release_version.is_empty()
+        if ReleaseTrack::from_state(self.channel.slug(), Some(&self.version_set))
+            .is_none_or(|track| track.channel() != self.channel)
+            || self.release_version.is_empty()
             || self.locale.is_empty()
             || !is_lower_hex(&self.manifest_sha256, 64)
             || self.rman_version[0] != 2

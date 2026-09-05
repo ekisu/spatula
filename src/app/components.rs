@@ -7,6 +7,7 @@ use egui_taffy::{TuiBuilderLogic, taffy, tui};
 use taffy::prelude::{auto, length, percent};
 
 use super::model::{AppModel, ChannelState};
+use crate::channel::{LiveRegion, TftChannel};
 use crate::config::{
     ConfigurationSource, FilePreferencesStore, LauncherPreferences, PreferencesFailure,
     PreferencesLoad, PreferencesStore, RuntimeConfig, StorageLayout,
@@ -15,7 +16,10 @@ use crate::error::{FailureCode, LauncherError};
 use crate::operation::{
     OperationPhase, OperationRequest, OperationService, OperationSnapshot, ProgressStage,
 };
-use crate::services::{build_operation_service, runtime_config_from_environment};
+use crate::services::{
+    build_operation_service, live_region_from_observation, probe_account_region,
+    runtime_config_from_environment,
+};
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 19, 19);
 const SURFACE: Color32 = Color32::from_rgb(24, 28, 28);
@@ -24,7 +28,7 @@ const INK: Color32 = Color32::from_rgb(247, 243, 232);
 const MUTED: Color32 = Color32::from_rgb(170, 169, 162);
 const FAINT: Color32 = Color32::from_rgb(119, 121, 114);
 const LINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 28);
-const LIME: Color32 = Color32::from_rgb(227, 180, 68);
+const LIME: Color32 = Color32::from_rgb(215, 245, 109);
 const LIME_INK: Color32 = Color32::from_rgb(24, 32, 11);
 const RUST: Color32 = Color32::from_rgb(231, 123, 82);
 const GREEN: Color32 = Color32::from_rgb(108, 219, 154);
@@ -42,8 +46,8 @@ struct ButtonTone {
 
 const TONE_PRIMARY: ButtonTone = ButtonTone {
     fill: LIME,
-    hover_fill: Color32::from_rgb(242, 208, 121),
-    pressed_fill: Color32::from_rgb(200, 158, 54),
+    hover_fill: Color32::from_rgb(229, 251, 149),
+    pressed_fill: Color32::from_rgb(190, 217, 95),
     stroke: Stroke::NONE,
     hover_stroke: Stroke::NONE,
     pressed_stroke: Stroke::NONE,
@@ -114,6 +118,8 @@ pub struct OnboardingDraft {
     pub selected_root: Option<PathBuf>,
     pub validation: DraftValidation,
     generation: u64,
+    probing_region: bool,
+    live_region: Option<LiveRegion>,
     finishing: bool,
     error: Option<String>,
 }
@@ -125,6 +131,8 @@ impl Default for OnboardingDraft {
             selected_root: None,
             validation: DraftValidation::Missing,
             generation: 0,
+            probing_region: false,
+            live_region: None,
             finishing: false,
             error: None,
         }
@@ -195,10 +203,21 @@ enum AsyncEvent {
         result: Result<StorageLayout, PreferencesFailure>,
     },
     OnboardingFinished {
-        sign_in: bool,
         result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
     },
+    OnboardingRegionProbed {
+        generation: u64,
+        result: Result<LiveRegion, BootstrapFailure>,
+    },
     SettingsPrepared {
+        generation: u64,
+        result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
+    },
+    ChannelRegionProbed {
+        generation: u64,
+        result: Result<LiveRegion, BootstrapFailure>,
+    },
+    ChannelPrepared {
         generation: u64,
         result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
     },
@@ -227,7 +246,11 @@ pub struct App {
     settings_open: bool,
     settings_change: SettingsChange,
     hero_art: egui::TextureHandle,
-    inspect_after_sign_in: bool,
+    channel_generation: u64,
+    channel_switching: bool,
+    live_region_confirmed: bool,
+    pending_live_region: Option<LiveRegion>,
+    channel_error: Option<String>,
     window_title: Option<String>,
 }
 
@@ -246,7 +269,11 @@ impl App {
             settings_open: false,
             settings_change: SettingsChange::default(),
             hero_art,
-            inspect_after_sign_in: false,
+            channel_generation: 0,
+            channel_switching: false,
+            live_region_confirmed: false,
+            pending_live_region: None,
+            channel_error: None,
             window_title: None,
         }
     }
@@ -307,16 +334,12 @@ impl App {
                         self.set_validation(target, result);
                     }
                 }
-                AsyncEvent::OnboardingFinished { sign_in, result } => match result {
+                AsyncEvent::OnboardingFinished { result } => match result {
                     Ok((config, operation)) => {
+                        self.live_region_confirmed =
+                            config.preferences.channel() == TftChannel::Live;
                         let runtime = AppRuntime::new(config, operation, ctx);
-                        let request = if sign_in {
-                            OperationRequest::SignIn
-                        } else {
-                            OperationRequest::Inspect
-                        };
-                        let _ = runtime.operation.request(request);
-                        self.inspect_after_sign_in = sign_in;
+                        let _ = runtime.operation.request(OperationRequest::Inspect);
                         self.bootstrap = BootstrapState::Ready(runtime);
                     }
                     Err(failure) => {
@@ -326,6 +349,23 @@ impl App {
                         }
                     }
                 },
+                AsyncEvent::OnboardingRegionProbed { generation, result } => {
+                    if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
+                        if draft.generation != generation || !draft.probing_region {
+                            continue;
+                        }
+                        draft.probing_region = false;
+                        match result {
+                            Ok(region) => {
+                                draft.live_region = Some(region);
+                                draft.error = None;
+                            }
+                            Err(failure) => {
+                                draft.error = Some(bootstrap_failure_text(&failure));
+                            }
+                        }
+                    }
+                }
                 AsyncEvent::SettingsPrepared { generation, result } => {
                     if self.settings_change.generation != generation {
                         continue;
@@ -333,6 +373,7 @@ impl App {
                     self.settings_change.applying = false;
                     match result {
                         Ok((config, operation)) => {
+                            self.live_region_confirmed = false;
                             let runtime = AppRuntime::new(config, operation, ctx);
                             let _ = runtime.operation.request(OperationRequest::Inspect);
                             self.bootstrap = BootstrapState::Ready(runtime);
@@ -340,6 +381,40 @@ impl App {
                         }
                         Err(failure) => {
                             self.settings_change.error = Some(bootstrap_failure_text(&failure));
+                        }
+                    }
+                }
+                AsyncEvent::ChannelRegionProbed { generation, result } => {
+                    if self.channel_generation != generation {
+                        continue;
+                    }
+                    self.channel_switching = false;
+                    match result {
+                        Ok(region) => {
+                            self.channel_error = None;
+                            self.confirm_live_region(region, ctx);
+                        }
+                        Err(failure) => {
+                            self.channel_error = Some(bootstrap_failure_text(&failure));
+                        }
+                    }
+                }
+                AsyncEvent::ChannelPrepared { generation, result } => {
+                    if self.channel_generation != generation {
+                        continue;
+                    }
+                    self.channel_switching = false;
+                    match result {
+                        Ok((config, operation)) => {
+                            self.live_region_confirmed =
+                                config.preferences.channel() == TftChannel::Live;
+                            let runtime = AppRuntime::new(config, operation, ctx);
+                            let _ = runtime.operation.request(OperationRequest::Inspect);
+                            self.bootstrap = BootstrapState::Ready(runtime);
+                            self.channel_error = None;
+                        }
+                        Err(failure) => {
+                            self.channel_error = Some(bootstrap_failure_text(&failure));
                         }
                     }
                 }
@@ -363,6 +438,7 @@ impl App {
                 if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
                     draft.selected_root = Some(path);
                     draft.validation = DraftValidation::Validating;
+                    draft.live_region = None;
                     draft.error = None;
                 }
             }
@@ -424,48 +500,77 @@ impl App {
             .expect("directory picker thread should start");
     }
 
-    fn finish_onboarding(&mut self, ctx: &egui::Context, sign_in: bool) {
-        let root = match &mut self.bootstrap {
+    fn finish_onboarding(&mut self, ctx: &egui::Context, channel: TftChannel) {
+        let selection = match &mut self.bootstrap {
             BootstrapState::Onboarding(draft)
                 if matches!(draft.validation, DraftValidation::Valid(_)) && !draft.finishing =>
             {
+                if channel == TftChannel::Live && draft.live_region.is_none() {
+                    return;
+                }
                 draft.finishing = true;
                 draft.error = None;
-                draft.selected_root.clone()
+                draft
+                    .selected_root
+                    .clone()
+                    .map(|root| (root, draft.live_region))
             }
             _ => None,
         };
-        let Some(root) = root else { return };
+        let Some((root, live_region)) = selection else {
+            return;
+        };
         let sender = self.events.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("spatula-onboarding-finish".to_owned())
             .spawn(move || {
-                let result = prepare_persisted_runtime(root, "en_US");
-                let _ = sender.send(AsyncEvent::OnboardingFinished { sign_in, result });
+                let result = prepare_persisted_runtime(root, "en_US", channel, live_region);
+                let _ = sender.send(AsyncEvent::OnboardingFinished { result });
                 repaint.request_repaint();
             })
             .expect("onboarding finish thread should start");
     }
 
-    fn resume_inspection_after_sign_in(&mut self) {
-        if !self.inspect_after_sign_in {
-            return;
-        }
-        let BootstrapState::Ready(runtime) = &self.bootstrap else {
+    fn probe_onboarding_region(&mut self, ctx: &egui::Context) {
+        let root = match &mut self.bootstrap {
+            BootstrapState::Onboarding(draft)
+                if matches!(draft.validation, DraftValidation::Valid(_))
+                    && !draft.probing_region
+                    && !draft.finishing =>
+            {
+                draft.probing_region = true;
+                draft.error = None;
+                draft
+                    .selected_root
+                    .clone()
+                    .map(|root| (root, draft.generation))
+            }
+            _ => None,
+        };
+        let Some((root, generation)) = root else {
             return;
         };
-        let sign_in_completed = runtime.snapshot.lock().is_ok_and(|snapshot| {
-            snapshot.request == Some(OperationRequest::SignIn)
-                && snapshot.phase == OperationPhase::Completed
-        });
-        if sign_in_completed && runtime.operation.request(OperationRequest::Inspect).is_ok() {
-            self.inspect_after_sign_in = false;
-        }
+        let sender = self.events.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("spatula-onboarding-region".to_owned())
+            .spawn(move || {
+                let result = probe_region_for_preferences(
+                    LauncherPreferences::new(root, "en_US").map_err(BootstrapFailure::Preferences),
+                );
+                let _ = sender.send(AsyncEvent::OnboardingRegionProbed { generation, result });
+                repaint.request_repaint();
+            })
+            .expect("onboarding region thread should start");
     }
 
     fn apply_settings(&mut self, config: &RuntimeConfig, ctx: &egui::Context) {
-        if self.settings_change.applying {
+        if self.settings_change.applying
+            || self.channel_switching
+            || self.pending_live_region.is_some()
+            || matches!(&self.bootstrap, BootstrapState::Ready(runtime) if runtime.operation.is_busy())
+        {
             return;
         }
         let Some(root) = self.settings_change.selected_root.clone() else {
@@ -479,18 +584,81 @@ impl App {
         }
         self.settings_change.applying = true;
         self.settings_change.error = None;
-        let locale = config.preferences.locale().to_owned();
+        let preferences = config.preferences.clone();
         let generation = self.settings_change.generation;
         let sender = self.events.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("spatula-settings-prepare".to_owned())
             .spawn(move || {
-                let result = prepare_persisted_runtime(root, &locale);
+                let result = prepare_relocated_runtime(root, &preferences);
                 let _ = sender.send(AsyncEvent::SettingsPrepared { generation, result });
                 repaint.request_repaint();
             })
             .expect("settings preparation thread should start");
+    }
+
+    fn select_channel(&mut self, channel: TftChannel, ctx: &egui::Context) {
+        let BootstrapState::Ready(runtime) = &self.bootstrap else {
+            return;
+        };
+        if self.channel_switching
+            || self.settings_change.applying
+            || self.pending_live_region.is_some()
+            || self.settings_open
+            || runtime.operation.is_busy()
+            || (runtime.config.preferences.channel() == channel
+                && !(channel == TftChannel::Live && !self.live_region_confirmed))
+        {
+            return;
+        }
+        self.channel_generation += 1;
+        self.channel_switching = true;
+        self.channel_error = None;
+        let generation = self.channel_generation;
+        let config = runtime.config.clone();
+        let sender = self.events.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("spatula-channel-selection".to_owned())
+            .spawn(move || {
+                if channel == TftChannel::Live {
+                    let result = probe_account_region(&config)
+                        .and_then(|observation| live_region_from_observation(&observation))
+                        .map_err(BootstrapFailure::Runtime);
+                    let _ = sender.send(AsyncEvent::ChannelRegionProbed { generation, result });
+                } else {
+                    let result = prepare_channel_runtime(config, channel, None);
+                    let _ = sender.send(AsyncEvent::ChannelPrepared { generation, result });
+                }
+                repaint.request_repaint();
+            })
+            .expect("channel selection thread should start");
+    }
+
+    fn confirm_live_region(&mut self, region: LiveRegion, ctx: &egui::Context) {
+        let BootstrapState::Ready(runtime) = &self.bootstrap else {
+            return;
+        };
+        if self.channel_switching || self.settings_change.applying || runtime.operation.is_busy() {
+            return;
+        }
+        self.pending_live_region = None;
+        self.channel_generation += 1;
+        self.channel_switching = true;
+        self.channel_error = None;
+        let generation = self.channel_generation;
+        let config = runtime.config.clone();
+        let sender = self.events.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("spatula-live-region-confirmation".to_owned())
+            .spawn(move || {
+                let result = prepare_channel_runtime(config, TftChannel::Live, Some(region));
+                let _ = sender.send(AsyncEvent::ChannelPrepared { generation, result });
+                repaint.request_repaint();
+            })
+            .expect("live region confirmation thread should start");
     }
 }
 
@@ -500,10 +668,26 @@ impl eframe::App for App {
             options.max_passes = std::num::NonZeroUsize::new(3).expect("three is non-zero");
         });
         self.drain_events(ui.ctx());
-        self.resume_inspection_after_sign_in();
-        let account = match &self.bootstrap {
-            BootstrapState::Ready(runtime) => account_state(&runtime.snapshot),
-            _ => "Sign in when you play".to_owned(),
+        let (account, signed_in, account_region) = match &self.bootstrap {
+            BootstrapState::Ready(runtime) => {
+                let identity = runtime
+                    .snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|snapshot| snapshot.account.clone());
+                let region = identity.as_ref().and_then(|_| {
+                    (runtime.config.preferences.channel() == TftChannel::Live)
+                        .then(|| runtime.config.preferences.release_track().routing_id().to_owned())
+                });
+                (
+                    identity
+                        .as_ref()
+                        .map_or_else(|| account_state(&runtime.snapshot), |value| value.display_name()),
+                    identity.is_some(),
+                    region,
+                )
+            }
+            _ => ("Sign in to continue".to_owned(), false, None),
         };
         self.update_window_title(ui.ctx(), &account);
         egui::Panel::top("launcher-topbar")
@@ -524,7 +708,12 @@ impl eframe::App for App {
                     ui,
                     &mut self.settings_open,
                     &account,
-                    matches!(self.bootstrap, BootstrapState::Ready(_)),
+                    account_region.as_deref(),
+                    matches!(self.bootstrap, BootstrapState::Ready(_))
+                        && signed_in
+                        && !self.channel_switching
+                        && !self.settings_change.applying
+                        && self.pending_live_region.is_none(),
                 )
             });
 
@@ -546,8 +735,36 @@ impl eframe::App for App {
                     BootstrapState::Onboarding(draft) => onboarding_screen(ui, draft),
                     BootstrapState::Ready(runtime) => {
                         let snapshot = runtime.snapshot.lock().map(|value| value.clone()).unwrap_or_else(|_| OperationSnapshot::idle());
-                        let model = AppModel::from_snapshot(snapshot);
-                        launcher_panel(ui, &model, &runtime.operation, &self.hero_art)
+                        let model = AppModel::from_snapshot_for(snapshot, runtime.config.preferences.release_track());
+                        if model.operation.account.is_none() {
+                            signed_out_screen(ui, &model, &runtime.operation, &self.hero_art)
+                        } else {
+                            let route_needed = (runtime.config.preferences.channel()
+                                != TftChannel::Live
+                                || !self.live_region_confirmed)
+                                && !self.channel_switching
+                                && !self.settings_change.applying
+                                && !runtime.operation.is_busy()
+                                && !model.operation.is_active()
+                                && self.channel_error.is_none();
+                            let panel_action = launcher_panel(
+                                ui,
+                                &model,
+                                &runtime.operation,
+                                &self.hero_art,
+                                ChannelUiState {
+                                    transitioning: self.channel_switching
+                                        || self.settings_change.applying,
+                                    live_region_confirmed: self.live_region_confirmed,
+                                    error: self.channel_error.as_deref(),
+                                },
+                            );
+                            if route_needed && matches!(panel_action, UiAction::None) {
+                                UiAction::SelectChannel(TftChannel::Live)
+                            } else {
+                                panel_action
+                            }
+                        }
                     }
                     BootstrapState::InvalidPreferences(failure) => message_screen(ui, "Preferences need attention", &format!("{} Delete or repair the preferences file, then restart Spatula.", bootstrap_failure_text(failure))),
                     BootstrapState::ExplicitConfigurationError(failure) => message_screen(ui, "Environment configuration is invalid", &format!("{failure} Check SPATULA_CONFIGURATION_SOURCE and its configured paths, then restart Spatula.")),
@@ -561,7 +778,10 @@ impl eframe::App for App {
                     .lock()
                     .map(|value| value.clone())
                     .unwrap_or_else(|_| OperationSnapshot::idle());
-                let model = AppModel::from_snapshot(snapshot);
+                let model = AppModel::from_snapshot_for(
+                    snapshot,
+                    runtime.config.preferences.release_track(),
+                );
                 let dialog_action = settings_dialog(
                     ui.ctx(),
                     &mut self.settings_open,
@@ -578,6 +798,16 @@ impl eframe::App for App {
             }
         }
 
+        if let Some(region) = self.pending_live_region {
+            match live_region_confirmation_dialog(ui.ctx(), region) {
+                RegionConfirmation::Pending => {}
+                RegionConfirmation::Cancel => self.pending_live_region = None,
+                RegionConfirmation::UseLive => {
+                    action = UiAction::ConfirmLiveRegion(region);
+                }
+            }
+        }
+
         match action {
             UiAction::None => {}
             UiAction::Pick(target) => self.open_picker(target, ui.ctx()),
@@ -587,11 +817,32 @@ impl eframe::App for App {
                 }
             }
             UiAction::StorageBack => {
-                if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
+                if let BootstrapState::Onboarding(draft) = &mut self.bootstrap
+                    && !draft.probing_region
+                    && !draft.finishing
+                {
                     draft.step = OnboardingStep::Storage;
                 }
             }
-            UiAction::Finish { sign_in } => self.finish_onboarding(ui.ctx(), sign_in),
+            UiAction::ProbeOnboardingRegion => self.probe_onboarding_region(ui.ctx()),
+            UiAction::Finish { channel } => self.finish_onboarding(ui.ctx(), channel),
+            UiAction::SelectChannel(channel) => self.select_channel(channel, ui.ctx()),
+            UiAction::ConfirmLiveRegion(region) => self.confirm_live_region(region, ui.ctx()),
+            UiAction::SignIn => {
+                if let BootstrapState::Ready(runtime) = &self.bootstrap {
+                    let _ = runtime.operation.request(OperationRequest::SignIn);
+                }
+            }
+            UiAction::ClearSignInData => {
+                if let BootstrapState::Ready(runtime) = &self.bootstrap
+                    && runtime
+                        .operation
+                        .request(OperationRequest::ClearSignInData)
+                        .is_ok()
+                {
+                    self.live_region_confirmed = false;
+                }
+            }
             UiAction::ApplySettings => {
                 if let BootstrapState::Ready(runtime) = &self.bootstrap {
                     let config = runtime.config.clone();
@@ -612,7 +863,12 @@ enum UiAction {
     Pick(PickerTarget),
     StorageContinue,
     StorageBack,
-    Finish { sign_in: bool },
+    ProbeOnboardingRegion,
+    Finish { channel: TftChannel },
+    SelectChannel(TftChannel),
+    ConfirmLiveRegion(LiveRegion),
+    SignIn,
+    ClearSignInData,
     ApplySettings,
 }
 
@@ -683,9 +939,50 @@ fn spawn_validation(
 fn prepare_persisted_runtime(
     root: PathBuf,
     locale: &str,
+    channel: TftChannel,
+    live_region: Option<LiveRegion>,
 ) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
-    let preferences =
-        LauncherPreferences::new(root, locale).map_err(BootstrapFailure::Preferences)?;
+    let preferences = LauncherPreferences::new(root, locale)
+        .and_then(|preferences| preferences.with_selection(channel, live_region))
+        .map_err(BootstrapFailure::Preferences)?;
+    prepare_and_save_runtime(preferences)
+}
+
+fn prepare_relocated_runtime(
+    root: PathBuf,
+    current: &LauncherPreferences,
+) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
+    let preferences = current
+        .with_data_root(root)
+        .map_err(BootstrapFailure::Preferences)?;
+    prepare_and_save_runtime(preferences)
+}
+
+fn prepare_channel_runtime(
+    current: RuntimeConfig,
+    channel: TftChannel,
+    live_region: Option<LiveRegion>,
+) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
+    let preferences = current
+        .preferences
+        .clone()
+        .with_selection(channel, live_region.or(current.preferences.live_region()))
+        .map_err(BootstrapFailure::Preferences)?;
+    let config = RuntimeConfig::new(current.source, preferences.clone(), current.capabilities)
+        .map_err(BootstrapFailure::Preferences)?;
+    let operation = build_operation_service(&config).map_err(BootstrapFailure::Runtime)?;
+    if config.source == ConfigurationSource::PersistedPreferences {
+        FilePreferencesStore::production()
+            .map_err(BootstrapFailure::Preferences)?
+            .save(&preferences)
+            .map_err(BootstrapFailure::Preferences)?;
+    }
+    Ok((config, operation))
+}
+
+fn prepare_and_save_runtime(
+    preferences: LauncherPreferences,
+) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
     let config = RuntimeConfig::from_preferences(preferences.clone())
         .map_err(BootstrapFailure::Preferences)?;
     let operation = build_operation_service(&config).map_err(BootstrapFailure::Runtime)?;
@@ -694,6 +991,15 @@ fn prepare_persisted_runtime(
         .save(&preferences)
         .map_err(BootstrapFailure::Preferences)?;
     Ok((config, operation))
+}
+
+fn probe_region_for_preferences(
+    preferences: Result<LauncherPreferences, BootstrapFailure>,
+) -> Result<LiveRegion, BootstrapFailure> {
+    let config =
+        RuntimeConfig::from_preferences(preferences?).map_err(BootstrapFailure::Preferences)?;
+    let observation = probe_account_region(&config).map_err(BootstrapFailure::Runtime)?;
+    live_region_from_observation(&observation).map_err(BootstrapFailure::Runtime)
 }
 
 fn bootstrap_failure_text(failure: &BootstrapFailure) -> String {
@@ -918,7 +1224,7 @@ fn onboarding_aside(ui: &mut egui::Ui, rect: egui::Rect, step: OnboardingStep) {
                         setup_step(
                             ui,
                             2,
-                            "Connect with Riot account",
+                            "Confirm account region",
                             step == OnboardingStep::SignInChoice,
                             false,
                         );
@@ -1327,6 +1633,10 @@ fn onboarding_storage_map(ui: &mut egui::Ui) {
 }
 
 fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut UiAction) {
+    if let Some(region) = draft.live_region {
+        onboarding_region_confirmation(ui, draft, region, action);
+        return;
+    }
     let compact = ui.available_width() < 400.0;
     let later_width = if compact { 102.0 } else { 132.0 };
     let sign_in_width = if compact { 140.0 } else { 156.0 };
@@ -1355,7 +1665,7 @@ fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut U
                 ..Default::default()
             })
             .add(|tui| {
-                tui.ui(|ui| onboarding_heading(ui, "Connect with your Riot account"));
+                tui.ui(|ui| onboarding_heading(ui, "Connect your Riot account"));
                 tui.style(taffy::Style {
                     size: taffy::Size {
                         width: percent(1.0_f32),
@@ -1366,7 +1676,7 @@ fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut U
                 .ui(|ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Sign in now to make future launches quicker. Spatula keeps sign-in data only in a dedicated browser profile, and you can clear it at any time.")
+                            RichText::new("Sign in to let Riot confirm your Live region. Spatula keeps sign-in data only in a dedicated browser profile, and you can clear it at any time.")
                                 .color(MUTED)
                                 .size(14.0),
                         )
@@ -1439,7 +1749,7 @@ fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut U
                             .ui(|ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new("A separate Riot sign-in window will open. Complete sign-in and any verification there, then return to Spatula.")
+                                        RichText::new("A separate Riot sign-in window will open. Spatula uses Riot's authenticated account response to detect the matching Live release region.")
                                             .color(MUTED)
                                             .size(13.0),
                                     )
@@ -1505,7 +1815,7 @@ fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut U
                         if toned_button(
                             ui,
                             &TONE_SECONDARY,
-                            !draft.finishing,
+                            !draft.finishing && !draft.probing_region,
                             Vec2::new(later_width, 50.0),
                             egui::Button::new(
                                 RichText::new("Do this later")
@@ -1516,7 +1826,9 @@ fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut U
                         )
                         .clicked()
                         {
-                            *action = UiAction::Finish { sign_in: false };
+                            *action = UiAction::Finish {
+                                channel: TftChannel::Pbe,
+                            };
                         }
                     });
                     tui.style(taffy::Style {
@@ -1530,16 +1842,198 @@ fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut U
                         if toned_button(
                             ui,
                             &TONE_PRIMARY,
-                            !draft.finishing,
+                            !draft.finishing && !draft.probing_region,
                             Vec2::new(sign_in_width, 50.0),
                             primary_button(
-                                if draft.finishing { "Opening..." } else { "Open Riot sign-in" },
+                                if draft.probing_region {
+                                    "Detecting region..."
+                                } else {
+                                    "Open Riot sign-in"
+                                },
                                 sign_in_width,
                             ),
                         )
                         .clicked()
                         {
-                            *action = UiAction::Finish { sign_in: true };
+                            *action = UiAction::ProbeOnboardingRegion;
+                        }
+                    });
+                });
+            });
+        });
+}
+
+fn onboarding_region_confirmation(
+    ui: &mut egui::Ui,
+    draft: &OnboardingDraft,
+    region: LiveRegion,
+    action: &mut UiAction,
+) {
+    let compact = ui.available_width() < 400.0;
+    let content_height = if compact { 470.0_f32 } else { 400.0_f32 };
+    tui(ui, ui.id().with("onboarding-region-confirmation"))
+        .reserve_available_width()
+        .style(taffy::Style {
+            flex_direction: taffy::FlexDirection::Column,
+            justify_content: Some(taffy::JustifyContent::SpaceBetween),
+            align_items: Some(taffy::AlignItems::Stretch),
+            size: taffy::Size {
+                width: percent(1.0_f32),
+                height: length(content_height),
+            },
+            ..Default::default()
+        })
+        .show(|tui| {
+            tui.style(taffy::Style {
+                flex_direction: taffy::FlexDirection::Column,
+                gap: length(15.0_f32),
+                size: taffy::Size {
+                    width: percent(1.0_f32),
+                    height: auto(),
+                },
+                ..Default::default()
+            })
+            .add(|tui| {
+                tui.ui(|ui| onboarding_heading(ui, "Confirm your Live region"));
+                tui.style(taffy::Style {
+                    size: taffy::Size {
+                        width: percent(1.0_f32),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                })
+                .ui(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Riot's authenticated account response selected this region. Live releases are region-specific; choose whether to manage Live or stay on PBE.")
+                                .color(MUTED)
+                                .size(14.0),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+            tui.style(taffy::Style {
+                flex_direction: taffy::FlexDirection::Column,
+                justify_content: Some(taffy::JustifyContent::Center),
+                align_items: Some(taffy::AlignItems::Center),
+                gap: length(8.0_f32),
+                size: taffy::Size {
+                    width: percent(1.0_f32),
+                    height: length(150.0_f32),
+                },
+                ..Default::default()
+            })
+            .add_with_background_ui(
+                TuiBackground::new()
+                    .with_background_color(SURFACE_HIGH)
+                    .with_border_color(LINE)
+                    .with_border_width(1.0)
+                    .with_corner_radius(18)
+                    .draw(),
+                |tui, _| {
+                    tui.ui(|ui| {
+                        ui.label(
+                            RichText::new(region.id())
+                                .font(FontId::new(34.0, serif_family()))
+                                .color(LIME),
+                        );
+                    });
+                    tui.ui(|ui| {
+                        ui.label(RichText::new("Account-derived Live region").color(MUTED).size(12.0));
+                    });
+                },
+            );
+            tui.style(taffy::Style {
+                flex_direction: taffy::FlexDirection::Row,
+                justify_content: Some(taffy::JustifyContent::SpaceBetween),
+                align_items: Some(taffy::AlignItems::Center),
+                size: taffy::Size {
+                    width: percent(1.0_f32),
+                    height: length(50.0_f32),
+                },
+                ..Default::default()
+            })
+            .add(|tui| {
+                tui.style(taffy::Style {
+                    size: taffy::Size {
+                        width: length(76.0_f32),
+                        height: length(50.0_f32),
+                    },
+                    ..Default::default()
+                })
+                .ui(|ui| {
+                    if toned_button(
+                        ui,
+                        &TONE_GHOST,
+                        !draft.finishing,
+                        Vec2::new(76.0, 50.0),
+                        egui::Button::new(RichText::new("Back").color(MUTED).size(13.0)),
+                    )
+                    .clicked()
+                    {
+                        *action = UiAction::StorageBack;
+                    }
+                });
+                tui.style(taffy::Style {
+                    flex_direction: taffy::FlexDirection::Row,
+                    gap: length(10.0_f32),
+                    size: taffy::Size {
+                        width: length(if compact { 248.0_f32 } else { 286.0_f32 }),
+                        height: length(50.0_f32),
+                    },
+                    ..Default::default()
+                })
+                .add(|tui| {
+                    let pbe_width = if compact { 102.0_f32 } else { 120.0_f32 };
+                    let live_width = if compact { 136.0_f32 } else { 156.0_f32 };
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: length(pbe_width),
+                            height: length(50.0_f32),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        if toned_button(
+                            ui,
+                            &TONE_SECONDARY,
+                            !draft.finishing,
+                            Vec2::new(pbe_width, 50.0),
+                            secondary_button_sized("Use PBE", pbe_width, 50.0),
+                        )
+                        .clicked()
+                        {
+                            *action = UiAction::Finish {
+                                channel: TftChannel::Pbe,
+                            };
+                        }
+                    });
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: length(live_width),
+                            height: length(50.0_f32),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        let label = if draft.finishing {
+                            "Saving...".to_owned()
+                        } else {
+                            format!("Use Live ({region})")
+                        };
+                        if toned_button(
+                            ui,
+                            &TONE_PRIMARY,
+                            !draft.finishing,
+                            Vec2::new(live_width, 50.0),
+                            primary_button(&label, live_width),
+                        )
+                        .clicked()
+                        {
+                            *action = UiAction::Finish {
+                                channel: TftChannel::Live,
+                            };
                         }
                     });
                 });
@@ -1572,7 +2066,13 @@ fn onboarding_heading(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-fn topbar(ui: &mut egui::Ui, settings_open: &mut bool, account: &str, ready: bool) {
+fn topbar(
+    ui: &mut egui::Ui,
+    settings_open: &mut bool,
+    account: &str,
+    region: Option<&str>,
+    ready: bool,
+) {
     tui(ui, ui.id().with("topbar-content"))
         .reserve_available_space()
         .style(taffy::Style {
@@ -1608,7 +2108,7 @@ fn topbar(ui: &mut egui::Ui, settings_open: &mut bool, account: &str, ready: boo
                         flex_shrink: 0.0,
                         ..Default::default()
                     })
-                    .ui(|ui| account_identity(ui, account));
+                    .ui(|ui| account_identity(ui, account, region));
                     tui.style(taffy::Style {
                         size: length(38.0_f32),
                         ..Default::default()
@@ -1631,10 +2131,7 @@ fn topbar(ui: &mut egui::Ui, settings_open: &mut bool, account: &str, ready: boo
         });
 }
 
-fn account_identity(ui: &mut egui::Ui, account: &str) {
-    let signed_in = !account.starts_with("Sign in")
-        && !account.starts_with("Sign-in")
-        && !account.starts_with("Riot sign-in");
+fn account_identity(ui: &mut egui::Ui, account: &str, region: Option<&str>) {
     let max_text_width = 260.0_f32;
     let text_width = ui
         .fonts_mut(|f| {
@@ -1681,6 +2178,23 @@ fn account_identity(ui: &mut egui::Ui, account: &str) {
                     .draw(),
                 |tui, _| {
                     tui.style(taffy::Style {
+                        size: length(20.0_f32),
+                        flex_shrink: 0.0,
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 7.0, LIME);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            account.chars().next().unwrap_or('?'),
+                            FontId::new(9.0, bold_family()),
+                            LIME_INK,
+                        );
+                    });
+                    tui.style(taffy::Style {
                         size: taffy::Size {
                             width: length(text_width),
                             height: auto(),
@@ -1695,20 +2209,36 @@ fn account_identity(ui: &mut egui::Ui, account: &str) {
                                 .truncate(),
                         );
                     });
-                    tui.style(taffy::Style {
-                        size: length(10.0_f32),
-                        flex_shrink: 0.0,
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        let (dot, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter().circle_filled(
-                            dot.center(),
-                            5.0,
-                            if signed_in { GREEN } else { FAINT },
-                        );
-                    });
+                    if let Some(region) = region {
+                        tui.style(taffy::Style {
+                            size: taffy::Size {
+                                width: length(1.0_f32),
+                                height: length(18.0_f32),
+                            },
+                            flex_shrink: 0.0,
+                            ..Default::default()
+                        })
+                        .ui(|ui| {
+                            let rect = ui.max_rect();
+                            ui.painter().rect_filled(rect, 0.5, LINE);
+                        });
+                        tui.style(taffy::Style {
+                            size: taffy::Size {
+                                width: auto(),
+                                height: auto(),
+                            },
+                            flex_shrink: 0.0,
+                            ..Default::default()
+                        })
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .ui(|ui| {
+                            ui.label(
+                                RichText::new(region)
+                                    .color(LIME)
+                                    .font(FontId::new(10.0, bold_family())),
+                            );
+                        });
+                    }
                 },
             );
         });
@@ -1769,11 +2299,198 @@ fn account_state(snapshot: &Arc<Mutex<OperationSnapshot>>) -> String {
     }
 }
 
+fn signed_out_screen(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    operation: &OperationService,
+    hero_art: &egui::TextureHandle,
+) -> UiAction {
+    let mut action = UiAction::None;
+    let available = ui.available_size();
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(available.x, available.y.max(510.0)),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(rect, 20.0, BACKGROUND);
+    ui.painter()
+        .rect_stroke(rect, 20.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    let narrow = rect.width() < 760.0;
+    let left_width = if narrow {
+        rect.width() * 0.46
+    } else {
+        (rect.width() * 0.46).min(470.0)
+    };
+    let active = operation.is_busy() || model.operation.is_active();
+    let signing_in = model.operation.request == Some(OperationRequest::SignIn) && active;
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        tui(ui, ui.id().with("signed-out-screen"))
+            .reserve_available_space()
+            .style(taffy::Style {
+                flex_direction: taffy::FlexDirection::Row,
+                align_items: Some(taffy::AlignItems::Stretch),
+                size: percent(1.0_f32),
+                ..Default::default()
+            })
+            .show(|tui| {
+                tui.style(taffy::Style {
+                    flex_direction: taffy::FlexDirection::Column,
+                    justify_content: Some(taffy::JustifyContent::Center),
+                    align_items: Some(taffy::AlignItems::Stretch),
+                    gap: length(20.0_f32),
+                    padding: taffy::Rect {
+                        top: length(30.0_f32),
+                        right: length(if narrow { 30.0_f32 } else { 48.0_f32 }),
+                        bottom: length(30.0_f32),
+                        left: length(if narrow { 30.0_f32 } else { 48.0_f32 }),
+                    },
+                    size: taffy::Size {
+                        width: length(left_width),
+                        height: percent(1.0_f32),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                })
+                .add(|tui| {
+                    tui.ui(|ui| {
+                        ui.label(
+                            RichText::new("WELCOME TO SPATULA")
+                                .font(FontId::new(11.0, bold_family()))
+                                .color(LIME),
+                        );
+                    });
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: percent(1.0_f32),
+                            height: auto(),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Your next game starts here.")
+                                    .font(FontId::new(
+                                        if narrow { 40.0 } else { 55.0 },
+                                        serif_family(),
+                                    ))
+                                    .line_height(Some(if narrow { 40.0 } else { 55.0 }))
+                                    .color(INK),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: percent(1.0_f32),
+                            height: auto(),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Sign in with Riot. Spatula will prepare the standalone client, keep it current, and get you into TFT.")
+                                    .color(MUTED)
+                                    .size(13.0),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: length(210.0_f32.min(left_width - 60.0)),
+                            height: length(50.0_f32),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        let label = if signing_in {
+                            "Signing in..."
+                        } else {
+                            "Sign in with Riot"
+                        };
+                        let response = toned_button(
+                            ui,
+                            &TONE_PRIMARY,
+                            !active,
+                            Vec2::new(ui.available_width(), 50.0),
+                            primary_button(label, ui.available_width()),
+                        );
+                        let icon = egui::Rect::from_center_size(
+                            egui::pos2(response.rect.left() + 27.0, response.rect.center().y),
+                            Vec2::splat(22.0),
+                        );
+                        egui::Image::from_bytes(
+                            "bytes://riot-games.svg",
+                            include_bytes!("../../assets/riot-games.svg").as_slice(),
+                        )
+                        .fit_to_exact_size(icon.size())
+                        .paint_at(ui, icon);
+                        if response.clicked() {
+                            action = UiAction::SignIn;
+                        }
+                    });
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: percent(1.0_f32),
+                            height: auto(),
+                        },
+                        padding: taffy::Rect {
+                            top: length(16.0_f32),
+                            ..length(0.0_f32)
+                        },
+                        border: taffy::Rect {
+                            top: length(1.0_f32),
+                            ..length(0.0_f32)
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Sign-in opens in Riot's browser surface. Spatula never sees your password and does not store access tokens.")
+                                    .color(FAINT)
+                                    .size(9.0),
+                            )
+                            .wrap(),
+                        );
+                        if model.operation.request == Some(OperationRequest::SignIn)
+                            && model.operation.phase == OperationPhase::Failed
+                        {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Sign-in failed. Try again.").color(DANGER).size(10.0));
+                        }
+                    });
+                });
+                tui.style(taffy::Style {
+                    flex_grow: 1.0,
+                    flex_basis: length(0.0_f32),
+                    min_size: taffy::Size {
+                        width: length(0.0_f32),
+                        height: percent(1.0_f32),
+                    },
+                    ..Default::default()
+                })
+                .ui(|ui| paint_login_art(ui, ui.max_rect(), hero_art));
+            });
+    });
+    action
+}
+
+#[derive(Clone, Copy)]
+struct ChannelUiState<'a> {
+    transitioning: bool,
+    live_region_confirmed: bool,
+    error: Option<&'a str>,
+}
+
 fn launcher_panel(
     ui: &mut egui::Ui,
     model: &AppModel,
     operation: &OperationService,
     hero_art: &egui::TextureHandle,
+    channel_ui: ChannelUiState<'_>,
 ) -> UiAction {
     let available = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(
@@ -1806,12 +2523,12 @@ fn launcher_panel(
             .show(|tui| {
                 tui.style(taffy::Style {
                     size: taffy::Size {
-                        width: length(232.0_f32),
-                        height: length(60.0_f32),
+                        width: auto(),
+                        height: length(32.0_f32),
                     },
                     ..Default::default()
                 })
-                .ui(|ui| channel_switch(ui, model));
+                .ui(|ui| release_version_badge(ui, model));
                 tui.style(taffy::Style {
                     size: taffy::Size {
                         width: length(card_width),
@@ -1832,96 +2549,61 @@ fn launcher_panel(
                         Stroke::new(1.0, Color32::from_white_alpha(31)),
                         egui::StrokeKind::Inside,
                     );
-                    game_copy(ui, model, operation, narrow);
+                    game_copy(
+                        ui,
+                        model,
+                        operation,
+                        narrow,
+                        channel_ui.transitioning,
+                        channel_ui.live_region_confirmed,
+                        channel_ui.error,
+                    );
                 });
             });
     });
     UiAction::None
 }
 
-fn channel_switch(ui: &mut egui::Ui, model: &AppModel) {
+fn release_version_badge(ui: &mut egui::Ui, model: &AppModel) {
+    let version = model
+        .channel
+        .current_version
+        .as_deref()
+        .or(model.channel.installed_version.as_deref())
+        .and_then(release_version_label);
+    let Some(version) = version else {
+        return;
+    };
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(10, 13, 13, 184))
         .stroke(Stroke::new(1.0, Color32::from_white_alpha(33)))
-        .corner_radius(13)
-        .inner_margin(4)
+        .corner_radius(9)
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            tui(ui, ui.id().with("channel-switch"))
-                .reserve_available_space()
-                .style(taffy::Style {
-                    flex_direction: taffy::FlexDirection::Row,
-                    align_items: Some(taffy::AlignItems::Stretch),
-                    gap: length(4.0_f32),
-                    size: percent(1.0_f32),
-                    ..Default::default()
-                })
-                .show(|tui| {
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(108.0_f32),
-                            height: length(52.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        channel_button(ui, "PBE", model.channel.state_label(), true, true);
-                    });
-                    tui.style(taffy::Style {
-                        flex_grow: 1.0,
-                        flex_basis: length(0.0_f32),
-                        min_size: taffy::Size {
-                            width: length(108.0_f32),
-                            height: length(52.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        channel_button(ui, "LIVE", "Unavailable", false, false)
-                            .on_hover_text("Live installation and launch are not validated yet.");
-                    });
-                });
+            ui.label(
+                RichText::new(version)
+                    .font(FontId::new(10.0, bold_family()))
+                    .color(INK),
+            );
         });
 }
 
-fn channel_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    state: &str,
-    selected: bool,
-    enabled: bool,
-) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(108.0, 52.0),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let color = if selected { LIME_INK } else { MUTED };
-    ui.painter().rect_filled(
-        rect,
-        9.0,
-        if selected { LIME } else { Color32::TRANSPARENT },
-    );
-    ui.painter().text(
-        rect.left_top() + Vec2::new(12.0, 10.0),
-        egui::Align2::LEFT_TOP,
-        label,
-        FontId::new(12.0, bold_family()),
-        color,
-    );
-    ui.painter().text(
-        rect.left_top() + Vec2::new(12.0, 29.0),
-        egui::Align2::LEFT_TOP,
-        state,
-        FontId::proportional(8.5),
-        color.gamma_multiply(0.72),
-    );
-    response
+fn release_version_label(version: &str) -> Option<String> {
+    let mut parts = version.strip_prefix("rls-")?.split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next()?.parse::<u16>().ok()?;
+    Some(format!("TFT {major}.{minor}"))
 }
 
-fn game_copy(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService, narrow: bool) {
+fn game_copy(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    operation: &OperationService,
+    narrow: bool,
+    channel_switching: bool,
+    live_region_confirmed: bool,
+    channel_error: Option<&str>,
+) {
     let title_size = if narrow { 43.0 } else { 57.0 };
     tui(ui, ui.id().with("launcher-action-card"))
         .reserve_available_space()
@@ -1952,7 +2634,7 @@ fn game_copy(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService, 
             .add(|tui| {
                 tui.ui(|ui| {
                     ui.label(
-                        RichText::new("Enchanted Wilds")
+                            RichText::new("Enchanted Wilds")
                             .font(FontId::new(title_size, serif_family()))
                             .color(INK),
                     );
@@ -1967,7 +2649,7 @@ fn game_copy(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService, 
                 .ui(|ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Explore powerful Wisps and new traits before the set reaches live.")
+                            RichText::new("Build around powerful Wisps and discover new traits in Enchanted Wilds.")
                                 .color(MUTED)
                                 .size(14.0),
                         )
@@ -1996,7 +2678,16 @@ fn game_copy(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService, 
                 })
                 .ui(|ui| {
                     let blocked =
-                        model.operation.is_active() || model.channel.primary_request().is_none();
+                        channel_switching
+                            || (model.track.channel() == TftChannel::Live
+                                && !live_region_confirmed)
+                            || channel_error.is_some()
+                            || operation.is_busy()
+                            || model.operation.is_active()
+                            || model
+                                .channel
+                                .primary_request_for(model.track.channel())
+                                .is_none();
                     let label = launcher_action_label(model);
                     if toned_button(
                         ui,
@@ -2006,7 +2697,9 @@ fn game_copy(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService, 
                         primary_button(&label, 170.0),
                     )
                     .clicked()
-                        && let Some(request) = model.channel.primary_request()
+                        && let Some(request) = model
+                            .channel
+                            .primary_request_for(model.track.channel())
                     {
                         let _ = operation.request(request);
                     }
@@ -2020,7 +2713,7 @@ fn game_copy(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService, 
                     },
                     ..Default::default()
                 })
-                .ui(|ui| action_status(ui, model, operation));
+                .ui(|ui| action_status(ui, model, operation, channel_error));
             });
         });
 }
@@ -2030,11 +2723,11 @@ fn launcher_action_label(model: &AppModel) -> String {
         return active_action_label(model.operation.request).to_owned();
     }
     match model.channel.state {
-        ChannelState::Absent => "Install",
+        ChannelState::Absent => "Install & play",
         ChannelState::Current => "Play",
-        ChannelState::Outdated => "Update",
-        ChannelState::Damaged | ChannelState::Interrupted => "Repair",
-        _ => model.channel.action_label(),
+        ChannelState::Outdated => "Update & play",
+        ChannelState::Damaged | ChannelState::Interrupted => "Repair & play",
+        _ => model.channel.action_label_for(model.track.channel()),
     }
     .to_owned()
 }
@@ -2053,13 +2746,33 @@ fn active_action_label(request: Option<OperationRequest>) -> &'static str {
     }
 }
 
-fn action_status(ui: &mut egui::Ui, model: &AppModel, operation: &OperationService) {
+fn action_status(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    operation: &OperationService,
+    channel_error: Option<&str>,
+) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 50.0), egui::Sense::click());
     if response.clicked() && model.operation.is_active() {
         let _ = operation.cancel();
     }
-    if let Some(progress) = model.operation.progress {
+    if let Some(error) = channel_error {
+        ui.painter().text(
+            rect.left_top() + Vec2::new(0.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            "Channel setup failed",
+            FontId::new(12.0, bold_family()),
+            DANGER,
+        );
+        ui.painter().text(
+            rect.left_top() + Vec2::new(0.0, 24.0),
+            egui::Align2::LEFT_TOP,
+            error,
+            FontId::proportional(10.0),
+            MUTED,
+        );
+    } else if let Some(progress) = model.operation.progress {
         let fraction = progress
             .total
             .filter(|total| *total > 0)
@@ -2170,13 +2883,131 @@ fn busy_copy(phase: OperationPhase) -> &'static str {
 
 fn state_copy(model: &AppModel) -> Option<(&'static str, &'static str, Color32)> {
     Some(match model.channel.state {
+        ChannelState::Absent if model.track.channel() == TftChannel::Live => {
+            ("Not installed", "Download the standalone client.", INK)
+        }
         ChannelState::Absent => ("Not installed", "Download and prepare TFT PBE.", INK),
+        ChannelState::Current if model.track.channel() == TftChannel::Live => {
+            ("Ready to play", "The standalone client is current.", GREEN)
+        }
+        ChannelState::Outdated if model.track.channel() == TftChannel::Live => {
+            ("Update available", "A newer TFT build is ready.", LIME)
+        }
         ChannelState::Outdated => ("Update available", "A newer PBE build is ready.", LIME),
         ChannelState::Damaged | ChannelState::Interrupted => {
             ("Repair required", "Some game files need attention.", DANGER)
         }
         _ => return None,
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RegionConfirmation {
+    Pending,
+    Cancel,
+    UseLive,
+}
+
+fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> RegionConfirmation {
+    let mut result = RegionConfirmation::Pending;
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("live-region-backdrop"),
+    ))
+    .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(205));
+    egui::Window::new("live-region-confirmation")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(
+            460.0_f32.min(ctx.content_rect().width() - 32.0),
+            260.0_f32,
+        ))
+        .frame(
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(18)
+                .inner_margin(egui::Margin::same(24)),
+        )
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Confirm your Live region")
+                        .color(INK)
+                        .font(FontId::new(24.0, bold_family())),
+                );
+                ui.add_space(12.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Riot's authenticated account response selected {region}. Live releases are region-specific."
+                        ))
+                        .color(MUTED)
+                        .size(14.0),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(18.0);
+                egui::Frame::new()
+                    .fill(SURFACE_HIGH)
+                    .stroke(Stroke::new(1.0, LINE))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Account-derived region")
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(region.id())
+                                            .color(LIME)
+                                            .font(FontId::new(18.0, bold_family())),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(22.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toned_button(
+                        ui,
+                        &TONE_PRIMARY,
+                        true,
+                        Vec2::new(150.0, 46.0),
+                        primary_button("Use Live", 150.0),
+                    )
+                    .clicked()
+                    {
+                        result = RegionConfirmation::UseLive;
+                    }
+                    if toned_button(
+                        ui,
+                        &TONE_SECONDARY,
+                        true,
+                        Vec2::new(100.0, 46.0),
+                        secondary_button_sized("Cancel", 100.0, 46.0),
+                    )
+                    .clicked()
+                    {
+                        result = RegionConfirmation::Cancel;
+                    }
+                });
+            });
+        });
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        RegionConfirmation::Cancel
+    } else {
+        result
+    }
 }
 
 fn settings_dialog(
@@ -2219,7 +3050,7 @@ fn settings_dialog(
         )
         .show(ctx, |ui| {
             ui.set_min_size(Vec2::new(size.x - 44.0, size.y - 32.0));
-            let running = model.operation.is_active();
+            let running = operation.is_busy() || model.operation.is_active() || change.applying;
             let selected_root = change
                 .selected_root
                 .as_deref()
@@ -2459,7 +3290,7 @@ fn settings_dialog(
                             )
                             .clicked()
                             {
-                                let _ = operation.request(OperationRequest::ClearSignInData);
+                                action = UiAction::ClearSignInData;
                             }
                         },
                     );
@@ -2713,6 +3544,21 @@ fn paint_hero_art(ui: &egui::Ui, rect: egui::Rect, texture: &egui::TextureHandle
         .paint_at(ui, rect);
     ui.painter()
         .rect_filled(rect, 20.0, Color32::from_rgba_unmultiplied(7, 16, 16, 115));
+}
+
+fn paint_login_art(ui: &egui::Ui, rect: egui::Rect, texture: &egui::TextureHandle) {
+    let size = texture.size_vec2();
+    egui::Image::new(egui::load::SizedTexture::new(texture.id(), size))
+        .uv(cover_uv(rect, size))
+        .corner_radius(egui::CornerRadius {
+            nw: 0,
+            ne: 20,
+            sw: 0,
+            se: 20,
+        })
+        .paint_at(ui, rect);
+    ui.painter()
+        .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(7, 16, 16, 32));
 }
 
 fn cover_uv(rect: egui::Rect, image: Vec2) -> egui::Rect {

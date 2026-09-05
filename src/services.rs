@@ -7,13 +7,17 @@ use ureq::ResponseExt;
 use url::Url;
 
 use crate::auth::{
-    AccountIdentity, AccountIdentityStore, AuthorizationBroker, AuthorizationFailure,
-    AuthorizationKey, OpaqueBrowserProfile, acquire_authorization, acquire_identity,
+    AccountIdentity, AccountIdentityStore, AccountRegionObservation, AuthorizationBroker,
+    AuthorizationFailure, AuthorizationKey, OpaqueBrowserProfile, account_region_from_userinfo,
+    acquire_authorization, acquire_identity, acquire_identity_credentials,
 };
+use crate::channel::{LiveRegion, ReleaseTrack};
 use crate::client::{
-    ClientError, ClientFailure, ClientSettingsPaths, RiotGamesApiSettings, StartupPlatform,
-    start_and_supervise,
+    CLIENT_CONFIG_URL, ClientError, ClientFailure, ClientSettingsPaths, KeyPairPolicy,
+    RiotGamesApiSettings, StartupPlatform, start_and_supervise,
 };
+#[cfg(target_os = "linux")]
+use crate::client::{ClientConfigProxy, ProxyError};
 use crate::config::{
     LauncherPaths, LauncherPreferences, PreferencesFailure, RuntimeConfig, StorageLayout,
 };
@@ -30,7 +34,7 @@ use crate::runtime::{
 };
 use crate::updater::{
     ContentSource, HealthReport, MetadataResponse, PinnedRmanKey, PublicMetadataSource,
-    RangeResponse, ReconcileTimings, ReleaseInspector, Updater, inspect_local_install,
+    RangeResponse, ReconcileTimings, ReleaseInspector, Updater, inspect_local_install_for,
 };
 
 const BUNDLE_HOST: &str = "teamfighttactics.secure.dyn.riotcdn.net";
@@ -321,6 +325,7 @@ pub struct AuthenticatedReleaseResolver {
     paths: LauncherPaths,
     source: Arc<UreqSource>,
     locale: String,
+    track: ReleaseTrack,
 }
 
 impl AuthenticatedReleaseResolver {
@@ -337,6 +342,21 @@ impl AuthenticatedReleaseResolver {
             paths,
             source,
             locale: locale.into(),
+            track: ReleaseTrack::pbe(),
+        }
+    }
+
+    pub fn for_track(
+        paths: LauncherPaths,
+        source: Arc<UreqSource>,
+        locale: impl Into<String>,
+        track: ReleaseTrack,
+    ) -> Self {
+        Self {
+            paths,
+            source,
+            locale: locale.into(),
+            track,
         }
     }
 
@@ -352,14 +372,15 @@ impl TargetResolver for AuthenticatedReleaseResolver {
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<Box<dyn OperationTarget>, LauncherError> {
         let key = PinnedRmanKey::load()?;
-        let inspector = ReleaseInspector::new(self.source.as_ref(), &key);
+        let inspector = ReleaseInspector::for_track(self.source.as_ref(), &key, self.track);
         let (release, policy, manifest) = inspector.inspect(cancellation, progress)?;
         validate_release_locale(&self.locale, &policy.available_locales)?;
         if cancellation.is_cancelled() {
             return Err(LauncherError::of(FailureCode::Cancelled));
         }
-        let updater = Updater::from_authenticated(
+        let updater = Updater::from_authenticated_for(
             self.paths.clone(),
+            self.track,
             &release,
             manifest,
             &self.locale,
@@ -521,12 +542,19 @@ pub struct NativeClientAdapter {
     evidence_log: PathBuf,
     settings_paths: ClientSettingsPaths,
     locale: String,
+    keypair_policy: KeyPairPolicy,
+    track: ReleaseTrack,
+    managed_root: PathBuf,
     timeout: Duration,
     poll_interval: Duration,
 }
 
 impl NativeClientAdapter {
     pub fn new(config: &RuntimeConfig, source: Arc<UreqSource>) -> Self {
+        Self::for_track(config, source, ReleaseTrack::pbe())
+    }
+
+    pub fn for_track(config: &RuntimeConfig, source: Arc<UreqSource>, track: ReleaseTrack) -> Self {
         let storage = config.storage.clone();
         Self {
             external_wine_binary: config
@@ -546,6 +574,9 @@ impl NativeClientAdapter {
                 sessions: storage.client_sessions(),
             },
             locale: config.preferences.locale().to_owned(),
+            keypair_policy: KeyPairPolicy::for_current_platform(),
+            managed_root: storage.channel_install(track.channel()),
+            track,
             storage,
             timeout: Duration::from_secs(120),
             poll_interval: Duration::from_millis(250),
@@ -599,19 +630,128 @@ pub fn operation_service_from_environment() -> Result<OperationService, Launcher
     build_operation_service(&config)
 }
 
-pub fn build_operation_service(config: &RuntimeConfig) -> Result<OperationService, LauncherError> {
+pub fn operation_service_for_track_from_environment(
+    track: ReleaseTrack,
+) -> Result<OperationService, LauncherError> {
+    let config = runtime_config_from_environment()?;
+    build_operation_service_for_track(&config, track)
+}
+
+pub fn probe_account_region_from_environment() -> Result<AccountRegionObservation, LauncherError> {
+    let config = runtime_config_from_environment()?;
+    probe_account_region(&config)
+}
+
+pub fn probe_account_region(
+    config: &RuntimeConfig,
+) -> Result<AccountRegionObservation, LauncherError> {
+    const USERINFO_URL: &str = "https://auth.riotgames.com/userinfo";
+    const MAX_USERINFO_BYTES: usize = 128 * 1024;
+
     let storage = &config.storage;
     storage
         .prepare_sensitive_directories()
         .map_err(map_preferences_error)?;
-    let paths = config.launcher_paths();
-    let local_installation = inspect_local_install(&paths.managed_root)?;
+    let profile = OpaqueBrowserProfile::new(
+        storage.auth_profile(),
+        &[
+            storage.installs(),
+            storage.cache(),
+            storage.client(),
+            storage.wine(),
+        ],
+    )
+    .map_err(|_| LauncherError::of(FailureCode::UnsafePath))?;
+    let cancellation = CancellationToken::new();
+    let credentials = acquire_identity_credentials(
+        &EmbeddedBrowserBroker,
+        &profile,
+        Duration::from_secs(300),
+        &cancellation,
+    )
+    .map_err(|failure| {
+        log::warn!("account region probe authorization failed: {failure:?}");
+        LauncherError::of(FailureCode::Authentication)
+    })?;
+    let source = UreqSource::new(HttpTimeouts::default())?;
+    let mut response = source
+        .agent
+        .get(USERINFO_URL)
+        .header("User-Agent", "spatula-launcher")
+        .header(
+            "Authorization",
+            &format!("Bearer {}", credentials.access_token()),
+        )
+        .call()
+        .map_err(map_http_error)?;
+    if response.status().as_u16() != 200 || response.get_uri() != USERINFO_URL {
+        return Err(LauncherError::of(FailureCode::Authentication));
+    }
+    validate_content_length(response.headers(), MAX_USERINFO_BYTES as u64)?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_USERINFO_BYTES as u64 + 1)
+        .read_to_vec()
+        .map_err(map_body_error)?;
+    if bytes.len() > MAX_USERINFO_BYTES {
+        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+    }
+    let observation = account_region_from_userinfo(
+        &bytes,
+        &credentials.identity().account_id,
+        credentials.platform(),
+    )
+    .map_err(|_| LauncherError::of(FailureCode::Authentication))?;
+    live_region_from_observation(&observation)?;
+    if let Err(failure) =
+        AccountIdentityStore::new(storage.account_identity()).save(credentials.identity())
+    {
+        log::warn!(
+            "validated account presentation could not be saved: {}",
+            failure.code()
+        );
+    }
+    Ok(observation)
+}
+
+pub fn live_region_from_observation(
+    observation: &AccountRegionObservation,
+) -> Result<LiveRegion, LauncherError> {
+    if let (Some(id_token), Some(userinfo)) = (
+        &observation.id_token_platform,
+        &observation.userinfo_platform,
+    ) && id_token != userinfo
+    {
+        return Err(LauncherError::of(FailureCode::Authentication));
+    }
+    observation
+        .userinfo_platform
+        .as_deref()
+        .and_then(|platform| platform.parse().ok())
+        .ok_or(LauncherError::of(FailureCode::Authentication))
+}
+
+pub fn build_operation_service(config: &RuntimeConfig) -> Result<OperationService, LauncherError> {
+    build_operation_service_for_track(config, config.preferences.release_track())
+}
+
+pub fn build_operation_service_for_track(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+) -> Result<OperationService, LauncherError> {
+    let storage = &config.storage;
+    storage
+        .prepare_sensitive_directories()
+        .map_err(map_preferences_error)?;
+    let paths = config.launcher_paths_for(track.channel());
+    let local_installation = inspect_local_install_for(&paths.managed_root, track)?;
     let source = Arc::new(UreqSource::new(HttpTimeouts::default())?);
     let profile = OpaqueBrowserProfile::new(
         storage.auth_profile(),
         &[
-            paths.managed_root.clone(),
-            paths.cache_root.clone(),
+            storage.installs(),
+            storage.cache(),
             storage.client(),
             storage.wine(),
         ],
@@ -622,12 +762,17 @@ pub fn build_operation_service(config: &RuntimeConfig) -> Result<OperationServic
     })?;
     let account_store = AccountIdentityStore::new(storage.account_identity());
     let account = account_store.load();
-    let resolver = Arc::new(AuthenticatedReleaseResolver::with_locale(
+    let resolver = Arc::new(AuthenticatedReleaseResolver::for_track(
         paths,
         Arc::clone(&source),
         config.preferences.locale(),
+        track,
     ));
-    let client = Arc::new(NativeClientAdapter::new(config, Arc::clone(&source)));
+    let client = Arc::new(NativeClientAdapter::for_track(
+        config,
+        Arc::clone(&source),
+        track,
+    ));
     Ok(
         OperationService::with_dependencies_and_local_installation_and_account(
             resolver,
@@ -747,18 +892,49 @@ impl ClientReadiness for NativeClientAdapter {
         if !platform.prerequisites().is_ready() {
             return Err(client_failure(ClientFailure::RuntimeUnavailable));
         }
-        launch_with_platform(
+        #[cfg(target_os = "linux")]
+        let proxy = ClientConfigProxy::start(
+            &self.storage.wine_prefix(),
+            &self.storage.client().join(".launch.lock"),
+            self.track.channel(),
+        )
+        .map_err(|failure| match failure {
+            ProxyError::Conflict => client_failure(ClientFailure::ProcessConflict),
+            ProxyError::Start | ProxyError::Persistence => {
+                client_failure(ClientFailure::ProcessStart)
+            }
+        })?;
+        #[cfg(target_os = "linux")]
+        if ClientConfigProxy::prefix_in_use(&self.storage.wine_prefix()) {
+            return Err(client_failure(ClientFailure::ProcessConflict));
+        }
+        #[cfg(target_os = "linux")]
+        ClientConfigProxy::reset_persistence(&self.settings_paths.persistence)
+            .map_err(|_| client_failure(ClientFailure::ProcessStart))?;
+        #[cfg(target_os = "linux")]
+        let client_config_url = proxy.url();
+        #[cfg(windows)]
+        let client_config_url = CLIENT_CONFIG_URL;
+        let result = launch_with_platform(
             &mut platform,
-            &self.storage.pbe_install(),
+            &self.managed_root,
             &self.settings_paths,
             &self.locale,
+            self.keypair_policy,
+            client_config_url,
+            self.track,
             self.timeout,
             self.poll_interval,
             authorization,
             health,
             cancellation,
             supervising,
-        )
+        );
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            proxy.handoff();
+        }
+        result
     }
 }
 
@@ -783,6 +959,9 @@ where
             &self.managed_root,
             &self.settings_paths,
             &self.locale,
+            KeyPairPolicy::PlatformDefault,
+            CLIENT_CONFIG_URL,
+            ReleaseTrack::pbe(),
             self.timeout,
             self.poll_interval,
             authorization,
@@ -799,6 +978,9 @@ fn launch_with_platform<P: StartupPlatform>(
     managed_root: &std::path::Path,
     settings_paths: &ClientSettingsPaths,
     locale: &str,
+    keypair_policy: KeyPairPolicy,
+    client_config_url: &str,
+    track: ReleaseTrack,
     timeout: Duration,
     poll_interval: Duration,
     authorization: OperationAuthorization,
@@ -811,11 +993,14 @@ fn launch_with_platform<P: StartupPlatform>(
         .map_err(|_| client_failure(ClientFailure::ProcessStart))?;
     let parent_session_id =
         fresh_session_id().map_err(|_| client_failure(ClientFailure::ProcessStart))?;
-    let settings = RiotGamesApiSettings::build(
+    let settings = RiotGamesApiSettings::build_with_policy(
         key.expose_secret(),
         locale,
         &parent_session_id,
         settings_paths,
+        keypair_policy,
+        client_config_url,
+        track,
     )
     .map_err(|_| client_failure(ClientFailure::ProcessStart))?;
     let arguments = settings.into_launch_arguments();

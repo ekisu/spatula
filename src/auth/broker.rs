@@ -5,7 +5,7 @@ use crate::operation::CancellationToken;
 
 use super::CALLBACK_URI;
 use super::callback::{CallbackFailure, CallbackNavigation};
-use super::identity::{AccountIdentity, IdentityRequest};
+use super::identity::{AccountIdentity, IdentityCredentials, IdentityRequest};
 use super::profile::{OpaqueBrowserProfile, ProfileFailure};
 use super::request::{AuthorizationKey, AuthorizationRequest, AuthorizationUrl, RequestFailure};
 
@@ -162,5 +162,50 @@ pub fn acquire_identity(
     }
     request
         .complete(callback)
+        .map_err(AuthorizationFailure::Identity)
+}
+
+pub(crate) fn acquire_identity_credentials(
+    broker: &dyn AuthorizationBroker,
+    profile: &OpaqueBrowserProfile,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<IdentityCredentials, AuthorizationFailure> {
+    if cancellation.is_cancelled() {
+        return Err(AuthorizationFailure::Cancelled);
+    }
+    if timeout.is_zero() {
+        return Err(AuthorizationFailure::TimedOut);
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(AuthorizationFailure::TimedOut)?;
+    let request = IdentityRequest::fresh().map_err(AuthorizationFailure::Request)?;
+    let _session = profile
+        .begin_session()
+        .map_err(AuthorizationFailure::Profile)?;
+    let callback = broker
+        .authorize(
+            BrokerRequest {
+                authorization_url: request.authorization_url(),
+                profile_path: profile.path(),
+                deadline,
+                on_visible: None,
+            },
+            cancellation,
+        )
+        .map_err(|failure| match failure {
+            BrokerFailure::Cancelled => AuthorizationFailure::Cancelled,
+            BrokerFailure::TimedOut => AuthorizationFailure::TimedOut,
+            other => AuthorizationFailure::Broker(other),
+        })?;
+    if cancellation.is_cancelled() {
+        return Err(AuthorizationFailure::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(AuthorizationFailure::TimedOut);
+    }
+    request
+        .complete_with_access(callback)
         .map_err(AuthorizationFailure::Identity)
 }

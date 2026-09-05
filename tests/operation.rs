@@ -75,6 +75,7 @@ fn verify_publishes_progress_and_structured_health() {
                 && progress.total == Some(progress.completed)
         });
         if snapshot.phase == OperationPhase::Completed {
+            assert!(!service.is_busy());
             assert_eq!(
                 snapshot.health.unwrap().classification,
                 InstallationHealth::Current
@@ -103,6 +104,7 @@ fn busy_request_does_not_replace_the_active_snapshot_and_cancel_propagates() {
     let snapshots = service.subscribe();
     snapshots.recv().unwrap();
     service.request(OperationRequest::Verify).unwrap();
+    assert!(service.is_busy());
 
     let active = loop {
         let snapshot = snapshots.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -124,6 +126,7 @@ fn busy_request_does_not_replace_the_active_snapshot_and_cancel_propagates() {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap();
         if snapshot.phase == OperationPhase::Cancelled {
+            assert!(!service.is_busy());
             break;
         }
     }
@@ -667,6 +670,140 @@ fn authorization_rejection_retries_once_with_fresh_authorization() {
     assert_eq!(*authorizer.issued.lock().unwrap(), 2);
     assert_eq!(*client.authorizations.lock().unwrap(), [1, 2]);
     assert_eq!(snapshots.last().unwrap().phase, OperationPhase::Ready);
+}
+
+#[test]
+fn account_refresh_overlaps_startup_and_closes_before_authorization_retry() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct ConcurrentLogin {
+        identity_started: mpsc::Sender<()>,
+        identity_receiver: Mutex<mpsc::Receiver<()>>,
+        launch_started: mpsc::Sender<()>,
+        launch_receiver: Mutex<mpsc::Receiver<()>>,
+        active: AtomicBool,
+        overlaps: AtomicUsize,
+        issued: AtomicUsize,
+        identity_fails: bool,
+        cancel_startup: bool,
+        cancel_presentation: bool,
+    }
+
+    impl OperationAuthorizer for ConcurrentLogin {
+        fn authorize(
+            &self,
+            _: &CancellationToken,
+            _: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Result<OperationAuthorization, AuthorizationFailure> {
+            assert!(!self.active.load(Ordering::SeqCst));
+            Ok(Box::new(self.issued.fetch_add(1, Ordering::SeqCst) + 1))
+        }
+
+        fn identity(
+            &self,
+            cancellation: &CancellationToken,
+        ) -> Result<spatula::auth::AccountIdentity, AuthorizationFailure> {
+            self.active.store(true, Ordering::SeqCst);
+            self.identity_started.send(()).unwrap();
+            self.launch_receiver
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            self.overlaps.fetch_add(1, Ordering::SeqCst);
+            self.active.store(false, Ordering::SeqCst);
+            if self.cancel_presentation && self.issued.load(Ordering::SeqCst) == 2 {
+                cancellation.cancel();
+            }
+            if cancellation.is_cancelled() {
+                Err(AuthorizationFailure::Cancelled)
+            } else if self.identity_fails {
+                Err(AuthorizationFailure::TimedOut)
+            } else {
+                Ok(spatula::auth::AccountIdentity {
+                    account_id: "test-account".to_owned(),
+                    game_name: "test-player".to_owned(),
+                    tag_line: "PBE".to_owned(),
+                })
+            }
+        }
+    }
+
+    impl ClientReadiness for ConcurrentLogin {
+        fn launch_and_supervise(
+            &self,
+            authorization: OperationAuthorization,
+            _: &HealthReport,
+            cancellation: &CancellationToken,
+            _: &mut dyn FnMut(OperationProgress),
+        ) -> Result<(), ClientError> {
+            self.identity_receiver
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            let attempt = *authorization.downcast::<usize>().unwrap();
+            if self.cancel_startup && attempt == 2 {
+                cancellation.cancel();
+            }
+            self.launch_started.send(()).unwrap();
+            if self.cancel_startup && attempt == 2 {
+                Err(ClientError {
+                    failure: ClientFailure::Cancelled,
+                    cleanup: CleanupStatus::Succeeded,
+                })
+            } else if attempt == 1 {
+                Err(ClientError {
+                    failure: ClientFailure::AuthorizationRejected,
+                    cleanup: CleanupStatus::NotNeeded,
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    for (identity_fails, cancel_startup, cancel_presentation) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let (identity_started, identity_receiver) = mpsc::channel();
+        let (launch_started, launch_receiver) = mpsc::channel();
+        let login = Arc::new(ConcurrentLogin {
+            identity_started,
+            identity_receiver: Mutex::new(identity_receiver),
+            launch_started,
+            launch_receiver: Mutex::new(launch_receiver),
+            active: AtomicBool::new(false),
+            overlaps: AtomicUsize::new(0),
+            issued: AtomicUsize::new(0),
+            identity_fails,
+            cancel_startup,
+            cancel_presentation,
+        });
+        let resolver = FakeResolver(FakeTarget {
+            calls: Arc::default(),
+            health: health(InstallationHealth::Current),
+        });
+        let service =
+            OperationService::with_dependencies(Arc::new(resolver), login.clone(), login.clone());
+        let snapshots = run_to_terminal(&service, OperationRequest::Run);
+        let ready = snapshots.last().unwrap();
+        assert_eq!(
+            ready.phase,
+            if cancel_startup {
+                OperationPhase::Cancelled
+            } else {
+                OperationPhase::Ready
+            }
+        );
+        assert_eq!(ready.account.is_some(), !identity_fails);
+        assert_eq!(login.overlaps.load(Ordering::SeqCst), 2);
+        assert!(!login.active.load(Ordering::SeqCst));
+    }
 }
 
 #[test]

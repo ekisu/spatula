@@ -52,7 +52,8 @@ all later behavior.
   `mscoree` and `mshtml` suppression used during prefix setup.
 - Launch the standalone client at
   `drive_c/Riot Games/Teamfight Tactics/PBE/TFTClient.exe` directly; never reuse
-  the old `league-no-vgk` wrapper or client-config proxy.
+  the old `league-no-vgk` wrapper or its broad public Client Config rewrite.
+  Spatula's narrow Linux player-policy proxy is a separate validated boundary.
 - Treat the prefix as mutable user state and its generated data as sensitive.
   Never inspect or retain its logs, lockfiles, cookies, private settings,
   account data, authenticated caches, or process arguments.
@@ -70,8 +71,10 @@ all later behavior.
 - Do not own parties, matchmaking, ready checks, social features, game
   allocation, match startup, gameplay, or post-frontend automation.
 - Do not emulate Riot Client Services or LeagueClient.
-- Do not patch binaries, bypass anti-cheat, impersonate Vanguard, or weaken TLS
-  verification.
+- Do not patch binaries or weaken TLS verification.
+- The four-key Linux player-policy override is the only approved compatibility
+  exception; do not generalize it into Vanguard impersonation or broader
+  anti-cheat response rewriting.
 - Treat the reference repository and installed Riot trees as read-only unless a
   task explicitly says otherwise.
 

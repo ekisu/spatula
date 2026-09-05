@@ -12,6 +12,9 @@ settings, startup supervision, platform process ownership, operation
 orchestration, and UI actions are covered by offline tests. Strict persisted
 preferences or an explicit environment adapter produce one immutable runtime
 configuration and one derived storage layout.
+The release-track boundary isolates PBE and region-bound Live discovery, state,
+cache, and installation paths. Account-subject-bound region probing enables Live
+management and launch with region-specific client settings.
 The managed Linux runtime core also has offline coverage for bounded download,
 digest verification, safe staged extraction, strict state, and managed Wine path
 validation, and a live `run` has reached `phase Client ready` and handed off to
@@ -62,6 +65,7 @@ spatula/
 |-- src/
 |   |-- main.rs
 |   |-- lib.rs
+|   |-- channel.rs
 |   |-- app/
 |   |   |-- mod.rs
 |   |   |-- model.rs
@@ -322,8 +326,18 @@ requirements.
 ### `client`
 
 `client` owns direct TFT startup after a verified installation and fresh
-authorization are available. It builds the minimal RiotGamesApi settings,
+authorization are available. It builds minimal track-specific RiotGamesApi settings,
 performs launch preflight, starts the managed bootstrap, and supervises startup.
+The settings builder keeps its public default byte contract platform-neutral.
+An internal launch policy adds RiotGamesApi's built-in `ActiveBypass` keypair
+settings only for Linux/Wine; native Windows omits the object and keeps client
+defaults. The Linux adapter also owns a loopback, fixed-upstream Client Config
+proxy subprocess. It mutates only the four validated player-policy Booleans in
+a TFT player response matching the selected PBE or Live channel, resets
+launcher-owned RiotGamesApi persistence before launch, and
+holds a cross-process launch lease while it stays alive through client handoff
+until the managed Wine prefix exits; the older public Vanguard and installer
+rewrites are deliberately absent.
 
 Success requires all validated readiness signals rather than process creation
 alone:
@@ -331,7 +345,7 @@ alone:
 ```text
 shipping process observed
   + RiotGamesApi authorization observed
-  + ETFTFrontendState::Home observed
+  + ETFTFrontendState::Home/::Lobby entry or active-game reconnect observed
 ```
 
 On timeout, cancellation, startup failure, or explicit authorization rejection,
@@ -502,7 +516,9 @@ mirror conceptual layers.
 This structure does not add or reserve modules for party, lobby, queue,
 matchmaking, ready-check, game allocation, social, store, inventory, gameplay,
 or post-frontend automation. It does not provide RCS or LeagueClient emulation,
-binary patching, anti-cheat bypass, Vanguard impersonation, TLS weakening, or a
-place to persist account credentials. The narrowly scoped display-only
+binary patching, TLS weakening, or a place to persist account credentials. The
+narrowly scoped display-only
 `account.json` record is not a credential store and must not grow beyond account
-id, game name, and tagline.
+id, game name, and tagline. The validated four-key Linux player-policy override
+is not a general boundary for Vanguard impersonation or unrelated anti-cheat
+response rewriting.

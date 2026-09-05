@@ -231,6 +231,7 @@ impl ApplicationHandler<BrowserEvent> for BrowserApplication {
         match event {
             BrowserEvent::Callback(url) => {
                 self.callback = Some(url);
+                event_loop.exit();
             }
             BrowserEvent::Reveal => {
                 if self.callback.is_none() {
@@ -238,9 +239,8 @@ impl ApplicationHandler<BrowserEvent> for BrowserApplication {
                     self.report_window_shown();
                 }
             }
-            BrowserEvent::Timeout => {}
+            BrowserEvent::Timeout => event_loop.exit(),
         }
-        event_loop.exit();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

@@ -535,13 +535,13 @@ impl RuntimeManager {
         let prefix = self.storage.wine_prefix();
         let runtime = self.storage.wine_runtime();
         if prefix_is_ready(&prefix) {
+            let graphics_started = Instant::now();
             if !graphics_payload_installed(&runtime, &prefix) {
                 bootstrap_step(progress, 1, 2)?;
-                let graphics_started = Instant::now();
                 install_graphics_payload(&runtime, &prefix)?;
-                record.graphics = graphics_started.elapsed();
                 bootstrap_step(progress, 2, 2)?;
             }
+            record.graphics = graphics_started.elapsed();
             log::info!("runtime prefix timings: {record}");
             return Ok(());
         }

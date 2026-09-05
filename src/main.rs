@@ -1,4 +1,9 @@
 fn main() {
+    #[cfg(target_os = "linux")]
+    if let Some(status) = spatula::client::run_client_config_proxy_if_invoked() {
+        std::process::exit(status);
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_millis()
         .init();
@@ -14,7 +19,14 @@ fn main() {
             .get(position + 1)
             .map(String::as_str)
             .unwrap_or("ensure");
-        std::process::exit(run_cli(command));
+        let track = match release_track_from_args(&args) {
+            Ok(track) => track,
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(run_cli(command, track));
     }
 
     log::info!("starting spatula launcher");
@@ -33,8 +45,54 @@ fn main() {
     .expect("Spatula window should open");
 }
 
-fn run_cli(command: &str) -> i32 {
+fn release_track_from_args(args: &[String]) -> Result<spatula::channel::ReleaseTrack, String> {
+    use spatula::channel::{LiveRegion, ReleaseTrack, TftChannel};
+
+    let value_after = |flag: &str| {
+        args.iter()
+            .position(|argument| argument == flag)
+            .and_then(|position| args.get(position + 1))
+            .map(String::as_str)
+    };
+    let channel = value_after("--channel").unwrap_or("pbe");
+    let channel = channel
+        .parse::<TftChannel>()
+        .map_err(|()| format!("unknown channel: {channel}; expected pbe or live"))?;
+    match (channel, value_after("--region")) {
+        (TftChannel::Pbe, None) => Ok(ReleaseTrack::pbe()),
+        (TftChannel::Pbe, Some(_)) => Err("--region is valid only with --channel live".to_owned()),
+        (TftChannel::Live, None) => {
+            Err("--channel live requires an explicit --region (for example BR1)".to_owned())
+        }
+        (TftChannel::Live, Some(region)) => region
+            .parse::<LiveRegion>()
+            .map(ReleaseTrack::live)
+            .map_err(|()| format!("unsupported live region: {region}")),
+    }
+}
+
+fn run_cli(command: &str, track: spatula::channel::ReleaseTrack) -> i32 {
     use spatula::operation::OperationRequest;
+
+    if command == "probe-account-region" {
+        return match spatula::services::probe_account_region_from_environment() {
+            Ok(observation) => {
+                println!(
+                    "account platform: id_token={} userinfo={}",
+                    observation.id_token_platform.as_deref().unwrap_or("absent"),
+                    observation.userinfo_platform.as_deref().unwrap_or("absent")
+                );
+                0
+            }
+            Err(failure) => {
+                eprintln!(
+                    "account region probe failed: {} ({failure})",
+                    failure.code()
+                );
+                1
+            }
+        };
+    }
 
     let request = match command {
         "run" => OperationRequest::Run,
@@ -46,13 +104,45 @@ fn run_cli(command: &str) -> i32 {
         "clear-sign-in-data" => OperationRequest::ClearSignInData,
         other => {
             eprintln!(
-                "unknown command: {other}\nusage: spatula --cli <ensure|verify|repair|update|run|launch|clear-sign-in-data>"
+                "unknown command: {other}\nusage: spatula --cli <ensure|verify|repair|update|run|launch|clear-sign-in-data|probe-account-region> [--channel pbe|live] [--region REGION]"
             );
             return 2;
         }
     };
 
-    let operation = match spatula::services::operation_service_from_environment() {
+    if track.channel() == spatula::channel::TftChannel::Live
+        && matches!(
+            request,
+            OperationRequest::Ensure
+                | OperationRequest::Verify
+                | OperationRequest::Repair
+                | OperationRequest::Update
+                | OperationRequest::Run
+                | OperationRequest::Launch
+        )
+    {
+        let confirmed = spatula::services::probe_account_region_from_environment()
+            .and_then(|observation| spatula::services::live_region_from_observation(&observation));
+        match confirmed {
+            Ok(region) if track == spatula::channel::ReleaseTrack::live(region) => {}
+            Ok(region) => {
+                eprintln!(
+                    "requested Live region {} does not match the authenticated account region {region}",
+                    track.configuration_id()
+                );
+                return 2;
+            }
+            Err(failure) => {
+                eprintln!(
+                    "Live region confirmation failed: {} ({failure})",
+                    failure.code()
+                );
+                return 1;
+            }
+        }
+    }
+
+    let operation = match spatula::services::operation_service_for_track_from_environment(track) {
         Ok(operation) => operation,
         Err(failure) => {
             eprintln!("services unavailable: {} ({failure})", failure.code());

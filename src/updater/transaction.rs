@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
+use crate::channel::{ReleaseTrack, TftChannel};
 use crate::config::LauncherPaths;
 use crate::error::{FailureCode, LauncherError};
 use crate::operation::{CancellationToken, OperationProgress, ProgressStage};
@@ -92,6 +93,13 @@ struct DownloadRange {
     bundle_size: u64,
     start: u64,
     end: u64,
+}
+
+// Retained only within the locked reconcile; local bytes are reverified while copying.
+struct PreparedPlan {
+    update: UpdatePlan,
+    local_chunks: BTreeMap<u64, LocalChunk>,
+    ranges: Vec<DownloadRange>,
 }
 
 impl DownloadRange {
@@ -179,7 +187,7 @@ pub(crate) fn plan(
     manifest: Option<&AuthenticatedManifest>,
     cancellation: &CancellationToken,
 ) -> Result<UpdatePlan, LauncherError> {
-    plan_with_old_manifest(paths, target, manifest, None, cancellation)
+    plan_with_old_manifest(paths, target, manifest, None, cancellation).map(|plan| plan.update)
 }
 
 pub(crate) fn plan_with_source(
@@ -191,6 +199,7 @@ pub(crate) fn plan_with_source(
 ) -> Result<UpdatePlan, LauncherError> {
     let old_manifest = load_installed_manifest(paths, source, cancellation)?;
     plan_with_old_manifest(paths, target, manifest, old_manifest.as_ref(), cancellation)
+        .map(|plan| plan.update)
 }
 
 fn plan_with_old_manifest(
@@ -199,12 +208,20 @@ fn plan_with_old_manifest(
     manifest: Option<&AuthenticatedManifest>,
     old_manifest: Option<&AuthenticatedManifest>,
     cancellation: &CancellationToken,
-) -> Result<UpdatePlan, LauncherError> {
+) -> Result<PreparedPlan, LauncherError> {
     let old = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
         Some(InstallState::load(&paths.managed_root)?)
     } else {
         None
     };
+    if old.as_ref().is_some_and(|state| {
+        let target_track =
+            ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
+                .expect("trusted target has a validated release track");
+        !state.matches_track(target_track)
+    }) {
+        return Err(LauncherError::of(FailureCode::ForeignInstall));
+    }
     let old_files = old
         .as_ref()
         .map(|state| {
@@ -266,15 +283,18 @@ fn plan_with_old_manifest(
     } else {
         0
     };
+    let mut local_chunks = BTreeMap::new();
+    let mut ranges = Vec::new();
     if let Some(manifest) = manifest {
         let reusable = result
             .reusable
             .iter()
             .map(|path| path.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
-        let local = reusable_local_chunks(paths, target, &reusable, old_manifest, cancellation)?;
-        for range in download_ranges(manifest, target, &reusable, &local)? {
-            let retained = retained_range_bytes(&paths.cache_root, &range)?;
+        local_chunks = reusable_local_chunks(paths, target, &reusable, old_manifest, cancellation)?;
+        ranges = download_ranges(manifest, target, &reusable, &local_chunks)?;
+        for range in &ranges {
+            let retained = retained_range_bytes(&paths.cache_root, range)?;
             result.download_bytes = result
                 .download_bytes
                 .checked_add(range.len() - retained)
@@ -287,7 +307,11 @@ fn plan_with_old_manifest(
         .checked_add(overhead)
         .ok_or(LauncherError::of(FailureCode::InsufficientSpace))?;
     result.required_cache_free = result.download_bytes;
-    Ok(result)
+    Ok(PreparedPlan {
+        update: result,
+        local_chunks,
+        ranges,
+    })
 }
 
 pub(crate) fn preflight(
@@ -339,8 +363,11 @@ pub(crate) fn reconcile(
     resources: ReconcileResources<'_>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
-    mut timings: Option<&mut ReconcileTimings>,
+    timings: Option<&mut ReconcileTimings>,
 ) -> Result<super::model::HealthReport, LauncherError> {
+    let mut local_timings = ReconcileTimings::default();
+    let timings = timings.unwrap_or(&mut local_timings);
+    *timings = ReconcileTimings::default();
     if !(1..=DEFAULT_DOWNLOAD_WORKERS).contains(&resources.download_workers) {
         return Err(LauncherError::of(FailureCode::MissingPrerequisite));
     }
@@ -354,6 +381,7 @@ pub(crate) fn reconcile(
     let _lock = RootLock::acquire(&paths.managed_root)?;
     log::debug!("reconcile: root lock acquired");
     let planning_started = Instant::now();
+    reject_mismatched_installed_track(&paths.managed_root, target)?;
     recover(paths, target, cancellation, progress)?;
     log::debug!("reconcile: recovery checked");
     let current = health::inspect(
@@ -366,6 +394,8 @@ pub(crate) fn reconcile(
     )?;
     log::debug!("reconcile: classification={:?}", current.classification);
     if current.classification == InstallationHealth::Current {
+        timings.plan = planning_started.elapsed();
+        log::info!("reconcile no-op timings: {timings}");
         return Ok(current);
     }
     if current.classification == InstallationHealth::Foreign {
@@ -382,7 +412,11 @@ pub(crate) fn reconcile(
         }
     }
     let old_manifest = load_installed_manifest(paths, resources.source, cancellation)?;
-    let update = plan_with_old_manifest(
+    let PreparedPlan {
+        update,
+        local_chunks,
+        ranges,
+    } = plan_with_old_manifest(
         paths,
         target,
         Some(manifest),
@@ -398,19 +432,6 @@ pub(crate) fn reconcile(
         update.download_bytes,
         update.required_install_free
     );
-    let reusable = update
-        .reusable
-        .iter()
-        .map(|path| path.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    let local_chunks = reusable_local_chunks(
-        paths,
-        target,
-        &reusable,
-        old_manifest.as_ref(),
-        cancellation,
-    )?;
-    let ranges = download_ranges(manifest, target, &reusable, &local_chunks)?;
     purge_work_set(&paths.cache_root, &ranges)?;
     log::debug!("reconcile: stale bundle work set purged");
     preflight(paths, &update, resources.space)?;
@@ -440,7 +461,7 @@ pub(crate) fn reconcile(
         return Err(LauncherError::of(FailureCode::UnresolvedTransaction));
     }
     let journal_path = journal_path(&paths.managed_root)?;
-    let mut journal = Journal::new(staging.clone(), backup.clone(), generation.clone());
+    let mut journal = Journal::new(staging.clone(), backup.clone(), generation.clone(), target);
     write_journal(&journal_path, &journal)?;
     let result: Result<super::model::HealthReport, LauncherError> = (|| {
         fs::create_dir(&staging).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
@@ -468,9 +489,7 @@ pub(crate) fn reconcile(
             .iter()
             .filter(|file| !reusable.contains(&file.path.to_ascii_lowercase()))
             .collect::<Vec<_>>();
-        if let Some(record) = timings.as_deref_mut() {
-            record.plan = planning_started.elapsed();
-        }
+        timings.plan = planning_started.elapsed();
         let acquisition_started = Instant::now();
         obtain_ranges(
             &paths.cache_root,
@@ -480,9 +499,7 @@ pub(crate) fn reconcile(
             progress,
             resources.download_workers,
         )?;
-        if let Some(record) = timings.as_deref_mut() {
-            record.acquisition = acquisition_started.elapsed();
-        }
+        timings.acquisition = acquisition_started.elapsed();
         let range_paths = range_paths_by_chunk(manifest, &ranges, &paths.cache_root)?;
         let mut completed = 0;
         let total = required.iter().map(|file| file.size()).sum();
@@ -507,9 +524,7 @@ pub(crate) fn reconcile(
             )?;
             completed += file.size();
         }
-        if let Some(record) = timings.as_deref_mut() {
-            record.materialize = materialization_started.elapsed();
-        }
+        timings.materialize = materialization_started.elapsed();
         let staged_verification_started = Instant::now();
         verify_tree(&staging, target, cancellation, &mut |event| {
             progress(OperationProgress {
@@ -517,16 +532,12 @@ pub(crate) fn reconcile(
                 ..event
             })
         })?;
-        if let Some(record) = timings.as_deref_mut() {
-            record.staged_verify = staged_verification_started.elapsed();
-        }
+        timings.staged_verify = staged_verification_started.elapsed();
         InstallState::for_target(target, generation.clone()).write(&staging)?;
         InstallState::load(&staging)?;
         let flushed = Instant::now();
         sync_tree(&staging)?;
-        if let Some(record) = timings.as_deref_mut() {
-            record.flush = flushed.elapsed();
-        }
+        timings.flush = flushed.elapsed();
         commit_step(progress, 1, 5);
 
         let promotion_started = Instant::now();
@@ -555,9 +566,7 @@ pub(crate) fn reconcile(
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         sync_parent(&paths.managed_root)?;
         commit_step(progress, 3, 5);
-        if let Some(record) = timings.as_deref_mut() {
-            record.promote = promotion_started.elapsed();
-        }
+        timings.promote = promotion_started.elapsed();
         journal.phase = Phase::Validate;
         write_journal(&journal_path, &journal)?;
         let deep_verification_started = Instant::now();
@@ -574,9 +583,7 @@ pub(crate) fn reconcile(
                 })
             },
         )?;
-        if let Some(record) = timings.as_deref_mut() {
-            record.deep_verify = deep_verification_started.elapsed();
-        }
+        timings.deep_verify = deep_verification_started.elapsed();
         journal.phase = Phase::Commit;
         write_journal(&journal_path, &journal)?;
         journal.phase = Phase::Cleanup;
@@ -603,9 +610,7 @@ pub(crate) fn reconcile(
                 })
             },
         )?;
-        if let Some(record) = timings.as_deref_mut() {
-            record.cleanup = cleanup_started.elapsed();
-        }
+        timings.cleanup = cleanup_started.elapsed();
         Ok(report)
     })();
     let code = match &result {
@@ -614,8 +619,8 @@ pub(crate) fn reconcile(
     };
     if let Some(code) = code {
         log::debug!("reconcile failed: code={code}");
-    } else if let Some(record) = timings.as_deref() {
-        log::info!("reconcile substage timings: {record}");
+    } else {
+        log::info!("reconcile substage timings: {timings}");
     }
     if result.is_err() {
         let committed = matches!(read_journal(&journal_path), Ok(value) if matches!(value.phase, Phase::Commit | Phase::Cleanup));
@@ -642,6 +647,9 @@ pub(crate) fn recover(
     }
     let journal = read_journal(&path)?;
     validate_journal_paths(&paths.managed_root, &journal)?;
+    if !journal.matches_track(target) {
+        return Err(LauncherError::of(FailureCode::ForeignInstall));
+    }
     cancellation_point(cancellation)?;
     match journal.phase {
         Phase::Prepare | Phase::Backup => rollback(
@@ -650,7 +658,7 @@ pub(crate) fn recover(
             &journal.backup,
             false,
         )?,
-        Phase::Promote | Phase::Validate | Phase::Commit | Phase::Cleanup => {
+        Phase::Promote | Phase::Validate => {
             if verify_promoted(
                 &paths.managed_root,
                 &paths.verification_cache,
@@ -672,9 +680,44 @@ pub(crate) fn recover(
                 rollback(&paths.managed_root, &journal.staging, &journal.backup, true)?;
             }
         }
+        Phase::Commit | Phase::Cleanup => {
+            let committed = InstallState::load(&paths.managed_root).is_ok_and(|state| {
+                state.generation() == journal.generation
+                    && state.matches_track(journal.release_track().expect("validated journal"))
+            });
+            if committed {
+                if journal.staging.exists() {
+                    remove_tree(&journal.staging)?;
+                }
+                if journal.backup.exists() {
+                    remove_tree(&journal.backup)?;
+                }
+                clear_work_set(&paths.cache_root)?;
+            } else if journal.backup.exists() {
+                rollback(&paths.managed_root, &journal.staging, &journal.backup, true)?;
+            } else {
+                return Err(LauncherError::of(FailureCode::UnresolvedTransaction));
+            }
+        }
     }
     fs::remove_file(path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     sync_parent(&paths.managed_root)
+}
+
+fn reject_mismatched_installed_track(
+    root: &Path,
+    target: &TrustedTarget,
+) -> Result<(), LauncherError> {
+    if !root.join(super::model::STATE_FILE).is_file() {
+        return Ok(());
+    }
+    let state = InstallState::load(root)?;
+    let target_track = ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
+        .expect("trusted target has a validated release track");
+    if !state.matches_track(target_track) {
+        return Err(LauncherError::of(FailureCode::ForeignInstall));
+    }
+    Ok(())
 }
 
 fn verify_promoted(
@@ -718,6 +761,15 @@ fn reusable_local_chunks(
         return Ok(BTreeMap::new());
     }
     let state = InstallState::load(&paths.managed_root)?;
+    let mut target_sizes = BTreeMap::new();
+    for chunk in target.files.iter().flat_map(|file| &file.chunks) {
+        if target_sizes
+            .insert(chunk.id, chunk.size)
+            .is_some_and(|size| size != chunk.size)
+        {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+    }
     let needed = target
         .files
         .iter()
@@ -725,6 +777,11 @@ fn reusable_local_chunks(
         .flat_map(|file| file.chunks.iter().map(|chunk| chunk.id))
         .collect::<BTreeSet<_>>();
     let mut candidates = Vec::new();
+    let legacy_records = state
+        .file_records()
+        .filter(|record| record.chunk_sizes().is_none())
+        .map(|record| (record.path().to_ascii_lowercase(), record))
+        .collect::<BTreeMap<_, _>>();
 
     for record in state.file_records() {
         let recorded_sizes = record.chunk_sizes();
@@ -769,9 +826,7 @@ fn reusable_local_chunks(
         .iter()
         .filter(|file| !reusable_files.contains(&file.path.to_ascii_lowercase()))
     {
-        let Some(record) = state.file_records().find(|record| {
-            record.chunk_sizes().is_none() && record.path().eq_ignore_ascii_case(&file.path)
-        }) else {
+        let Some(record) = legacy_records.get(&file.path.to_ascii_lowercase()) else {
             continue;
         };
         let old_ids = record.chunk_ids().collect::<Vec<_>>();
@@ -806,7 +861,7 @@ fn reusable_local_chunks(
             continue;
         }
         cancellation_point(cancellation)?;
-        if source.size != target_chunk_size(target, id)? {
+        if Some(&source.size) != target_sizes.get(&id) {
             continue;
         }
         if open_path.as_ref() != Some(&source.path) {
@@ -873,22 +928,6 @@ fn load_installed_manifest(
         return Ok(None);
     }
     Ok(Some(manifest))
-}
-
-fn target_chunk_size(target: &TrustedTarget, id: u64) -> Result<u64, LauncherError> {
-    let mut sizes = target
-        .files
-        .iter()
-        .flat_map(|file| &file.chunks)
-        .filter(|chunk| chunk.id == id)
-        .map(|chunk| chunk.size);
-    let size = sizes
-        .next()
-        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-    if sizes.any(|candidate| candidate != size) {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
-    }
-    Ok(size)
 }
 
 fn open_local_file(path: &Path) -> Result<Option<File>, LauncherError> {
@@ -1739,17 +1778,36 @@ struct Journal {
     staging: PathBuf,
     backup: PathBuf,
     generation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<TftChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version_set: Option<String>,
 }
 
 impl Journal {
-    fn new(staging: PathBuf, backup: PathBuf, generation: String) -> Self {
+    fn new(staging: PathBuf, backup: PathBuf, generation: String, target: &TrustedTarget) -> Self {
         Self {
-            schema: 1,
+            schema: 2,
             phase: Phase::Prepare,
             staging,
             backup,
             generation,
+            channel: Some(target.channel),
+            version_set: Some(target.version_set.clone()),
         }
+    }
+
+    fn release_track(&self) -> Option<ReleaseTrack> {
+        match self.schema {
+            1 => Some(ReleaseTrack::pbe()),
+            2 => ReleaseTrack::from_state(self.channel?.slug(), self.version_set.as_deref()),
+            _ => None,
+        }
+    }
+
+    fn matches_track(&self, target: &TrustedTarget) -> bool {
+        self.release_track()
+            == ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
     }
 }
 
@@ -1765,6 +1823,17 @@ pub(crate) fn has_journal(root: &Path) -> Result<bool, LauncherError> {
     Ok(journal_path(root)?.exists())
 }
 
+pub(crate) fn journal_release_track(root: &Path) -> Result<Option<ReleaseTrack>, LauncherError> {
+    let path = journal_path(root)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    read_journal(&path)?
+        .release_track()
+        .map(Some)
+        .ok_or(LauncherError::of(FailureCode::UnresolvedTransaction))
+}
+
 fn write_journal(path: &Path, journal: &Journal) -> Result<(), LauncherError> {
     let bytes =
         serde_json::to_vec(journal).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
@@ -1777,7 +1846,12 @@ fn read_journal(path: &Path) -> Result<Journal, LauncherError> {
         fs::read(path).map_err(|_| LauncherError::of(FailureCode::UnresolvedTransaction))?;
     let journal: Journal = serde_json::from_slice(&bytes)
         .map_err(|_| LauncherError::of(FailureCode::UnresolvedTransaction))?;
-    if journal.schema != 1
+    let valid_schema = match journal.schema {
+        1 => journal.channel.is_none() && journal.version_set.is_none(),
+        2 => journal.channel.is_some() && journal.release_track().is_some(),
+        _ => false,
+    };
+    if !valid_schema
         || journal.generation.len() != 32
         || !journal
             .generation
@@ -1982,6 +2056,8 @@ mod tests {
             files: Vec::new(),
         };
         let target = TrustedTarget {
+            channel: crate::channel::TftChannel::Pbe,
+            version_set: "pbe-global".to_owned(),
             release_id: 1,
             release_version: "test".to_string(),
             manifest_sha256: "1".repeat(64),
@@ -2132,6 +2208,8 @@ mod tests {
             files: Vec::new(),
         };
         let target = TrustedTarget {
+            channel: crate::channel::TftChannel::Pbe,
+            version_set: "pbe-global".to_owned(),
             release_id: 1,
             release_version: "test".to_string(),
             manifest_sha256: "1".repeat(64),

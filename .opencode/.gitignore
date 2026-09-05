@@ -1,0 +1,6 @@
+node_modules
+package.json
+package-lock.json
+bun.lock
+!plugins/code-mode-chaining/package.json
+!plugins/code-mode-chaining/bun.lock

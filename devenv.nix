@@ -1,6 +1,15 @@
 { pkgs, ... }:
 
 let
+  paperDesktop = pkgs.appimageTools.wrapType2 {
+    pname = "paper-desktop";
+    version = "0.5.6";
+    src = pkgs.fetchurl {
+      url = "https://download.paper.design/linux/appImage";
+      sha256 = "1jh91fbbhjqb8g774dka10xapr860xd1jjrqsr17y8hwf8id53w0";
+    };
+  };
+
   # Reclaims the duplicated build/incremental variant dirs that the
   # cranelift + wild layout accumulates (every feature/profile/rustc
   # combination gets its own build/<pkg>/<hash>/ and incremental/<pkg>-<hash>/).
@@ -87,6 +96,7 @@ in
     libxkbcommon
     mesa-demos
     openssl
+    paperDesktop
     pkg-config
     vulkan-loader
     vulkan-tools

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+#[cfg(debug_assertions)]
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
@@ -11,13 +13,25 @@ use std::time::{Duration, Instant};
 use crate::client::{BootstrapState, LaunchArguments, PlatformError, StartupPlatform};
 
 use super::{
-    HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport, validate_start_paths,
+    validate_start_paths, HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport,
 };
 
 const DLL_OVERRIDES: &str = "mscoree,mshtml=;d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n";
 const MAX_LOG_READ: u64 = 4 * 1024 * 1024;
 const SHIPPING_EXECUTABLE: &str = "TFTClient-Win64-Shipping.exe";
 const GAME_LOG_RELATIVE: &str = "AppData/Local/TFT/Saved/Logs/TFT.log";
+#[cfg(debug_assertions)]
+const UNREAL_EXPERIMENT_ENVIRONMENT: &str = "SPATULA_UNREAL_EXPERIMENT";
+#[cfg(debug_assertions)]
+const URO_TWO_FRAME_ARGUMENT: &str =
+    "-ExecCmds=a.URO.Enable 1,a.URO.ForceAnimRate 2,a.URO.ForceInterpolation 1";
+#[cfg(debug_assertions)]
+const URO_TEN_FRAME_ARGUMENT: &str =
+    "-ExecCmds=a.URO.Enable 1,a.URO.ForceAnimRate 10,a.URO.ForceInterpolation 1";
+#[cfg(debug_assertions)]
+const SKELETAL_LOD_ONE_ARGUMENT: &str = "-ExecCmds=r.SkeletalMeshLODBias 1";
+#[cfg(debug_assertions)]
+const ANIMATION_BUDGET_ONE_MS_ARGUMENT: &str = "-ExecCmds=a.Budget.Enabled 1,a.Budget.BudgetMs 1.0";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct NativeProcess {
@@ -100,8 +114,30 @@ impl NativePlatform {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(client_stderr()?);
+        #[cfg(debug_assertions)]
+        if let Some(argument) =
+            unreal_experiment_argument(std::env::var_os(UNREAL_EXPERIMENT_ENVIRONMENT).as_deref())?
+        {
+            command.arg(argument);
+        }
         command.process_group(0);
         Ok(command)
+    }
+}
+
+#[cfg(debug_assertions)]
+fn unreal_experiment_argument(
+    value: Option<&OsStr>,
+) -> Result<Option<&'static str>, PlatformError> {
+    match value {
+        None => Ok(None),
+        Some(value) if value == "uro-2" => Ok(Some(URO_TWO_FRAME_ARGUMENT)),
+        Some(value) if value == "uro-10" => Ok(Some(URO_TEN_FRAME_ARGUMENT)),
+        Some(value) if value == "skeletal-lod-1" => Ok(Some(SKELETAL_LOD_ONE_ARGUMENT)),
+        Some(value) if value == "animation-budget-1ms" => {
+            Ok(Some(ANIMATION_BUDGET_ONE_MS_ARGUMENT))
+        }
+        Some(_) => Err(PlatformError),
     }
 }
 
@@ -283,7 +319,7 @@ impl StartupPlatform for NativePlatform {
 
 impl Drop for NativePlatform {
     fn drop(&mut self) {
-        if self.handed_off {
+        if self.handed_off || self.children.is_empty() {
             return;
         }
         let prefix = match &self.configuration.runtime {
@@ -465,6 +501,28 @@ mod tests {
     }
 
     #[test]
+    fn unreal_experiment_is_narrowly_allowlisted() {
+        assert_eq!(unreal_experiment_argument(None).unwrap(), None);
+        assert_eq!(
+            unreal_experiment_argument(Some(OsStr::new("uro-2"))).unwrap(),
+            Some(URO_TWO_FRAME_ARGUMENT)
+        );
+        assert_eq!(
+            unreal_experiment_argument(Some(OsStr::new("skeletal-lod-1"))).unwrap(),
+            Some(SKELETAL_LOD_ONE_ARGUMENT)
+        );
+        assert_eq!(
+            unreal_experiment_argument(Some(OsStr::new("uro-10"))).unwrap(),
+            Some(URO_TEN_FRAME_ARGUMENT)
+        );
+        assert_eq!(
+            unreal_experiment_argument(Some(OsStr::new("animation-budget-1ms"))).unwrap(),
+            Some(ANIMATION_BUDGET_ONE_MS_ARGUMENT)
+        );
+        assert!(unreal_experiment_argument(Some(OsStr::new("custom"))).is_err());
+    }
+
+    #[test]
     fn command_rejects_an_executable_outside_the_managed_root() {
         let temporary = TempDir::new().unwrap();
         let wine = temporary.path().join("wine");
@@ -512,6 +570,35 @@ mod tests {
         child.wait().unwrap();
         assert!(found.contains(&pid));
         assert!(!prefix_process_ids(&prefix).contains(&pid));
+    }
+
+    #[test]
+    fn drop_without_start_preserves_existing_prefix_processes() {
+        let temporary = TempDir::new().unwrap();
+        let wine = temporary.path().join("wine");
+        let prefix = temporary.path().join("prefix");
+        fs::write(&wine, b"binary").unwrap();
+        fs::create_dir_all(&prefix).unwrap();
+        let mut client = Command::new("sleep")
+            .arg("30")
+            .env("WINEPREFIX", &prefix)
+            .spawn()
+            .unwrap();
+        let platform = NativePlatform::new(LaunchConfiguration::linux_wine(
+            &wine,
+            &prefix,
+            temporary.path().join("TFT.log"),
+        ));
+        let created = platform.is_ok();
+
+        drop(platform);
+
+        thread::sleep(Duration::from_millis(100));
+        let status = client.try_wait();
+        let _ = client.kill();
+        client.wait().unwrap();
+        assert!(created);
+        assert!(status.unwrap().is_none());
     }
 
     #[test]

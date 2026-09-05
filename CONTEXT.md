@@ -14,13 +14,15 @@ mechanics are in `docs/updater-internals.md`.
 ## Product in one paragraph
 
 Spatula is a Rust desktop launcher (eframe/egui, cross-platform Windows+Linux,
-Linux-first) for the standalone Teamfight Tactics PBE client. It owns
+Linux-first) for the standalone Teamfight Tactics client. It owns
 everything up to TFTClient's frontend: a launcher-managed installation chosen
 from a pinned root, install/update/verify/repair of a trusted release, embedded
-browser login, and supervised launch of the client. Once the client frontend is
-ready, TFTClient owns all later behavior. It deliberately does not emulate Riot
-Client Services or LeagueClient, and does not touch parties, matchmaking,
-social features, or gameplay.
+browser login, and supervised launch of the client. PBE and region-bound Live
+use the same direct launch boundary, with Live settings pinned to the freshly
+confirmed account region. Once the client frontend is ready,
+TFTClient owns all later behavior. It deliberately does not emulate Riot Client
+Services or LeagueClient, and does not touch parties, matchmaking, social
+features, or gameplay.
 
 ## Managed data layout
 
@@ -28,9 +30,11 @@ Everything launcher-owned derives from one data root
 (`SPATULA_DATA_ROOT` / preferences):
 
 ```text
-installs/pbe               the managed TFT install (one active generation)
-cache/                     transient bundle work set (deleted after a successful reconcile)
-verification.sqlite3       the updater verification cache (data root, persistent)
+installs/{pbe,live}        isolated managed installs (one active generation each)
+cache/                     PBE transient bundle work set
+cache/live                 Live transient bundle work set
+verification.sqlite3       PBE updater verification cache
+verification-live.sqlite3  Live updater verification cache
 account.json               display-only account id + game name/tagline
 client/{persistence,integration,sessions}  client-owned runtime data
 auth-profile              the embedded-login browser profile (session-cookie presence decides login-window visibility)
@@ -45,8 +49,12 @@ this glossary.
 - **Data root** - the single absolute directory all launcher-owned state lives
   under. Changing it swaps the whole runtime without moving anything.
 - **Trusted target** - the validated result of selecting files out of an
-  authenticated manifest for one locale/component set. The updater's source of
-  truth for "what should be on disk".
+  authenticated manifest for one release track and locale/component set. The
+  updater's source of truth for "what should be on disk".
+- **Release track** - closed PBE or region-bound Live publishing identity. PBE
+  uses `pbe-global`; Live uses `live-<region>`. Track identity is pinned in
+  install state and transaction journals so another region is foreign state,
+  never an update source.
 - **RMAN** - the *Riot Manifest*. A zstd-compressed, RSA-SHA256-signed blob
   describing bundles, chunks, flags, and files. It is authenticated before it
   is decompressed.
@@ -84,7 +92,8 @@ this glossary.
 - **Journal / transaction** - the on-disk record of the reconcile's phase
   (`Prepare` -> `Backup` -> `Promote` -> `Validate` -> `Commit` -> `Cleanup`).
   A crash leaves a journal that recovery re-reads to finish or roll back. A
-  journal's presence also classifies an install as `Interrupted`.
+  journal's presence also classifies an install as `Interrupted`, unless its
+  pinned track or active state belongs to another region, which is `Foreign`.
 - **Verify before promote / verify before commit** - the staged generation is
   content-verified before it replaces the root, and the now-active generation
   is content-verified again (Deep) before the transaction commits.
@@ -96,6 +105,15 @@ this glossary.
   the derived authorization key) are never logged.
 - **Authorization key** - `rso_auth.authorization-key`, the value the client
   consumes at startup. Derived from the one-use code; redacted everywhere.
+- **Linux Client Config proxy** - a launcher-owned loopback route pinned to
+  Riot's HTTPS Client Config origin. It forwards headers without logging them
+  and changes only four validated player-policy Booleans to `false` in a TFT
+  player response matching the selected PBE or Live channel, so the standalone
+  client does not raise `VAN-83` under Wine. Public Client Config responses are
+  untouched, and RiotGamesApi persistence is reset before each Linux launch so
+  stale cached player policy cannot bypass the route. A
+  cross-process launch lease stays with the proxy until the managed Wine prefix
+  exits, preventing concurrent launchers from resetting shared client state.
 - **Account presentation record** - `<data-root>/account.json`, containing only
   the Riot account id (`sub`), game name, and tagline read through the dedicated
   auth flow. It is persisted solely for account display/reuse across launcher
@@ -124,8 +142,9 @@ this glossary.
   bootstrap that never produced a shipping client fails).
 - **Readiness signals** - the three signals that mean launch succeeded: the
   shipping process is running, the log contains `"loginState":"Authorized"`,
-  and the log contains `Entering state [ETFTFrontendState::Home]`. Process
-  creation alone is never readiness.
+  and the log contains either an `Entering state` transition to the known ready
+  TFT frontend state `Home` or `Lobby`, or `Reconnecting to GameId[` when an
+  active game bypasses the frontend. Process creation alone is never readiness.
 - **Trust stages** - the dependency chain every install must walk: pinned key
   -> authenticated RMAN -> manifest metadata -> validated RBUN -> verified
   chunks -> selected layout -> verified staged generation -> verified active

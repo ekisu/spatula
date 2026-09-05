@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::channel::ReleaseTrack;
 use crate::error::{FailureCode, LauncherError};
 use crate::operation::{CancellationToken, OperationProgress, ProgressStage};
 
@@ -64,6 +65,19 @@ pub(crate) fn inspect(
         return Err(LauncherError::of(FailureCode::Cancelled));
     }
     if super::transaction::has_journal(root)? {
+        let target_track =
+            ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
+                .expect("trusted target has a validated release track");
+        if super::transaction::journal_release_track(root)
+            .is_ok_and(|track| track.is_some_and(|track| track != target_track))
+        {
+            return Ok(HealthReport::classified(InstallationHealth::Foreign));
+        }
+        if root.join(STATE_FILE).is_file()
+            && InstallState::load(root).is_ok_and(|state| !state.matches_track(target_track))
+        {
+            return Ok(HealthReport::classified(InstallationHealth::Foreign));
+        }
         return Ok(HealthReport::classified(InstallationHealth::Interrupted));
     }
     if !root.exists() {
@@ -86,6 +100,11 @@ pub(crate) fn inspect(
         }
         Err(error) => return Err(error),
     };
+    let target_track = ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
+        .expect("trusted target has a validated release track");
+    if !state.matches_track(target_track) {
+        return Ok(HealthReport::classified(InstallationHealth::Foreign));
+    }
     if !state.matches_identity(target) {
         return Ok(HealthReport::classified(InstallationHealth::Outdated));
     }
@@ -137,18 +156,23 @@ pub(crate) fn inspect_tree_cached(
             .and_then(|cache| cache.load(generation, &target.manifest_sha256).ok())
     } else {
         None
-    };
+    }
+    .unwrap_or_default();
     let mut verified = BTreeMap::new();
     let report = inspect_tree_inner(
         root,
         target,
-        Some((&cached.unwrap_or_default(), &mut verified)),
+        Some((&cached, &mut verified)),
         cancellation,
         progress,
     )?;
     if let Some(cache) = cache.as_mut() {
         let result = if report.classification == InstallationHealth::Current {
-            cache.replace(generation, &target.manifest_sha256, &verified)
+            if matches!(mode, VerificationMode::Quick) && cached == verified {
+                Ok(())
+            } else {
+                cache.replace(generation, &target.manifest_sha256, &verified)
+            }
         } else {
             cache.invalidate(generation, &target.manifest_sha256)
         };
@@ -382,6 +406,8 @@ mod tests {
     fn target(content: &[u8]) -> TrustedTarget {
         let digest = blake3::hash(content);
         TrustedTarget {
+            channel: crate::channel::TftChannel::Pbe,
+            version_set: "pbe-global".to_owned(),
             release_id: 1,
             release_version: "test".to_string(),
             manifest_sha256: "1".repeat(64),
@@ -396,6 +422,85 @@ mod tests {
                 }],
             )],
         }
+    }
+
+    #[test]
+    fn unchanged_quick_inspection_does_not_rewrite_cache_but_misses_and_deep_do() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path().join("managed");
+        let verification_cache = temporary.path().join("verification.sqlite3");
+        let generation = "2".repeat(32);
+        let content = b"owned content";
+        let target = target(content);
+        fs::create_dir_all(root.join("TFT")).unwrap();
+        fs::write(root.join("TFT/content.bin"), content).unwrap();
+        let inspect = |mode| {
+            inspect_tree_cached(
+                &root,
+                &verification_cache,
+                &target,
+                &generation,
+                mode,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .unwrap()
+            .classification
+        };
+        assert_eq!(inspect(VerificationMode::Deep), InstallationHealth::Current);
+        let audit = rusqlite::Connection::open(&verification_cache).unwrap();
+        audit
+            .execute_batch(
+                "CREATE TABLE writes (action TEXT);
+                 CREATE TRIGGER cache_insert AFTER INSERT ON verified_files
+                 BEGIN INSERT INTO writes VALUES ('insert'); END;
+                 CREATE TRIGGER cache_delete AFTER DELETE ON verified_files
+                 BEGIN INSERT INTO writes VALUES ('delete'); END;",
+            )
+            .unwrap();
+        let writes = || {
+            audit
+                .query_row("SELECT COUNT(*) FROM writes", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+
+        assert_eq!(
+            inspect(VerificationMode::Quick),
+            InstallationHealth::Current
+        );
+        assert_eq!(writes(), 0);
+        assert_eq!(inspect(VerificationMode::Deep), InstallationHealth::Current);
+        assert_eq!(writes(), 2);
+
+        audit
+            .execute("UPDATE verified_files SET stamp = X'00'", [])
+            .unwrap();
+        assert_eq!(
+            inspect(VerificationMode::Quick),
+            InstallationHealth::Current
+        );
+        assert_eq!(writes(), 4);
+        assert_eq!(
+            inspect(VerificationMode::Quick),
+            InstallationHealth::Current
+        );
+        assert_eq!(writes(), 4);
+
+        audit.execute("DELETE FROM verified_files", []).unwrap();
+        assert_eq!(
+            inspect(VerificationMode::Quick),
+            InstallationHealth::Current
+        );
+        assert_eq!(writes(), 6);
+
+        fs::write(root.join("TFT/content.bin"), b"damaged").unwrap();
+        assert_eq!(
+            inspect(VerificationMode::Quick),
+            InstallationHealth::Damaged
+        );
+        assert_eq!(writes(), 7);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -9,8 +10,14 @@ pub const SUPPORTED_PBE_LOCALES: [&str; 20] = [
     "ar_AE", "cs_CZ", "de_DE", "en_US", "es_ES", "es_MX", "fr_FR", "hu_HU", "it_IT", "ja_JP",
     "ko_KR", "pl_PL", "pt_BR", "ru_RU", "th_TH", "tr_TR", "vi_VN", "zh_CN", "zh_MY", "zh_TW",
 ];
+pub const SUPPORTED_LIVE_LOCALES: [&str; 19] = [
+    "ar_AE", "cs_CZ", "de_DE", "en_US", "es_ES", "es_MX", "fr_FR", "hu_HU", "it_IT", "ja_JP",
+    "ko_KR", "pl_PL", "pt_BR", "ru_RU", "th_TH", "tr_TR", "vi_VN", "zh_MY", "zh_TW",
+];
 
-const CLIENT_CONFIG_URL: &str = "https://clientconfig.rpg.riotgames.com";
+use crate::channel::ReleaseTrack;
+
+pub(crate) const CLIENT_CONFIG_URL: &str = "https://clientconfig.rpg.riotgames.com";
 const PATCHLINE_ARGUMENT: &str = "riotgamesapi-patchline-id";
 const SETTINGS_ARGUMENT: &str = "riotgamesapi-settings";
 
@@ -23,7 +30,7 @@ pub struct ClientSettingsPaths {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SettingsError {
-    #[error("The selected locale is not supported by TFT PBE.")]
+    #[error("The selected locale is not supported by this TFT release track.")]
     UnsupportedLocale,
     #[error("A client integration path cannot be represented safely.")]
     InvalidPath,
@@ -31,7 +38,43 @@ pub enum SettingsError {
     Serialization,
 }
 
-pub struct RiotGamesApiSettings(SecretString);
+/// Controls the RiotGamesApi keypair configuration sent to TFTClient.
+///
+/// Linux uses RiotGamesApi's built-in ActiveBypass state because Wine does not
+/// provide the Vanguard-backed attestation platform. This does not emulate a
+/// TPM, Vanguard, or a successful attestation. Native Windows launches keep the
+/// client's platform-default behavior.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeyPairPolicy {
+    PlatformDefault,
+    LinuxActiveBypass,
+}
+
+impl KeyPairPolicy {
+    pub const fn for_current_platform() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::LinuxActiveBypass
+        } else {
+            Self::PlatformDefault
+        }
+    }
+
+    fn settings(self) -> Option<KeyPair> {
+        match self {
+            Self::PlatformDefault => None,
+            Self::LinuxActiveBypass => Some(KeyPair {
+                enabled: true,
+                rollout_percentage: 100,
+                attestation: KeyPairAttestation { bypass: true },
+            }),
+        }
+    }
+}
+
+pub struct RiotGamesApiSettings {
+    encoded: SecretString,
+    region: &'static str,
+}
 
 impl RiotGamesApiSettings {
     pub fn build(
@@ -40,7 +83,32 @@ impl RiotGamesApiSettings {
         parent_session_id: &str,
         paths: &ClientSettingsPaths,
     ) -> Result<Self, SettingsError> {
-        if !SUPPORTED_PBE_LOCALES.contains(&locale) {
+        Self::build_with_policy(
+            authorization_key,
+            locale,
+            parent_session_id,
+            paths,
+            KeyPairPolicy::PlatformDefault,
+            CLIENT_CONFIG_URL,
+            ReleaseTrack::pbe(),
+        )
+    }
+
+    pub(crate) fn build_with_policy(
+        authorization_key: &str,
+        locale: &str,
+        parent_session_id: &str,
+        paths: &ClientSettingsPaths,
+        keypair_policy: KeyPairPolicy,
+        client_config_url: &str,
+        track: ReleaseTrack,
+    ) -> Result<Self, SettingsError> {
+        let available_locales: &[&str] = if track.channel() == crate::channel::TftChannel::Live {
+            &SUPPORTED_LIVE_LOCALES
+        } else {
+            &SUPPORTED_PBE_LOCALES
+        };
+        if !available_locales.contains(&locale) {
             return Err(SettingsError::UnsupportedLocale);
         }
 
@@ -48,57 +116,69 @@ impl RiotGamesApiSettings {
             .sessions
             .join(format!("{parent_session_id}.heartbeat.json"));
         let integration = ProductIntegration {
-            app_update_status: normalized(
-                &paths
-                    .integration
-                    .join("teamfighttactics.pbe.update-status.json"),
-            )?,
+            app_update_status: normalized(&paths.integration.join(format!(
+                "teamfighttactics.{}.update-status.json",
+                track.channel().slug()
+            )))?,
             heartbeat: normalized(&heartbeat)?,
-            lockfile: normalized(&paths.integration.join("teamfighttactics.pbe.lockfile"))?,
-            settings: normalized(
-                &paths
-                    .integration
-                    .join("teamfighttactics.pbe.product_settings.yaml"),
-            )?,
+            lockfile: normalized(&paths.integration.join(format!(
+                "teamfighttactics.{}.lockfile",
+                track.channel().slug()
+            )))?,
+            settings: normalized(&paths.integration.join(format!(
+                "teamfighttactics.{}.product_settings.yaml",
+                track.channel().slug()
+            )))?,
         };
-        let available_locales = SUPPORTED_PBE_LOCALES.to_vec();
-        let settings = Settings {
-            client_config: ClientConfig {
-                url: CLIENT_CONFIG_URL,
-            },
-            default_region: "PBE1",
-            globals: Globals { parent_session_id },
-            localization: Localization {
-                locale,
-                region: "PBE",
-            },
-            patchline_id: "pbe",
-            product_integration: integration,
-            product_id: "teamfighttactics",
-            publisher: "riot",
-            region_data: RegionData {
-                pbe: Region {
-                    available_locales: &available_locales,
-                    default_locale: "en_US",
-                    rso: Rso {
-                        client: "teamfighttactics-client",
-                    },
+        let mut region_data = BTreeMap::new();
+        region_data.insert(
+            track.routing_id(),
+            Region {
+                available_locales,
+                default_locale: "en_US",
+                rso: Rso {
+                    client: "teamfighttactics-client",
                 },
-                pbe1: Region {
+            },
+        );
+        if track.routing_id() != track.launch_platform_id() {
+            region_data.insert(
+                track.launch_platform_id(),
+                Region {
                     available_locales: &["en_US"],
                     default_locale: "en_US",
                     rso: Rso {
                         client: "teamfighttactics-client",
                     },
                 },
+            );
+        }
+        let settings = Settings {
+            client_config: ClientConfig {
+                url: client_config_url,
             },
+            default_region: track.launch_platform_id(),
+            globals: Globals { parent_session_id },
+            keypair: keypair_policy.settings(),
+            localization: Localization {
+                locale,
+                region: track.routing_id(),
+            },
+            patchline_id: track.channel().slug(),
+            product_integration: integration,
+            product_id: "teamfighttactics",
+            publisher: "riot",
+            region_data,
             riotgamesapi: RiotGamesApi {
                 persistence_path: normalized(&paths.persistence)?,
             },
             rso_auth: RsoAuth { authorization_key },
         };
         let json = serde_json::to_vec(&settings).map_err(|_| SettingsError::Serialization)?;
-        Ok(Self(SecretString(URL_SAFE_NO_PAD.encode(json))))
+        Ok(Self {
+            encoded: SecretString(URL_SAFE_NO_PAD.encode(json)),
+            region: track.launch_platform_id(),
+        })
     }
 
     pub fn into_launch_arguments(self) -> LaunchArguments {
@@ -106,11 +186,11 @@ impl RiotGamesApiSettings {
             values: [
                 SecretArgument {
                     name: SETTINGS_ARGUMENT,
-                    value: self.0,
+                    value: self.encoded,
                 },
                 SecretArgument {
                     name: PATCHLINE_ARGUMENT,
-                    value: SecretString("PBE1".to_string()),
+                    value: SecretString(self.region.to_string()),
                 },
             ],
         }
@@ -167,23 +247,25 @@ fn normalized(path: &Path) -> Result<String, SettingsError> {
 #[derive(Serialize)]
 struct Settings<'a> {
     #[serde(rename = "client-config")]
-    client_config: ClientConfig,
-    default_region: &'static str,
+    client_config: ClientConfig<'a>,
+    default_region: &'a str,
     globals: Globals<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keypair: Option<KeyPair>,
     localization: Localization<'a>,
-    patchline_id: &'static str,
+    patchline_id: &'a str,
     #[serde(rename = "product-integration")]
     product_integration: ProductIntegration,
     product_id: &'static str,
     publisher: &'static str,
-    region_data: RegionData<'a>,
+    region_data: BTreeMap<&'a str, Region<'a>>,
     riotgamesapi: RiotGamesApi,
     rso_auth: RsoAuth<'a>,
 }
 
 #[derive(Serialize)]
-struct ClientConfig {
-    url: &'static str,
+struct ClientConfig<'a> {
+    url: &'a str,
 }
 
 #[derive(Serialize)]
@@ -193,9 +275,21 @@ struct Globals<'a> {
 }
 
 #[derive(Serialize)]
+struct KeyPair {
+    enabled: bool,
+    rollout_percentage: u8,
+    attestation: KeyPairAttestation,
+}
+
+#[derive(Serialize)]
+struct KeyPairAttestation {
+    bypass: bool,
+}
+
+#[derive(Serialize)]
 struct Localization<'a> {
     locale: &'a str,
-    region: &'static str,
+    region: &'a str,
 }
 
 #[derive(Serialize)]
@@ -205,14 +299,6 @@ struct ProductIntegration {
     heartbeat: String,
     lockfile: String,
     settings: String,
-}
-
-#[derive(Serialize)]
-struct RegionData<'a> {
-    #[serde(rename = "PBE")]
-    pbe: Region<'a>,
-    #[serde(rename = "PBE1")]
-    pbe1: Region<'a>,
 }
 
 #[derive(Serialize)]
@@ -254,12 +340,15 @@ mod tests {
         };
         let settings =
             RiotGamesApiSettings::build("one-use-secret", "pt_BR", "session-id", &paths).unwrap();
-        let decoded = URL_SAFE_NO_PAD.decode(settings.0.0.as_bytes()).unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(settings.encoded.0.as_bytes())
+            .unwrap();
         let value: Value = serde_json::from_slice(&decoded).unwrap();
 
         assert_eq!(value["client-config"]["url"], CLIENT_CONFIG_URL);
         assert_eq!(value["localization"]["locale"], "pt_BR");
         assert_eq!(value["rso_auth"]["authorization-key"], "one-use-secret");
+        assert!(value.get("keypair").is_none());
         assert_eq!(
             value["region_data"]["PBE1"]["rso"]["client"],
             "teamfighttactics-client"
@@ -275,8 +364,102 @@ mod tests {
     }
 
     #[test]
+    fn linux_active_bypass_matches_the_client_keypair_contract() {
+        let paths = ClientSettingsPaths {
+            persistence: PathBuf::from("C:/data/persistence"),
+            integration: PathBuf::from("C:/data/integration"),
+            sessions: PathBuf::from("C:/data/sessions"),
+        };
+        let settings = RiotGamesApiSettings::build_with_policy(
+            "one-use-secret",
+            "en_US",
+            "session-id",
+            &paths,
+            KeyPairPolicy::LinuxActiveBypass,
+            "http://127.0.0.1:29150",
+            ReleaseTrack::pbe(),
+        )
+        .unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(settings.encoded.0.as_bytes())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&decoded).unwrap();
+
+        assert_eq!(
+            value["keypair"],
+            serde_json::json!({
+                "enabled": true,
+                "rollout_percentage": 100,
+                "attestation": {"bypass": true}
+            })
+        );
+        assert_eq!(value["client-config"]["url"], "http://127.0.0.1:29150");
+    }
+
+    #[test]
+    fn current_platform_selects_bypass_only_on_linux() {
+        let expected = if cfg!(target_os = "linux") {
+            KeyPairPolicy::LinuxActiveBypass
+        } else {
+            KeyPairPolicy::PlatformDefault
+        };
+        assert_eq!(KeyPairPolicy::for_current_platform(), expected);
+    }
+
+    #[test]
+    fn live_settings_are_pinned_to_the_account_region_and_live_integration() {
+        let paths = ClientSettingsPaths {
+            persistence: PathBuf::from("C:/data/persistence"),
+            integration: PathBuf::from("C:/data/integration"),
+            sessions: PathBuf::from("C:/data/sessions"),
+        };
+        let track = ReleaseTrack::live(crate::channel::LiveRegion::Br1);
+        let settings = RiotGamesApiSettings::build_with_policy(
+            "one-use-secret",
+            "pt_BR",
+            "session-id",
+            &paths,
+            KeyPairPolicy::PlatformDefault,
+            CLIENT_CONFIG_URL,
+            track,
+        )
+        .unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(settings.encoded.0.as_bytes())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&decoded).unwrap();
+
+        assert_eq!(value["default_region"], "BR1");
+        assert_eq!(value["localization"]["region"], "BR");
+        assert_eq!(value["patchline_id"], "live");
+        assert_eq!(
+            value["region_data"]["BR1"]["rso"]["client"],
+            "teamfighttactics-client"
+        );
+        assert_eq!(
+            value["product-integration"]["settings"],
+            "C:/data/integration/teamfighttactics.live.product_settings.yaml"
+        );
+        assert!(
+            !value["region_data"]["BR"]["available_locales"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|locale| locale == "zh_CN")
+        );
+        let arguments = settings.into_launch_arguments();
+        assert_eq!(
+            arguments.expose_for_process().nth(1),
+            Some((PATCHLINE_ARGUMENT, "BR1"))
+        );
+    }
+
+    #[test]
     fn secret_wrappers_never_print_values() {
-        let settings = RiotGamesApiSettings(SecretString("encoded-secret".to_string()));
+        let settings = RiotGamesApiSettings {
+            encoded: SecretString("encoded-secret".to_string()),
+            region: "PBE1",
+        };
         assert!(!format!("{settings:?}").contains("encoded-secret"));
         let arguments = settings.into_launch_arguments();
         assert!(!format!("{arguments:?}").contains("encoded-secret"));

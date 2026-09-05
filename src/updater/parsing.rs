@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::channel::ReleaseTrack;
 use crate::error::{FailureCode, LauncherError};
 use crate::operation::{CancellationToken, OperationProgress, ProgressStage};
 
@@ -24,7 +25,6 @@ const MAX_MANIFEST_BODY: usize = 512 * 1024 * 1024;
 const MAX_TABLE_ENTRIES: usize = 10_000_000;
 const BUNDLE_HOST: &str = "teamfighttactics.secure.dyn.riotcdn.net";
 const SIEVE_HOST: &str = "sieve.services.riotcdn.net";
-const NAMESPACE: &str = "keystone.products.teamfighttactics.patchlines.pbe";
 const CLIENT_CONFIG_URL: &str = "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.teamfighttactics.patchlines";
 const CONFIG_HOST: &str = "clientconfig.rpg.riotgames.com";
 const PINNED_KEY_FINGERPRINT: &str =
@@ -119,6 +119,7 @@ pub trait PublicMetadataSource: Send + Sync {
 pub struct ReleaseInspector<'a> {
     source: &'a dyn PublicMetadataSource,
     authenticator: &'a dyn ManifestAuthenticator,
+    track: ReleaseTrack,
 }
 
 impl<'a> ReleaseInspector<'a> {
@@ -129,6 +130,19 @@ impl<'a> ReleaseInspector<'a> {
         Self {
             source,
             authenticator,
+            track: ReleaseTrack::pbe(),
+        }
+    }
+
+    pub fn for_track(
+        source: &'a dyn PublicMetadataSource,
+        authenticator: &'a dyn ManifestAuthenticator,
+        track: ReleaseTrack,
+    ) -> Self {
+        Self {
+            source,
+            authenticator,
+            track,
         }
     }
 
@@ -157,8 +171,8 @@ impl<'a> ReleaseInspector<'a> {
         }
         let config: Value = serde_json::from_slice(&config.bytes)
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
-        let (artifact, policy) = resolve_artifact(&config)?;
-        let release_url = sieve_url(&artifact)?;
+        let (artifact, policy) = resolve_artifact_for(&config, self.track)?;
+        let release_url = sieve_url_for(&artifact, self.track)?;
         resolved += 1;
         step(resolved);
         let releases = self.source.get(&release_url, 16 * 1024 * 1024)?;
@@ -477,6 +491,16 @@ pub fn select_target(
     locale: &str,
     components: &[String],
 ) -> Result<TrustedTarget, LauncherError> {
+    select_target_for(ReleaseTrack::pbe(), release, manifest, locale, components)
+}
+
+pub fn select_target_for(
+    track: ReleaseTrack,
+    release: &Release,
+    manifest: &AuthenticatedManifest,
+    locale: &str,
+    components: &[String],
+) -> Result<TrustedTarget, LauncherError> {
     if release.manifest_id != manifest.id || components.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
@@ -524,6 +548,8 @@ pub fn select_target(
     }
     files.sort_by_key(|file| file.path.to_ascii_lowercase());
     let target = TrustedTarget {
+        channel: track.channel(),
+        version_set: track.version_set(),
         release_id: release.manifest_id,
         release_version: release.version.clone(),
         manifest_sha256: manifest.sha256.clone(),
@@ -537,11 +563,18 @@ pub fn select_target(
 }
 
 pub fn resolve_artifact(config: &Value) -> Result<(Artifact, PublicPolicy), LauncherError> {
+    resolve_artifact_for(config, ReleaseTrack::pbe())
+}
+
+pub fn resolve_artifact_for(
+    config: &Value,
+    track: ReleaseTrack,
+) -> Result<(Artifact, PublicPolicy), LauncherError> {
     let patchline = config
-        .get(NAMESPACE)
+        .get(track.channel().namespace())
         .and_then(Value::as_object)
         .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-    let globals = global_configurations(patchline)?;
+    let globals = configurations_by_id(patchline, track.configuration_id())?;
     if globals.len() != 1 {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
@@ -579,7 +612,7 @@ pub fn resolve_artifact(config: &Value) -> Result<(Artifact, PublicPolicy), Laun
     let candidate = &candidates[0];
     let product = string_alias(candidate, &["product", "product_id"])?;
     let version_set = string_alias(candidate, &["version_set", "versionSet", "version_set_id"])?;
-    if product != "teamfighttactics" || version_set != "pbe-global" {
+    if product != "teamfighttactics" || version_set != track.version_set() {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
     let parameters = candidate
@@ -652,7 +685,11 @@ pub fn resolve_artifact(config: &Value) -> Result<(Artifact, PublicPolicy), Laun
 }
 
 pub fn sieve_url(artifact: &Artifact) -> Result<String, LauncherError> {
-    if artifact.product != "teamfighttactics" || artifact.version_set != "pbe-global" {
+    sieve_url_for(artifact, ReleaseTrack::pbe())
+}
+
+pub fn sieve_url_for(artifact: &Artifact, track: ReleaseTrack) -> Result<String, LauncherError> {
+    if artifact.product != "teamfighttactics" || artifact.version_set != track.version_set() {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
     let mut url = Url::parse(&format!(
@@ -960,8 +997,9 @@ fn checked_https(raw: &str, host: &str) -> Result<Url, LauncherError> {
     Ok(url)
 }
 
-fn global_configurations(
+fn configurations_by_id(
     patchline: &Map<String, Value>,
+    expected_id: &str,
 ) -> Result<Vec<Map<String, Value>>, LauncherError> {
     let configurations = patchline
         .get("platforms")
@@ -977,7 +1015,7 @@ fn global_configurations(
         .filter(|item| {
             item.get("id")
                 .and_then(Value::as_str)
-                .is_some_and(|id| id.eq_ignore_ascii_case("global"))
+                .is_some_and(|id| id.eq_ignore_ascii_case(expected_id))
         })
         .cloned()
         .collect())

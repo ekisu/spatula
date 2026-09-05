@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use spatula::channel::{LiveRegion, ReleaseTrack};
 use spatula::config::LauncherPaths;
 use spatula::error::{FailureCode, LauncherError};
 use spatula::operation::{CancellationToken, OperationProgress, ProgressStage};
@@ -330,6 +331,16 @@ fn release_fixture(
     version: &str,
     files: FixtureFiles<'_>,
 ) -> (Updater, BTreeMap<u64, Vec<u8>>) {
+    release_fixture_for(temporary, ReleaseTrack::pbe(), manifest_id, version, files)
+}
+
+fn release_fixture_for(
+    temporary: &TempDir,
+    track: ReleaseTrack,
+    manifest_id: u64,
+    version: &str,
+    files: FixtureFiles<'_>,
+) -> (Updater, BTreeMap<u64, Vec<u8>>) {
     let mut bundles = Vec::new();
     let mut bundle_bytes = BTreeMap::new();
     let mut chunks = BTreeMap::new();
@@ -373,7 +384,7 @@ fn release_fixture(
     )
     .unwrap();
     (
-        Updater::from_authenticated(paths, &release, manifest, "en_US", &[]).unwrap(),
+        Updater::from_authenticated_for(paths, track, &release, manifest, "en_US", &[]).unwrap(),
         bundle_bytes,
     )
 }
@@ -562,6 +573,10 @@ fn optimized_update_reuses_verified_chunks_and_matches_a_clean_install() {
         bundles: target_bundles.clone(),
         calls: Mutex::new(Vec::new()),
     };
+    let plan = target.plan(&CancellationToken::new()).unwrap();
+    assert_eq!(plan.replacements, ["TFT/content.bin"]);
+    assert!(plan.reusable.is_empty());
+    assert_eq!(plan.download_bytes, (target_bundles[&9].len() - 36) as u64);
     let report = reconcile(&target, &target_source, &Space(u64::MAX)).unwrap();
     assert_eq!(report.classification, InstallationHealth::Current);
     assert_eq!(
@@ -601,6 +616,156 @@ fn optimized_update_reuses_verified_chunks_and_matches_a_clean_install() {
     assert_eq!(
         fs::read(updated.path().join("managed/TFT/content.bin")).unwrap(),
         fs::read(clean.path().join("managed/TFT/content.bin")).unwrap()
+    );
+}
+
+#[test]
+fn local_chunk_mutated_during_acquisition_fails_without_promotion() {
+    let temporary = TempDir::new().unwrap();
+    let (old, old_bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![(
+            "TFT/content.bin",
+            vec![(b"unchanged chunk", 7), (b"old chunk", 8)],
+        )],
+    );
+    reconcile(
+        &old,
+        &MultiSource {
+            bundles: old_bundles,
+        },
+        &Space(u64::MAX),
+    )
+    .unwrap();
+    let root = temporary.path().join("managed");
+    let state_path = root.join(".tft-launcher-state.json");
+    let old_state = fs::read(&state_path).unwrap();
+    let content_path = root.join("TFT/content.bin");
+    let mut damaged = fs::read(&content_path).unwrap();
+    damaged[0] ^= 1;
+
+    let (target, bundles) = release_fixture(
+        &temporary,
+        0x11,
+        "rls-2.0.0.0",
+        vec![(
+            "TFT/content.bin",
+            vec![(b"unchanged chunk", 7), (b"new chunk", 9)],
+        )],
+    );
+    let source = TrackingSource {
+        bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    let mut mutated = false;
+    let mut committed = false;
+    let result = target.reconcile_with_space(
+        &source,
+        &Space(u64::MAX),
+        &CancellationToken::new(),
+        &mut |event| {
+            // Acquisition starts after the locked plan, before local chunks are copied.
+            if event.stage == ProgressStage::Download && !mutated {
+                fs::write(&content_path, &damaged).unwrap();
+                mutated = true;
+            }
+            committed |= event.stage == ProgressStage::Commit;
+        },
+        None,
+    );
+    assert!(mutated);
+    assert!(!committed);
+    assert_eq!(
+        result,
+        Err(LauncherError::of(FailureCode::UntrustedRelease))
+    );
+    assert_eq!(fs::read(&state_path).unwrap(), old_state);
+    assert_eq!(fs::read(&content_path).unwrap(), damaged);
+    assert_eq!(
+        source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.0)
+            .collect::<Vec<_>>(),
+        [9]
+    );
+    assert!(fs::read_dir(temporary.path()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        !name.starts_with(".managed.staging-")
+            && !name.starts_with(".managed.backup-")
+            && name != ".managed.tft-launcher-transaction.json"
+    }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "offline synthetic planning read-volume benchmark; run alone with --nocapture"]
+fn planning_reads_local_content_once_per_reconcile() {
+    fn read_chars() -> u64 {
+        fs::read_to_string("/proc/self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    let temporary = TempDir::new().unwrap();
+    let content = vec![42; 32 * 1024 * 1024];
+    let (old, old_bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![("TFT/content.bin", vec![(&content, 7), (b"old", 8)])],
+    );
+    reconcile(
+        &old,
+        &MultiSource {
+            bundles: old_bundles,
+        },
+        &Space(u64::MAX),
+    )
+    .unwrap();
+    let (target, bundles) = release_fixture(
+        &temporary,
+        0x11,
+        "rls-2.0.0.0",
+        vec![("TFT/content.bin", vec![(&content, 7), (b"new", 9)])],
+    );
+    let source = TrackingSource {
+        bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    let started = std::time::Instant::now();
+    let before = read_chars();
+    let plan = target.plan(&CancellationToken::new()).unwrap();
+    let plan_reads = read_chars() - before;
+    let plan_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let before = read_chars();
+    // Stop at preflight to measure planning only, not the required copy/deep gates.
+    assert_eq!(
+        reconcile(&target, &source, &Space(0)),
+        Err(LauncherError::of(FailureCode::InsufficientSpace))
+    );
+    let reconcile_reads = read_chars() - before;
+    eprintln!(
+        "public plan: {plan_reads} bytes in {plan_time:?}; locked reconcile planning: {reconcile_reads} bytes in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(plan.replacements, ["TFT/content.bin"]);
+    assert!(source.calls.lock().unwrap().is_empty());
+    assert!(plan_reads >= content.len() as u64);
+    assert!(reconcile_reads >= content.len() as u64);
+    assert!(
+        reconcile_reads < plan_reads + content.len() as u64 / 2,
+        "reconcile must not hash the local content a second time during planning"
     );
 }
 
@@ -779,6 +944,7 @@ fn schema_one_reuses_only_verified_same_path_positional_chunks() {
     let mut state: serde_json::Value =
         serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     state["schema"] = serde_json::json!(1);
+    state.as_object_mut().unwrap().remove("version_set");
     for file in state["managed_files"].as_array_mut().unwrap() {
         file.as_object_mut().unwrap().remove("chunk_sizes");
     }
@@ -870,6 +1036,115 @@ fn validate_phase_recovery_restores_last_known_good() {
         InstallationHealth::Current
     );
     assert_eq!(fs::read(root.join("TFT/content.bin")).unwrap(), content);
+}
+
+#[test]
+fn committed_recovery_preserves_excluded_data_across_release_drift() {
+    let temporary = TempDir::new().unwrap();
+    let (old, old_bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![("TFT/content.bin", vec![(b"old", 7)])],
+    );
+    let old_source = TrackingSource {
+        bundles: old_bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    reconcile(&old, &old_source, &Space(u64::MAX)).unwrap();
+
+    let root = temporary.path().join("managed");
+    fs::create_dir_all(root.join("TFT/Saved")).unwrap();
+    fs::write(root.join("TFT/Saved/settings.ini"), b"user").unwrap();
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join(".tft-launcher-state.json")).unwrap()).unwrap();
+    fs::write(
+        temporary
+            .path()
+            .join(".managed.tft-launcher-transaction.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 2,
+            "phase": "cleanup",
+            "staging": temporary.path().join(".managed.staging-unused"),
+            "backup": temporary.path().join(".managed.backup-unused"),
+            "generation": state["generation"],
+            "channel": "pbe",
+            "version_set": "pbe-global"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (new, new_bundles) = release_fixture(
+        &temporary,
+        0x11,
+        "rls-2.0.0.0",
+        vec![("TFT/content.bin", vec![(b"new", 8)])],
+    );
+    let new_source = TrackingSource {
+        bundles: new_bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    assert_eq!(
+        reconcile(&new, &new_source, &Space(u64::MAX))
+            .unwrap()
+            .classification,
+        InstallationHealth::Current
+    );
+    assert_eq!(
+        fs::read(root.join("TFT/Saved/settings.ini")).unwrap(),
+        b"user"
+    );
+}
+
+#[test]
+fn reconcile_refuses_to_repurpose_another_live_region() {
+    let temporary = TempDir::new().unwrap();
+    let (br, br_bundles) = release_fixture_for(
+        &temporary,
+        ReleaseTrack::live(LiveRegion::Br1),
+        0x10,
+        "rls-1.0.0.0",
+        vec![("TFT/content.bin", vec![(b"br", 7)])],
+    );
+    let br_source = TrackingSource {
+        bundles: br_bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    reconcile(&br, &br_source, &Space(u64::MAX)).unwrap();
+
+    let root = temporary.path().join("managed");
+    fs::create_dir_all(root.join("TFT/Saved")).unwrap();
+    fs::write(root.join("TFT/Saved/settings.ini"), b"br-user").unwrap();
+    let before = fs::read(root.join(".tft-launcher-state.json")).unwrap();
+
+    let (na, na_bundles) = release_fixture_for(
+        &temporary,
+        ReleaseTrack::live(LiveRegion::Na1),
+        0x11,
+        "rls-2.0.0.0",
+        vec![("TFT/content.bin", vec![(b"na", 8)])],
+    );
+    let na_source = TrackingSource {
+        bundles: na_bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    assert_eq!(
+        na.plan(&CancellationToken::new()),
+        Err(LauncherError::of(FailureCode::ForeignInstall))
+    );
+    assert_eq!(
+        reconcile(&na, &na_source, &Space(u64::MAX)),
+        Err(LauncherError::of(FailureCode::ForeignInstall))
+    );
+    assert_eq!(
+        fs::read(root.join(".tft-launcher-state.json")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read(root.join("TFT/Saved/settings.ini")).unwrap(),
+        b"br-user"
+    );
 }
 
 #[test]
@@ -1006,12 +1281,26 @@ fn a_noop_reconcile_leaves_the_work_set_untouched() {
         vec![0; 16],
     )
     .unwrap();
+    let mut timings = spatula::updater::ReconcileTimings {
+        acquisition: Duration::from_secs(99),
+        ..Default::default()
+    };
     assert_eq!(
-        reconcile(&updater, &source, &Space(u64::MAX))
+        updater
+            .reconcile_with_space(
+                &source,
+                &Space(u64::MAX),
+                &CancellationToken::new(),
+                &mut |_| {},
+                Some(&mut timings),
+            )
             .unwrap()
             .classification,
         InstallationHealth::Current
     );
+    assert!(timings.plan > Duration::ZERO);
+    assert_eq!(timings.acquisition, Duration::ZERO);
+    assert_eq!(timings.total(), timings.plan);
     assert_eq!(
         fs::read_dir(temporary.path().join("cache"))
             .unwrap()

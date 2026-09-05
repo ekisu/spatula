@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use spatula::client::{
-    BootstrapState, CleanupStatus, ClientFailure, ClientSettingsPaths, LaunchArguments,
-    PlatformError, RiotGamesApiSettings, StartupPlatform, start_and_supervise,
+    start_and_supervise, BootstrapState, CleanupStatus, ClientFailure, ClientSettingsPaths,
+    LaunchArguments, PlatformError, RiotGamesApiSettings, StartupPlatform,
 };
 use spatula::operation::{CancellationToken, OperationProgress, ProgressStage};
 use spatula::updater::{HealthReport, InstallationHealth};
@@ -13,6 +13,10 @@ use tempfile::TempDir;
 const AUTHORIZED: &str = "event: {\"loginState\":\"Authorized\"}\n";
 const UNAUTHORIZED: &str = "event: {\"loginState\":\"Unauthorized\"}\n";
 const HOME: &str = "Entering state [ETFTFrontendState::Home]\n";
+const LOBBY: &str = "Entering state [ETFTFrontendState::Lobby]\n";
+const RECONNECT: &str = "Reconnecting to GameId[123456789]\n";
+const DECORATED_HOME: &str =
+    "Exiting state [ETFTFrontendState::Login], Entering state [ETFTFrontendState::Home (3)]\n";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FakeProcess(u32);
@@ -216,6 +220,48 @@ fn ignores_complete_but_stale_readiness_evidence() {
 
     assert_eq!(error.failure, ClientFailure::Timeout);
     assert_eq!(platform.killed, [FakeProcess(41)]);
+}
+
+#[test]
+fn accepts_a_decorated_home_transition() {
+    let (temporary, root) = install();
+    let arguments = arguments(&temporary);
+    let mut platform = FakePlatform::ready(true, true, false);
+    platform.launch_log.push_str(DECORATED_HOME);
+
+    assert_eq!(
+        supervise(&mut platform, &root, &arguments, &CancellationToken::new()),
+        Ok(())
+    );
+    assert_eq!(platform.handed_off, [FakeProcess(41)]);
+}
+
+#[test]
+fn accepts_a_lobby_transition() {
+    let (temporary, root) = install();
+    let arguments = arguments(&temporary);
+    let mut platform = FakePlatform::ready(true, true, false);
+    platform.launch_log.push_str(LOBBY);
+
+    assert_eq!(
+        supervise(&mut platform, &root, &arguments, &CancellationToken::new()),
+        Ok(())
+    );
+    assert_eq!(platform.handed_off, [FakeProcess(41)]);
+}
+
+#[test]
+fn accepts_an_active_game_reconnect() {
+    let (temporary, root) = install();
+    let arguments = arguments(&temporary);
+    let mut platform = FakePlatform::ready(true, true, false);
+    platform.launch_log.push_str(RECONNECT);
+
+    assert_eq!(
+        supervise(&mut platform, &root, &arguments, &CancellationToken::new()),
+        Ok(())
+    );
+    assert_eq!(platform.handed_off, [FakeProcess(41)]);
 }
 
 #[test]

@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use spatula::channel::{LiveRegion, ReleaseTrack, TftChannel};
 use spatula::config::{
     CapabilitySources, ConfigurationSource, FilePreferencesStore, LauncherPaths,
     LauncherPreferences, MAX_PREFERENCES_BYTES, PREFERENCES_SCHEMA_VERSION, PreferencesFailure,
@@ -20,13 +21,15 @@ fn preferences_schema_is_strict_versioned_and_unicode() {
     assert_eq!(preferences.schema_version(), PREFERENCES_SCHEMA_VERSION);
     assert_eq!(preferences.data_root(), root);
     assert_eq!(preferences.locale(), "pt_BR");
+    assert_eq!(preferences.channel(), TftChannel::Pbe);
+    assert_eq!(preferences.live_region(), None);
 
     let encoded = serde_json::to_vec(&preferences).unwrap();
     assert_eq!(LauncherPreferences::from_json(&encoded), Ok(preferences));
     assert_eq!(
         LauncherPreferences::from_json(
             format!(
-                r#"{{"schema_version":1,"data_root":"{}","locale":"en_US","token":"secret"}}"#,
+                r#"{{"schema_version":2,"data_root":"{}","locale":"en_US","channel":"pbe","token":"secret"}}"#,
                 root.display()
             )
             .as_bytes()
@@ -36,12 +39,52 @@ fn preferences_schema_is_strict_versioned_and_unicode() {
     assert_eq!(
         LauncherPreferences::from_json(
             format!(
-                r#"{{"schema_version":2,"data_root":"{}","locale":"en_US"}}"#,
+                r#"{{"schema_version":3,"data_root":"{}","locale":"en_US","channel":"pbe"}}"#,
                 root.display()
             )
             .as_bytes()
         ),
-        Err(PreferencesFailure::UnsupportedSchema(2))
+        Err(PreferencesFailure::UnsupportedSchema(3))
+    );
+}
+
+#[test]
+fn preferences_migrate_schema_one_to_pbe_and_pin_live_region() {
+    let temporary = TempDir::new().unwrap();
+    let root = selected_root(&temporary);
+    let legacy = LauncherPreferences::from_json(
+        format!(
+            r#"{{"schema_version":1,"data_root":"{}","locale":"en_US"}}"#,
+            root.display()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(legacy.release_track(), ReleaseTrack::pbe());
+
+    let live = legacy
+        .with_selection(TftChannel::Live, Some(LiveRegion::Br1))
+        .unwrap();
+    assert_eq!(live.release_track(), ReleaseTrack::live(LiveRegion::Br1));
+    assert_eq!(
+        LauncherPreferences::from_json(&serde_json::to_vec(&live).unwrap()),
+        Ok(live)
+    );
+}
+
+#[test]
+fn preferences_reject_live_without_an_account_region() {
+    let temporary = TempDir::new().unwrap();
+    let root = selected_root(&temporary);
+    assert_eq!(
+        LauncherPreferences::from_json(
+            format!(
+                r#"{{"schema_version":2,"data_root":"{}","locale":"en_US","channel":"live"}}"#,
+                root.display()
+            )
+            .as_bytes()
+        ),
+        Err(PreferencesFailure::Malformed)
     );
 }
 
@@ -96,12 +139,12 @@ fn file_store_distinguishes_load_outcomes_and_bounds_input() {
 
     fs::write(
         &path,
-        br#"{"schema_version":2,"data_root":"/tmp/spatula","locale":"en_US"}"#,
+        br#"{"schema_version":3,"data_root":"/tmp/spatula","locale":"en_US","channel":"pbe"}"#,
     )
     .unwrap();
     assert_eq!(
         store.load(),
-        PreferencesLoad::Invalid(PreferencesFailure::UnsupportedSchema(2))
+        PreferencesLoad::Invalid(PreferencesFailure::UnsupportedSchema(3))
     );
 }
 
@@ -174,6 +217,7 @@ fn storage_layout_derives_all_owned_paths_without_creating_layout() {
 
     assert!(!root.exists());
     assert_eq!(layout.pbe_install(), root.join("installs/pbe"));
+    assert_eq!(layout.live_install(), root.join("installs/live"));
     assert_eq!(layout.cache(), root.join("cache"));
     assert_eq!(
         layout.verification_cache(),
@@ -182,6 +226,11 @@ fn storage_layout_derives_all_owned_paths_without_creating_layout() {
     assert_eq!(layout.client_persistence(), root.join("client/persistence"));
     assert_eq!(layout.client_integration(), root.join("client/integration"));
     assert_eq!(layout.client_sessions(), root.join("client/sessions"));
+    assert_eq!(layout.live_cache(), root.join("cache/live"));
+    assert_eq!(
+        layout.live_verification_cache(),
+        root.join("verification-live.sqlite3")
+    );
     assert_eq!(layout.auth_profile(), root.join("auth-profile"));
     assert_eq!(layout.wine_runtime(), root.join("wine/runtime"));
     assert_eq!(layout.wine_prefix(), root.join("wine/prefix"));
@@ -195,6 +244,15 @@ fn storage_layout_derives_all_owned_paths_without_creating_layout() {
             root.join("installs/pbe"),
             root.join("cache"),
             root.join("verification.sqlite3")
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        layout.launcher_paths_for(TftChannel::Live),
+        LauncherPaths::new(
+            root.join("installs/live"),
+            root.join("cache/live"),
+            root.join("verification-live.sqlite3")
         )
         .unwrap()
     );
