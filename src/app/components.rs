@@ -98,6 +98,27 @@ const TONE_GHOST: ButtonTone = ButtonTone {
     pressed_stroke: Stroke::NONE,
 };
 
+/// Semi-transparent overlay tone for controls painted over hero artwork
+/// (e.g. the progress Cancel pill), mirroring the design's translucent dark
+/// fill with a subtle light border.
+const TONE_OVERLAY: ButtonTone = ButtonTone {
+    fill: Color32::from_rgba_unmultiplied_const(10, 13, 13, 140),
+    hover_fill: Color32::from_rgba_unmultiplied_const(20, 25, 25, 165),
+    pressed_fill: Color32::from_rgba_unmultiplied_const(7, 10, 10, 180),
+    stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgba_unmultiplied_const(255, 255, 255, 46),
+    },
+    hover_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgba_unmultiplied_const(255, 255, 255, 70),
+    },
+    pressed_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgba_unmultiplied_const(255, 255, 255, 46),
+    },
+};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OnboardingStep {
     Storage,
@@ -188,6 +209,9 @@ impl AppRuntime {
 enum PickerTarget {
     Onboarding,
     Settings,
+    /// First-install location prompt: Install & play asks for the install
+    /// location before starting, instead of silently using the stored root.
+    Install,
 }
 
 enum AsyncEvent {
@@ -210,6 +234,10 @@ enum AsyncEvent {
         result: Result<LiveRegion, BootstrapFailure>,
     },
     SettingsPrepared {
+        generation: u64,
+        result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
+    },
+    InstallPrepared {
         generation: u64,
         result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
     },
@@ -239,12 +267,30 @@ struct SettingsChange {
     error: Option<String>,
 }
 
+/// Pending first-install location choice. Install & play opens the native
+/// folder picker; the picked path is validated and, once valid, the runtime
+/// is relocated to it and the install starts automatically.
+#[derive(Default)]
+struct InstallPrompt {
+    selected_root: Option<PathBuf>,
+    validation: Option<DraftValidation>,
+    generation: u64,
+    applying: bool,
+}
+
+impl InstallPrompt {
+    fn is_busy(&self) -> bool {
+        self.applying || matches!(self.validation, Some(DraftValidation::Validating))
+    }
+}
+
 pub struct App {
     bootstrap: BootstrapState,
     events: mpsc::SyncSender<AsyncEvent>,
     event_receiver: mpsc::Receiver<AsyncEvent>,
     settings_open: bool,
     settings_change: SettingsChange,
+    install_prompt: InstallPrompt,
     hero_art: egui::TextureHandle,
     channel_generation: u64,
     channel_switching: bool,
@@ -268,6 +314,7 @@ impl App {
             event_receiver,
             settings_open: false,
             settings_change: SettingsChange::default(),
+            install_prompt: InstallPrompt::default(),
             hero_art,
             channel_generation: 0,
             channel_switching: false,
@@ -333,6 +380,15 @@ impl App {
                     if self.generation(target) == Some(generation) {
                         self.set_validation(target, result);
                     }
+                    if target == PickerTarget::Install {
+                        let config = match &self.bootstrap {
+                            BootstrapState::Ready(runtime) => Some(runtime.config.clone()),
+                            _ => None,
+                        };
+                        if let Some(config) = config {
+                            self.apply_install_location(&config, ctx);
+                        }
+                    }
                 }
                 AsyncEvent::OnboardingFinished { result } => match result {
                     Ok((config, operation)) => {
@@ -384,6 +440,27 @@ impl App {
                         }
                     }
                 }
+                AsyncEvent::InstallPrepared { generation, result } => {
+                    if self.install_prompt.generation != generation {
+                        continue;
+                    }
+                    self.install_prompt.applying = false;
+                    match result {
+                        Ok((config, operation)) => {
+                            self.live_region_confirmed = false;
+                            let runtime = AppRuntime::new(config, operation, ctx);
+                            let _ = runtime.operation.request(OperationRequest::Run);
+                            self.bootstrap = BootstrapState::Ready(runtime);
+                        }
+                        Err(_) => {
+                            // Relocation failed; stay idle so the user can retry.
+                            // (Deliberately silent: there is no install dialog to
+                            // surface inline errors in, and the picker can simply
+                            // be reopened.)
+                        }
+                    }
+                    self.install_prompt = InstallPrompt::default();
+                }
                 AsyncEvent::ChannelRegionProbed { generation, result } => {
                     if self.channel_generation != generation {
                         continue;
@@ -429,6 +506,7 @@ impl App {
                 _ => None,
             },
             PickerTarget::Settings => Some(self.settings_change.generation),
+            PickerTarget::Install => Some(self.install_prompt.generation),
         }
     }
 
@@ -446,6 +524,10 @@ impl App {
                 self.settings_change.selected_root = Some(path);
                 self.settings_change.validation = Some(DraftValidation::Validating);
                 self.settings_change.error = None;
+            }
+            PickerTarget::Install => {
+                self.install_prompt.selected_root = Some(path);
+                self.install_prompt.validation = Some(DraftValidation::Validating);
             }
         }
     }
@@ -466,6 +548,7 @@ impl App {
                 }
             }
             PickerTarget::Settings => self.settings_change.validation = Some(validation),
+            PickerTarget::Install => self.install_prompt.validation = Some(validation),
         }
     }
 
@@ -481,6 +564,10 @@ impl App {
             PickerTarget::Settings => {
                 self.settings_change.generation += 1;
                 self.settings_change.generation
+            }
+            PickerTarget::Install => {
+                self.install_prompt.generation += 1;
+                self.install_prompt.generation
             }
         };
         let sender = self.events.clone();
@@ -567,6 +654,7 @@ impl App {
 
     fn apply_settings(&mut self, config: &RuntimeConfig, ctx: &egui::Context) {
         if self.settings_change.applying
+            || self.install_prompt.applying
             || self.channel_switching
             || self.pending_live_region.is_some()
             || matches!(&self.bootstrap, BootstrapState::Ready(runtime) if runtime.operation.is_busy())
@@ -598,12 +686,50 @@ impl App {
             .expect("settings preparation thread should start");
     }
 
+    /// Relocate the runtime to a freshly picked first-install location, then
+    /// report back via [`AsyncEvent::InstallPrepared`] so the install can
+    /// start automatically. Mirrors [`App::apply_settings`] but commits
+    /// without opening the settings dialog.
+    fn apply_install_location(&mut self, config: &RuntimeConfig, ctx: &egui::Context) {
+        if self.install_prompt.applying
+            || self.channel_switching
+            || self.settings_change.applying
+            || self.pending_live_region.is_some()
+            || matches!(&self.bootstrap, BootstrapState::Ready(runtime) if runtime.operation.is_busy())
+        {
+            return;
+        }
+        let Some(root) = self.install_prompt.selected_root.clone() else {
+            return;
+        };
+        if !matches!(
+            self.install_prompt.validation,
+            Some(DraftValidation::Valid(_))
+        ) {
+            return;
+        }
+        self.install_prompt.applying = true;
+        let preferences = config.preferences.clone();
+        let generation = self.install_prompt.generation;
+        let sender = self.events.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("spatula-install-prepare".to_owned())
+            .spawn(move || {
+                let result = prepare_relocated_runtime(root, &preferences);
+                let _ = sender.send(AsyncEvent::InstallPrepared { generation, result });
+                repaint.request_repaint();
+            })
+            .expect("install preparation thread should start");
+    }
+
     fn select_channel(&mut self, channel: TftChannel, ctx: &egui::Context) {
         let BootstrapState::Ready(runtime) = &self.bootstrap else {
             return;
         };
         if self.channel_switching
             || self.settings_change.applying
+            || self.install_prompt.applying
             || self.pending_live_region.is_some()
             || self.settings_open
             || runtime.operation.is_busy()
@@ -640,7 +766,11 @@ impl App {
         let BootstrapState::Ready(runtime) = &self.bootstrap else {
             return;
         };
-        if self.channel_switching || self.settings_change.applying || runtime.operation.is_busy() {
+        if self.channel_switching
+            || self.settings_change.applying
+            || self.install_prompt.applying
+            || runtime.operation.is_busy()
+        {
             return;
         }
         self.pending_live_region = None;
@@ -744,6 +874,7 @@ impl eframe::App for App {
                                 || !self.live_region_confirmed)
                                 && !self.channel_switching
                                 && !self.settings_change.applying
+                                && !self.install_prompt.is_busy()
                                 && !runtime.operation.is_busy()
                                 && !model.operation.is_active()
                                 && self.channel_error.is_none();
@@ -754,7 +885,8 @@ impl eframe::App for App {
                                 &self.hero_art,
                                 ChannelUiState {
                                     transitioning: self.channel_switching
-                                        || self.settings_change.applying,
+                                        || self.settings_change.applying
+                                        || self.install_prompt.is_busy(),
                                     live_region_confirmed: self.live_region_confirmed,
                                     error: self.channel_error.as_deref(),
                                 },
@@ -2436,29 +2568,12 @@ fn signed_out_screen(
                             width: percent(1.0_f32),
                             height: auto(),
                         },
-                        padding: taffy::Rect {
-                            top: length(16.0_f32),
-                            ..length(0.0_f32)
-                        },
-                        border: taffy::Rect {
-                            top: length(1.0_f32),
-                            ..length(0.0_f32)
-                        },
                         ..Default::default()
                     })
                     .ui(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Sign-in opens in Riot's browser surface. Spatula never sees your password and does not store access tokens.")
-                                    .color(FAINT)
-                                    .size(9.0),
-                            )
-                            .wrap(),
-                        );
                         if model.operation.request == Some(OperationRequest::SignIn)
                             && model.operation.phase == OperationPhase::Failed
                         {
-                            ui.add_space(8.0);
                             ui.label(RichText::new("Sign-in failed. Try again.").color(DANGER).size(10.0));
                         }
                     });
@@ -2504,6 +2619,7 @@ fn launcher_panel(
     let padding = if narrow { 24.0_f32 } else { 56.0_f32 };
     let card_height = if narrow { 222.0_f32 } else { 232.0_f32 };
     let card_width = if narrow { rect.width() - 48.0 } else { 580.0 };
+    let mut panel_action = UiAction::None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
         tui(ui, ui.id().with("artwork-overlay"))
             .reserve_available_space()
@@ -2549,7 +2665,7 @@ fn launcher_panel(
                         Stroke::new(1.0, Color32::from_white_alpha(31)),
                         egui::StrokeKind::Inside,
                     );
-                    game_copy(
+                    panel_action = game_copy(
                         ui,
                         model,
                         operation,
@@ -2561,7 +2677,7 @@ fn launcher_panel(
                 });
             });
     });
-    UiAction::None
+    panel_action
 }
 
 fn release_version_badge(ui: &mut egui::Ui, model: &AppModel) {
@@ -2603,7 +2719,8 @@ fn game_copy(
     channel_switching: bool,
     live_region_confirmed: bool,
     channel_error: Option<&str>,
-) {
+) -> UiAction {
+    let mut action = UiAction::None;
     let title_size = if narrow { 43.0 } else { 57.0 };
     tui(ui, ui.id().with("launcher-action-card"))
         .reserve_available_space()
@@ -2697,11 +2814,16 @@ fn game_copy(
                         primary_button(&label, 170.0),
                     )
                     .clicked()
-                        && let Some(request) = model
-                            .channel
-                            .primary_request_for(model.track.channel())
                     {
-                        let _ = operation.request(request);
+                        if model.channel.state == ChannelState::Absent {
+                            // First install always prompts for the install
+                            // location instead of silently using the stored root.
+                            action = UiAction::Pick(PickerTarget::Install);
+                        } else if let Some(request) =
+                            model.channel.primary_request_for(model.track.channel())
+                        {
+                            let _ = operation.request(request);
+                        }
                     }
                 });
                 tui.style(taffy::Style {
@@ -2716,6 +2838,7 @@ fn game_copy(
                 .ui(|ui| action_status(ui, model, operation, channel_error));
             });
         });
+    action
 }
 
 fn launcher_action_label(model: &AppModel) -> String {
@@ -2752,7 +2875,13 @@ fn action_status(
     operation: &OperationService,
     channel_error: Option<&str>,
 ) {
-    let width = ui.available_width();
+    let full_width = ui.available_width();
+    let show_cancel = model.operation.is_active();
+    let width = if show_cancel {
+        (full_width - 108.0).max(0.0)
+    } else {
+        full_width
+    };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 50.0), egui::Sense::click());
     if response.clicked() && model.operation.is_active() {
         let _ = operation.cancel();
@@ -2845,6 +2974,33 @@ fn action_status(
             FontId::proportional(10.0),
             MUTED,
         );
+    }
+    if show_cancel {
+        // Visible Cancel pill over the artwork, matching the design's
+        // semi-transparent overlay treatment. The whole status rect remains
+        // clickable as before; this gives the affordance a visible target.
+        let button_size = Vec2::new(96.0, 38.0);
+        let button_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                rect.max.x + 12.0,
+                rect.top() + (rect.height() - button_size.y) / 2.0,
+            ),
+            button_size,
+        );
+        let mut style = ui.style().clone();
+        apply_tone(&mut Arc::make_mut(&mut style).visuals, &TONE_OVERLAY);
+        ui.scope_builder(egui::UiBuilder::new().style(style), |ui| {
+            if ui
+                .put(
+                    button_rect,
+                    egui::Button::new(RichText::new("Cancel").color(INK).size(12.0))
+                        .corner_radius(11.0),
+                )
+                .clicked()
+            {
+                let _ = operation.cancel();
+            }
+        });
     }
 }
 
