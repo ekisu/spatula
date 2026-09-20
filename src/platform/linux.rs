@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 #[cfg(debug_assertions)]
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::client::{BootstrapState, LaunchArguments, PlatformError, StartupPlatform};
 
 use super::{
-    validate_start_paths, HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport,
+    HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport, validate_start_paths,
 };
 
 const DLL_OVERRIDES: &str = "mscoree,mshtml=;d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n";
@@ -221,9 +221,15 @@ impl StartupPlatform for NativePlatform {
         if !self.children.contains_key(&process.pid) {
             return Err(PlatformError);
         }
-        // Wine runs the shipping process in its own process group/session, and
-        // Unreal renames its comm to "GameThread", so match globally on cmdline.
-        Ok(!shipping_process_ids().is_empty())
+        // Wine gives shipping its own process group and Unreal renames comm to
+        // "GameThread". Match argv[0], but only inside our leased Wine prefix:
+        // another installation (or a tool mentioning the executable) is not a
+        // successful launch of this client.
+        let LaunchRuntime::Wine { prefix, .. } = &self.configuration.runtime else {
+            return Err(PlatformError);
+        };
+        let launch_environment = launch_environment();
+        Ok(!shipping_process_ids(Path::new("/proc"), prefix, &launch_environment).is_empty())
     }
 
     fn read_fresh_log(
@@ -296,15 +302,19 @@ impl StartupPlatform for NativePlatform {
 
     fn handoff(&mut self, process: Self::Process) -> Result<(), PlatformError> {
         let mut child = self.children.remove(&process.pid).ok_or(PlatformError)?;
-        thread::Builder::new()
+        // Ownership is released independently of the optional child reaper.
+        // Reporting a failed launch here would also tear down the config proxy
+        // even though the shipping client has already been left running.
+        self.handed_off = true;
+        if thread::Builder::new()
             .name("spatula-process-reaper".to_string())
             .spawn(move || {
                 let _ = child.wait();
             })
-            .map_err(|_| PlatformError)?;
-        // A successful handoff detaches the client from launcher-owned cleanup:
-        // Drop must not terminate the prefix processes that were just handed off.
-        self.handed_off = true;
+            .is_err()
+        {
+            log::debug!("handed-off client reaper could not start");
+        }
         Ok(())
     }
 
@@ -336,9 +346,13 @@ impl Drop for NativePlatform {
 }
 
 fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
+    prefix_process_ids_in(Path::new("/proc"), prefix)
+}
+
+fn prefix_process_ids_in(proc_root: &Path, prefix: &Path) -> Vec<u32> {
     let expected = prefix.as_os_str().as_bytes();
     let mut found = Vec::new();
-    let entries = match fs::read_dir("/proc") {
+    let entries = match fs::read_dir(proc_root) {
         Ok(entries) => entries,
         Err(_) => return found,
     };
@@ -350,7 +364,7 @@ fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
         else {
             continue;
         };
-        let Ok(environ) = fs::read(format!("/proc/{pid}/environ")) else {
+        let Ok(environ) = fs::read(entry.path().join("environ")) else {
             continue;
         };
         if environ
@@ -363,27 +377,46 @@ fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
     found
 }
 
-fn shipping_process_ids() -> Vec<u32> {
+fn launch_environment() -> Vec<(OsString, OsString)> {
+    ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
+        .into_iter()
+        .filter_map(|name| {
+            std::env::var_os(name).map(|value| (OsString::from(name), value))
+        })
+        .collect()
+}
+
+fn shipping_process_ids(
+    proc_root: &Path,
+    prefix: &Path,
+    launch_environment: &[(OsString, OsString)],
+) -> Vec<u32> {
     let mut found = Vec::new();
-    let entries = match fs::read_dir("/proc") {
-        Ok(entries) => entries,
-        Err(_) => return found,
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|value| value.parse::<u32>().ok())
-        else {
+    for pid in prefix_process_ids_in(proc_root, prefix) {
+        let Ok(environ) = fs::read(proc_root.join(pid.to_string()).join("environ")) else {
             continue;
         };
-        let Ok(cmdline) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        if !launch_environment.iter().all(|(name, expected)| {
+            let prefix = {
+                let mut value = name.as_os_str().as_bytes().to_vec();
+                value.push(b'=');
+                value
+            };
+            environ.split(|&byte| byte == 0).any(|variable| {
+                variable.strip_prefix(prefix.as_slice()) == Some(expected.as_os_str().as_bytes())
+            })
+        }) {
+            continue;
+        }
+        let Ok(cmdline) = fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
             continue;
         };
-        if cmdline
-            .windows(SHIPPING_EXECUTABLE.len())
-            .any(|window| window == SHIPPING_EXECUTABLE.as_bytes())
-        {
+        let executable = cmdline.split(|&byte| byte == 0).next().unwrap_or_default();
+        let name = executable
+            .rsplit(|&byte| byte == b'/' || byte == b'\\')
+            .next()
+            .unwrap_or_default();
+        if name.eq_ignore_ascii_case(SHIPPING_EXECUTABLE.as_bytes()) {
             found.push(pid);
         }
     }
@@ -431,6 +464,65 @@ mod tests {
     use super::*;
     use crate::client::{ClientSettingsPaths, RiotGamesApiSettings};
     use tempfile::TempDir;
+
+    #[test]
+    fn shipping_detection_requires_the_owned_prefix_and_executable_argument() {
+        let temporary = TempDir::new().unwrap();
+        let proc_root = temporary.path().join("proc");
+        fs::create_dir(&proc_root).unwrap();
+        for (pid, prefix, command) in [
+            (1, "/owned", "Z:\\game\\TFTClient-Win64-Shipping.exe\0TFT\0"),
+            (2, "/other", "Z:\\game\\TFTClient-Win64-Shipping.exe\0TFT\0"),
+            (
+                3,
+                "/owned",
+                "python3\0reader.py\0TFTClient-Win64-Shipping.exe\0",
+            ),
+            (4, "/owned", "/tools/TFTClient-Win64-Shipping.exe/helper\0"),
+            (5, "/owned", "/game/tftclient-win64-shipping.EXE\0"),
+            (6, "/owned-other", "TFTClient-Win64-Shipping.exe\0"),
+        ] {
+            let process = proc_root.join(pid.to_string());
+            fs::create_dir(&process).unwrap();
+            fs::write(process.join("environ"), format!("WINEPREFIX={prefix}\0")).unwrap();
+            fs::write(process.join("cmdline"), command).unwrap();
+        }
+        let mut found = shipping_process_ids(&proc_root, Path::new("/owned"), &[]);
+        found.sort_unstable();
+        assert_eq!(found, [1, 5]);
+    }
+
+    #[test]
+    fn shipping_detection_rejects_a_matching_prefix_from_another_session() {
+        let temporary = TempDir::new().unwrap();
+        let proc_root = temporary.path().join("proc");
+        fs::create_dir(&proc_root).unwrap();
+        let process = proc_root.join("1");
+        fs::create_dir(&process).unwrap();
+        fs::write(
+            process.join("environ"),
+            b"WINEPREFIX=/owned\0DISPLAY=:0\0WAYLAND_DISPLAY=wayland-host\0XDG_RUNTIME_DIR=/run/user/1000\0",
+        )
+        .unwrap();
+        fs::write(
+            process.join("cmdline"),
+            b"Z:\\game\\TFTClient-Win64-Shipping.exe\0TFT\0",
+        )
+        .unwrap();
+
+        let nested = [
+            (OsString::from("DISPLAY"), OsString::from(":1")),
+            (
+                OsString::from("WAYLAND_DISPLAY"),
+                OsString::from("wayland-jev"),
+            ),
+            (
+                OsString::from("XDG_RUNTIME_DIR"),
+                OsString::from("/run/user/1000/jev-isolated"),
+            ),
+        ];
+        assert!(shipping_process_ids(&proc_root, Path::new("/owned"), &nested).is_empty());
+    }
 
     #[test]
     fn wine_command_has_the_exact_validated_environment() {
