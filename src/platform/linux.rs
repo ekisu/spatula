@@ -43,6 +43,7 @@ pub struct NativePlatform {
     evidence_path: PathBuf,
     started_at: Instant,
     children: BTreeMap<u32, Child>,
+    preexisting_shipping: BTreeMap<u32, ()>,
     handed_off: bool,
 }
 
@@ -62,6 +63,7 @@ impl NativePlatform {
             evidence_path,
             started_at: Instant::now(),
             children: BTreeMap::new(),
+            preexisting_shipping: BTreeMap::new(),
             handed_off: false,
         })
     }
@@ -188,6 +190,17 @@ impl StartupPlatform for NativePlatform {
         working_directory: &Path,
         arguments: &LaunchArguments,
     ) -> Result<Self::Process, PlatformError> {
+        let LaunchRuntime::Wine { prefix, .. } = &self.configuration.runtime else {
+            return Err(PlatformError);
+        };
+        self.preexisting_shipping = shipping_process_ids(
+            Path::new("/proc"),
+            prefix,
+            &launch_environment(),
+        )
+        .into_iter()
+        .map(|pid| (pid, ()))
+        .collect();
         let child = self
             .command(executable, working_directory, arguments)?
             .spawn()
@@ -229,7 +242,9 @@ impl StartupPlatform for NativePlatform {
             return Err(PlatformError);
         };
         let launch_environment = launch_environment();
-        Ok(!shipping_process_ids(Path::new("/proc"), prefix, &launch_environment).is_empty())
+        Ok(shipping_process_ids(Path::new("/proc"), prefix, &launch_environment)
+            .into_iter()
+            .any(|pid| !self.preexisting_shipping.contains_key(&pid)))
     }
 
     fn read_fresh_log(
