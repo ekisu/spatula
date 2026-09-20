@@ -151,3 +151,7 @@ post-frontend automation.
 - `docs/updater-internals.md` - updater/patcher mechanics and trust chain.
 - `docs/linux-wine-launch-findings.md` - Linux launch evidence and prefix recipe.
 - `docs/webview-auth-findings.md` - embedded callback-interception evidence.
+Multiple launcher instances may use separate `SPATULA_DATA_ROOT` directories
+while reusing one managed installation parent with `SPATULA_INSTALL_ROOT`.
+Keep each instance's authentication profile, client state, Wine prefix, and
+launch lease separate; only the large `installs/` tree is intended to be shared.

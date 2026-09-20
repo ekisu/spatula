@@ -26,11 +26,12 @@ features, or gameplay.
 
 ## Managed data layout
 
-Everything launcher-owned derives from one data root
-(`SPATULA_DATA_ROOT` / preferences):
+Mutable launcher-owned state derives from one per-instance data root
+(`SPATULA_DATA_ROOT` / preferences). The managed installations can optionally
+come from a separate shared parent via `SPATULA_INSTALL_ROOT`:
 
 ```text
-installs/{pbe,live}        isolated managed installs (one active generation each)
+installs/{pbe,live}        managed installs (optionally shared read-mostly)
 cache/                     PBE transient bundle work set
 cache/live                 Live transient bundle work set
 verification.sqlite3       PBE updater verification cache
@@ -47,7 +48,10 @@ Terms are ordered to read as a story. Terms marked *see also* are defined in
 this glossary.
 
 - **Data root** - the single absolute directory all launcher-owned state lives
-  under. Changing it swaps the whole runtime without moving anything.
+  under. Changing it swaps the mutable runtime without moving anything. An
+  environment-configured `SPATULA_INSTALL_ROOT` may place the large managed
+  installations in a shared parent; client state, authentication, Wine prefix,
+  leases, and verification caches remain per data root.
 - **Trusted target** - the validated result of selecting files out of an
   authenticated manifest for one release track and locale/component set. The
   updater's source of truth for "what should be on disk".

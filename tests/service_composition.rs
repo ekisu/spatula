@@ -93,6 +93,7 @@ fn environment_adapter_requires_the_explicit_marker_and_one_data_root() {
     let names = [
         "SPATULA_CONFIGURATION_SOURCE",
         "SPATULA_DATA_ROOT",
+        "SPATULA_INSTALL_ROOT",
         "SPATULA_LOCALE",
         "SPATULA_WINE_BINARY",
         "SPATULA_EVIDENCE_LOG",
@@ -126,6 +127,10 @@ fn environment_adapter_requires_the_explicit_marker_and_one_data_root() {
         std::env::set_var("SPATULA_CONFIGURATION_SOURCE", "environment");
         std::env::set_var("SPATULA_LOCALE", "pt_BR");
         std::env::set_var(
+            "SPATULA_INSTALL_ROOT",
+            temporary.path().join("shared-installs"),
+        );
+        std::env::set_var(
             "SPATULA_WINE_BINARY",
             temporary.path().join("external-wine/bin/wine"),
         );
@@ -141,6 +146,10 @@ fn environment_adapter_requires_the_explicit_marker_and_one_data_root() {
     let config = runtime_config_from_environment().unwrap();
     assert_eq!(config.source, ConfigurationSource::Environment);
     assert_eq!(config.storage.data_root(), data_root);
+    assert_eq!(
+        config.storage.install_root(),
+        temporary.path().join("shared-installs")
+    );
     assert_eq!(config.preferences.locale(), "pt_BR");
     assert_eq!(
         config.capabilities.external_wine_binary(),

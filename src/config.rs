@@ -289,12 +289,22 @@ impl LauncherPaths {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageLayout {
     data_root: PathBuf,
+    install_root: PathBuf,
 }
 
 impl StorageLayout {
     pub fn new(data_root: impl Into<PathBuf>) -> Result<Self, PreferencesFailure> {
+        let data_root = data_root.into();
+        Self::new_with_install_root(data_root.clone(), data_root.join("installs"))
+    }
+
+    pub fn new_with_install_root(
+        data_root: impl Into<PathBuf>,
+        install_root: impl Into<PathBuf>,
+    ) -> Result<Self, PreferencesFailure> {
         let layout = Self {
             data_root: data_root.into(),
+            install_root: install_root.into(),
         };
         layout.validate_for_selection()?;
         Ok(layout)
@@ -327,8 +337,12 @@ impl StorageLayout {
         &self.data_root
     }
 
+    pub fn install_root(&self) -> &Path {
+        &self.install_root
+    }
+
     pub fn installs(&self) -> PathBuf {
-        self.data_root.join("installs")
+        self.install_root.clone()
     }
 
     pub fn pbe_install(&self) -> PathBuf {
@@ -421,7 +435,7 @@ impl StorageLayout {
         }
     }
 
-    fn derived_directories(&self) -> [PathBuf; 14] {
+    fn derived_directories(&self) -> [PathBuf; 15] {
         [
             self.installs(),
             self.pbe_install(),
@@ -436,6 +450,7 @@ impl StorageLayout {
             self.wine(),
             self.wine_runtime(),
             self.wine_prefix(),
+            self.install_root.clone(),
             self.data_root.clone(),
         ]
     }
@@ -516,11 +531,17 @@ impl RuntimeConfig {
     }
 
     pub fn from_environment(preferences: LauncherPreferences) -> Result<Self, PreferencesFailure> {
-        Self::new(
-            ConfigurationSource::Environment,
+        let install_root = optional_environment_path("SPATULA_INSTALL_ROOT")?;
+        let storage = match install_root {
+            Some(path) => StorageLayout::new_with_install_root(preferences.data_root.clone(), path)?,
+            None => StorageLayout::new(preferences.data_root.clone())?,
+        };
+        Ok(Self {
+            source: ConfigurationSource::Environment,
             preferences,
-            CapabilitySources::from_environment()?,
-        )
+            storage,
+            capabilities: CapabilitySources::from_environment()?,
+        })
     }
 
     pub fn launcher_paths(&self) -> LauncherPaths {
