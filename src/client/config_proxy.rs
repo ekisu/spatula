@@ -2,6 +2,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -90,7 +92,8 @@ impl ClientConfigProxy {
         channel: TftChannel,
     ) -> Result<Self, ProxyError> {
         let executable = std::env::current_exe().map_err(|_| ProxyError::Start)?;
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .arg(PROXY_MODE)
             .arg(prefix)
             .arg(lease_path)
@@ -98,9 +101,22 @@ impl ClientConfigProxy {
             .env_remove("WINEPREFIX")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| ProxyError::Start)?;
+            .stderr(Stdio::null());
+        // CLI handoff can end the launcher process (and its session) as soon as
+        // the shipping client is detected. Detach the proxy before spawning so
+        // terminal/session cleanup cannot send it SIGHUP and close its listener.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            command.pre_exec(|| {
+                // A freshly spawned child is not a process-group leader, so setsid
+                // creates an independent session and process group.
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().map_err(|_| ProxyError::Start)?;
         let stdout = child.stdout.take().ok_or(ProxyError::Start)?;
         let (sender, receiver) = mpsc::sync_channel(1);
         if thread::Builder::new()
