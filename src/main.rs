@@ -14,6 +14,10 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|arg| arg == "--help") {
+        print_cli_help();
+        return;
+    }
     if let Some(position) = args.iter().position(|arg| arg == "--cli") {
         let command = args
             .get(position + 1)
@@ -43,6 +47,17 @@ fn main() {
         Box::new(|cc| Ok(Box::new(spatula::app::App::new(cc)))),
     )
     .expect("Spatula window should open");
+}
+
+const CLI_USAGE: &str = "usage: spatula --cli <ensure|verify|repair|update|run|launch|clear-sign-in-data|probe-account-region> [--channel pbe|live] [--region REGION]";
+
+fn print_cli_help() {
+    println!(
+        "Spatula TFT launcher\n\n\
+Usage:\n  spatula\n  {CLI_USAGE}\n\n\
+Commands:\n  ensure                Install or update the selected channel (default)\n  install               Alias for ensure\n  verify                Verify the managed installation\n  repair                Repair the managed installation\n  update                Update the managed installation\n  run                   Reconcile, authorize, and launch TFTClient\n  launch                Authorize and launch an already-current installation\n  clear-sign-in-data    Delete the dedicated login profile and account record\n  probe-account-region  Report the authenticated account region\n\n\
+Options:\n  --channel <CHANNEL>   Select pbe (default) or live\n  --region <REGION>     Live region, required with --channel live\n  --help                Print this help"
+    );
 }
 
 fn release_track_from_args(args: &[String]) -> Result<spatula::channel::ReleaseTrack, String> {
@@ -103,9 +118,7 @@ fn run_cli(command: &str, track: spatula::channel::ReleaseTrack) -> i32 {
         "launch" => OperationRequest::Launch,
         "clear-sign-in-data" => OperationRequest::ClearSignInData,
         other => {
-            eprintln!(
-                "unknown command: {other}\nusage: spatula --cli <ensure|verify|repair|update|run|launch|clear-sign-in-data|probe-account-region> [--channel pbe|live] [--region REGION]"
-            );
+            eprintln!("unknown command: {other}\n{CLI_USAGE}");
             return 2;
         }
     };
