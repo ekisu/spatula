@@ -117,6 +117,11 @@ impl NativePlatform {
             .stdout(Stdio::null())
             .stderr(client_stderr()?);
         #[cfg(debug_assertions)]
+        if std::env::var_os("SPATULA_WINE_LOADER_DIAGNOSTICS").is_some_and(|value| value == "1") {
+            // Errors only: never enable relay/argument or authenticated-network traces.
+            command.env("WINEDEBUG", "-all,err+module,err+seh");
+        }
+        #[cfg(debug_assertions)]
         if let Some(argument) =
             unreal_experiment_argument(std::env::var_os(UNREAL_EXPERIMENT_ENVIRONMENT).as_deref())?
         {
@@ -193,14 +198,11 @@ impl StartupPlatform for NativePlatform {
         let LaunchRuntime::Wine { prefix, .. } = &self.configuration.runtime else {
             return Err(PlatformError);
         };
-        self.preexisting_shipping = shipping_process_ids(
-            Path::new("/proc"),
-            prefix,
-            &launch_environment(),
-        )
-        .into_iter()
-        .map(|pid| (pid, ()))
-        .collect();
+        self.preexisting_shipping =
+            shipping_process_ids(Path::new("/proc"), prefix, &launch_environment())
+                .into_iter()
+                .map(|pid| (pid, ()))
+                .collect();
         let child = self
             .command(executable, working_directory, arguments)?
             .spawn()
@@ -242,9 +244,11 @@ impl StartupPlatform for NativePlatform {
             return Err(PlatformError);
         };
         let launch_environment = launch_environment();
-        Ok(shipping_process_ids(Path::new("/proc"), prefix, &launch_environment)
-            .into_iter()
-            .any(|pid| !self.preexisting_shipping.contains_key(&pid)))
+        Ok(
+            shipping_process_ids(Path::new("/proc"), prefix, &launch_environment)
+                .into_iter()
+                .any(|pid| !self.preexisting_shipping.contains_key(&pid)),
+        )
     }
 
     fn read_fresh_log(
@@ -395,9 +399,7 @@ fn prefix_process_ids_in(proc_root: &Path, prefix: &Path) -> Vec<u32> {
 fn launch_environment() -> Vec<(OsString, OsString)> {
     ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"]
         .into_iter()
-        .filter_map(|name| {
-            std::env::var_os(name).map(|value| (OsString::from(name), value))
-        })
+        .filter_map(|name| std::env::var_os(name).map(|value| (OsString::from(name), value)))
         .collect()
 }
 

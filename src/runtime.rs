@@ -567,16 +567,7 @@ impl RuntimeManager {
 
         let wine = self.wine_binary()?;
         let wineboot_started = Instant::now();
-        let mut command = managed_wine_command(&wine);
-        let mut child = command
-            .args(["wineboot", "-u"])
-            .current_dir(self.storage.pbe_install())
-            .env("WINEPREFIX", &prefix)
-            .env("WINEDEBUG", "-all")
-            .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let mut child = prefix_bootstrap_command(&wine, &prefix)
             .spawn()
             .map_err(|_| LauncherError::of(FailureCode::RuntimeUnavailable))?;
         let deadline = Instant::now() + Duration::from_secs(180);
@@ -1217,6 +1208,22 @@ fn ensure_prefix_directory(path: &Path) -> Result<(), LauncherError> {
 }
 
 #[cfg(target_os = "linux")]
+fn prefix_bootstrap_command(wine: &Path, prefix: &Path) -> std::process::Command {
+    let mut command = managed_wine_command(wine);
+    command
+        .args(["wineboot", "-u"])
+        // Prefix setup is shared by Live and PBE; neither install is required.
+        .current_dir(prefix)
+        .env("WINEPREFIX", prefix)
+        .env("WINEDEBUG", "-all")
+        .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+#[cfg(target_os = "linux")]
 fn prefix_is_ready(prefix: &Path) -> bool {
     is_directory(prefix)
         && is_directory(&prefix.join("drive_c"))
@@ -1592,6 +1599,22 @@ mod tests {
 
     use tempfile::TempDir;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefix_bootstrap_does_not_require_a_pbe_install() {
+        let root = TempDir::new().unwrap();
+        let prefix = root.path().join("wine/prefix");
+        fs::create_dir_all(&prefix).unwrap();
+        let command = prefix_bootstrap_command(&root.path().join("wine/runtime/bin/wine"), &prefix);
+        assert_eq!(command.get_current_dir(), Some(prefix.as_path()));
+        assert!(!root.path().join("installs/pbe").exists());
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| { key == "WINEPREFIX" && value == Some(prefix.as_os_str()) })
+        );
+    }
+
     struct MemorySource {
         bytes: Vec<u8>,
     }
@@ -1932,6 +1955,35 @@ mod tests {
             candidate.resolve_checksum(format!("{digest}  other.tar.gz\n").as_bytes()),
             Err(LauncherError::of(FailureCode::UntrustedRelease))
         );
+    }
+
+    #[test]
+    fn runtime_revision_is_not_mistaken_for_the_installed_upstream_version() {
+        let metadata = br#"{
+            "tag_name":"wine-11.15-r1",
+            "assets":[
+                {"name":"wine-11.15-r1-x86_64-linux.tar.gz","browser_download_url":"https://github.com/example/wine-11.15-r1-x86_64-linux.tar.gz","size":42},
+                {"name":"wine-11.15-r1-x86_64-linux.tar.gz.sha256","browser_download_url":"https://github.com/example/wine-11.15-r1-x86_64-linux.tar.gz.sha256","size":120}
+            ]
+        }"#;
+        let digest = "0000000000000000000000000000000000000000000000000000000000000000";
+        let revised = parse_github_latest_release(metadata)
+            .unwrap()
+            .resolve_checksum(format!("{digest}  wine-11.15-r1-x86_64-linux.tar.gz\n").as_bytes())
+            .unwrap();
+        let upstream = RuntimeRelease::new(
+            "wine-11.15",
+            "wine-11.15",
+            "https://github.com/example/wine.tar.gz",
+            42,
+            digest,
+        )
+        .unwrap();
+
+        assert_eq!(revised.release_id(), "wine-11.15-r1");
+        assert_eq!(revised.version(), "wine-11.15-r1");
+        assert!(!RuntimeState::from_release(&upstream).matches_release(&revised));
+        assert!(RuntimeState::from_release(&revised).matches_release(&revised));
     }
 
     #[test]
