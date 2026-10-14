@@ -1,15 +1,6 @@
 { pkgs, ... }:
 
 let
-  paperDesktop = pkgs.appimageTools.wrapType2 {
-    pname = "paper-desktop";
-    version = "0.5.6";
-    src = pkgs.fetchurl {
-      url = "https://download.paper.design/linux/appImage";
-      sha256 = "1jh91fbbhjqb8g774dka10xapr860xd1jjrqsr17y8hwf8id53w0";
-    };
-  };
-
   # Reclaims the duplicated build/incremental variant dirs that the
   # cranelift + wild layout accumulates (every feature/profile/rustc
   # combination gets its own build/<pkg>/<hash>/ and incremental/<pkg>-<hash>/).
@@ -96,7 +87,6 @@ in
     libxkbcommon
     mesa-demos
     openssl
-    paperDesktop
     pkg-config
     vulkan-loader
     vulkan-tools
@@ -105,7 +95,7 @@ in
 
   env.OPENCODE_EXPERIMENTAL_CODE_MODE = "1";
   env.RUST_BACKTRACE = "1";
-  env.LD_LIBRARY_PATH = "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon ]}";
+  env.LD_LIBRARY_PATH = "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.vulkan-loader ]}";
   # WebKitGTK (wry) needs the GIO GnuTLS backend to load HTTPS pages.
   env.GIO_EXTRA_MODULES = pkgs.lib.concatMapStringsSep ":" (p: "${p}/lib/gio/modules") [
     pkgs.glib-networking
@@ -114,7 +104,23 @@ in
   ];
 
   scripts.dev.exec = ''
-    EGUI_INSPECTION=1 cargo run --features inspection -- "$@" && sweep
+    ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+      # Keep Mesa and libc from the same nixpkgs revision. Host NixOS drivers
+      # can require a newer libc than this reproducible development shell.
+      if [ -z "''${VK_DRIVER_FILES:-}" ]; then
+        drivers=( ${pkgs.mesa}/share/vulkan/icd.d/*.json )
+        export VK_DRIVER_FILES=$(IFS=:; echo "''${drivers[*]}")
+      fi
+      # Host gaming overlays may also depend on a newer C++ runtime.
+      export VK_LOADER_LAYERS_DISABLE="''${VK_LOADER_LAYERS_DISABLE:-~implicit~}"
+      # WebKitGTK uses EGL/OpenGL, not the launcher's Vulkan renderer.
+      # Keep its vendor library and DRI modules on the same Mesa/libc too.
+      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libglvnd ]}:''${LD_LIBRARY_PATH:-}"
+      export __EGL_VENDOR_LIBRARY_FILENAMES="''${__EGL_VENDOR_LIBRARY_FILENAMES:-${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json}"
+      export LIBGL_DRIVERS_PATH="''${LIBGL_DRIVERS_PATH:-${pkgs.mesa}/lib/dri}"
+      export GBM_BACKENDS_PATH="''${GBM_BACKENDS_PATH:-${pkgs.mesa}/lib/gbm}"
+    ''}
+    EGUI_INSPECTION=1 cargo run --features inspection -- "$@"
   '';
 
   scripts.check-fast.exec = ''
