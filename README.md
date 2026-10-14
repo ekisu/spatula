@@ -4,11 +4,11 @@ Spatula is a cross-platform (Windows + Linux) Rust desktop launcher using
 [egui](https://github.com/emilk/egui) through the
 [eframe](https://github.com/emilk/egui/tree/master/crates/eframe) framework for
 the standalone Teamfight Tactics client. It owns the boundary before TFTClient's
-normal frontend: choosing a launcher-managed installation, checking its health,
+shipping process: choosing a launcher-managed installation, checking its health,
 installing or repairing the current trusted release, completing interactive
 browser authentication, and opening TFTClient. PBE and Live use the same direct
 launch boundary; Live release selection and client settings are pinned to the
-freshly confirmed account region. After readiness, TFTClient owns all later
+freshly confirmed account region. After shipping-process handoff, TFTClient owns all later
 behavior.
 
 Linux is the current development focus; Windows compatibility is kept in mind
@@ -113,6 +113,13 @@ Once the shell is entered, the named devenv scripts (`dev`, `check`, etc.) are
 on `PATH`. An opencode agent session already runs inside `devenv shell`, so it
 calls those scripts directly without re-entering the shell.
 
+On Linux, `dev` defaults to the shell's pinned Mesa Vulkan, EGL, DRI, and GBM
+drivers and disables implicit host Vulkan layers to avoid host/shell libc and
+C++ runtime mismatches, including in the WebKitGTK login window. Explicit
+`VK_DRIVER_FILES`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `LIBGL_DRIVERS_PATH`,
+`GBM_BACKENDS_PATH`, and `VK_LOADER_LAYERS_DISABLE` values override these defaults;
+proprietary NVIDIA users should select their compatible NVIDIA drivers instead.
+
 Run the complete local quality gate with:
 
 ```bash
@@ -126,11 +133,18 @@ system webview.
 Launcher logs go to stderr. Set `RUST_LOG` to tune verbosity (default `info`);
 `RUST_LOG=debug` shows per-variable configuration resolution and operation phase
 transitions, e.g. `RUST_LOG=debug dev`. Log lines never include credentials or
-process arguments. The production readiness adapter reads only fresh content
-needed to detect the allowlisted Authorized, Unauthorized, Home, Lobby, and
-active-game reconnect signals; it retains only a bounded matching tail. Agents
-and tests must not broadly inspect or retain Riot/Wine logs, which can contain
-sensitive account or session data.
+process arguments. Startup supervision does not read Riot/Wine logs. It hands
+off responsibility as soon as the operation-owned shipping process is running;
+that handoff does not assert authorization, frontend, or game readiness.
+Riot/Wine diagnostics can contain sensitive account or session data; never retain
+credentials, account records, browser-profile contents, or authenticated traffic
+in diagnostic output.
+
+Debug builds support `SPATULA_WINE_LOADER_DIAGNOSTICS=1` to enable only Wine's
+module and exception error channels. Output still defaults to discarded stderr;
+`SPATULA_WINE_STDERR` selects a destination. Treat diagnostics as sensitive,
+filter before retaining output, and never enable argument or authenticated-network
+tracing. Release builds ignore the loader-diagnostics switch.
 
 ## Product Boundaries
 

@@ -16,8 +16,9 @@ product implementation derived from validated experiments in the
 The launcher presents a safe user interface for choosing a
 launcher-managed installation, checking its health, installing or repairing the
 current trusted release, completing interactive browser authentication, and
-opening TFTClient. Once the normal authorized frontend is ready, TFTClient owns
-all later behavior.
+opening TFTClient. Once the operation-owned shipping process is running,
+Spatula hands off responsibility and TFTClient owns all later behavior.
+Handoff does not assert authorization, frontend or game readiness.
 
 ## Current Stage
 
@@ -54,9 +55,6 @@ all later behavior.
   `drive_c/Riot Games/Teamfight Tactics/PBE/TFTClient.exe` directly; never reuse
   the old `league-no-vgk` wrapper or its broad public Client Config rewrite.
   Spatula's narrow Linux player-policy proxy is a separate validated boundary.
-- Treat the prefix as mutable user state and its generated data as sensitive.
-  Never inspect or retain its logs, lockfiles, cookies, private settings,
-  account data, authenticated caches, or process arguments.
 - Use the Wine version configured for the prefix. Do not probe an existing
   prefix with another Wine build because Wine may migrate it before launching
   the requested command.

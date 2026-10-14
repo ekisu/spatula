@@ -1,26 +1,24 @@
 //! Direct TFT startup supervision.
 //!
 //! Owns the bounded, cancellable startup loop after preflight: start the
-//! bootstrap, watch for the shipping client and the log-based readiness
-//! signals, and on success hand the running client over to the user instead of
-//! terminating it.
+//! bootstrap, wait for the owned shipping client, and hand the running client
+//! over to the user instead of terminating it.
 //!
 //! The standalone client is split into a handoff stub and the real client:
 //! `TFTClient.exe` (the bootstrap) spawns `TFTClient-Win64-Shipping.exe` and
 //! exits while the shipping client keeps running and hosts the CEF frontend.
-//! Once the shipping process has been observed, an exited bootstrap is a
-//! normal handoff; a bootstrap that exits without ever producing a shipping
-//! client gets [`BOOTSTRAP_HANDOFF_GRACE`] before failing with
+//! Once the shipping process is running, responsibility transfers immediately;
+//! an exited bootstrap that never produces a shipping client gets
+//! [`BOOTSTRAP_HANDOFF_GRACE`] before failing with
 //! [`ClientFailure::BootstrapExited`].
 //!
-//! Readiness requires all three signals together - the shipping process
-//! running, `"loginState":"Authorized"` in the log, and entry into a known
-//! ready frontend state (`Home` or `Lobby`) or an active-game reconnect - never
-//! process creation alone.
-//! On timeout, cancellation, startup failure, or explicit authorization
-//! rejection the loop terminates only the process tree it started (through the
-//! [`StartupPlatform::terminate_tree`] boundary). On success it hands off and
-//! leaves the client under user control.
+//! Handoff is a process-responsibility boundary, not proof that authorization,
+//! the frontend, or a game is ready. The loop deliberately does not read client
+//! logs: a launch into an already-running game may bypass frontend evidence, and
+//! no later timeout or log result may terminate a shipping client already found.
+//! While no shipping client is running, timeout, cancellation, startup failure,
+//! or bootstrap failure terminates only the process tree this operation started
+//! (through the [`StartupPlatform::terminate_tree`] boundary).
 //!
 //! Nothing here may log or persist launch arguments or authorization material;
 //! failure reporting is the [`ClientFailure`] enum only.
@@ -39,15 +37,6 @@ use super::LaunchArguments;
 
 const BOOTSTRAP_PATH: &str = "TFTClient.exe";
 const SHIPPING_PATH: &str = "TFT/Binaries/Win64/TFTClient-Win64-Shipping.exe";
-const AUTHORIZED_SIGNAL: &str = "\"loginState\":\"Authorized\"";
-const UNAUTHORIZED_SIGNAL: &str = "\"loginState\":\"Unauthorized\"";
-// Builds may decorate the enum value before the closing bracket. These
-// transition prefixes still uniquely identify entry into a ready TFT frontend.
-// Reconnect bypasses the frontend states when an active game already exists.
-const HOME_SIGNAL: &str = "Entering state [ETFTFrontendState::Home";
-const LOBBY_SIGNAL: &str = "Entering state [ETFTFrontendState::Lobby";
-const RECONNECT_SIGNAL: &str = "Reconnecting to GameId[";
-const MAX_SIGNAL_LENGTH: usize = LOBBY_SIGNAL.len();
 /// How long to keep waiting for the shipping client to appear after the
 /// bootstrap has exited before declaring the startup a failure.
 const BOOTSTRAP_HANDOFF_GRACE: Duration = Duration::from_secs(30);
@@ -73,7 +62,7 @@ pub trait StartupPlatform {
         arguments: &LaunchArguments,
     ) -> Result<Self::Process, PlatformError>;
     fn bootstrap_state(&mut self, process: &Self::Process)
-        -> Result<BootstrapState, PlatformError>;
+    -> Result<BootstrapState, PlatformError>;
     fn shipping_running(&mut self, process: &Self::Process) -> Result<bool, PlatformError>;
     fn read_fresh_log(
         &mut self,
@@ -109,7 +98,7 @@ pub enum ClientFailure {
     BootstrapExited,
     #[error("TFT rejected the browser authorization.")]
     AuthorizationRejected,
-    #[error("The TFT frontend did not become ready in time.")]
+    #[error("The TFT shipping process did not start in time.")]
     Timeout,
     #[error("Client startup was cancelled.")]
     Cancelled,
@@ -156,9 +145,6 @@ pub fn start_and_supervise<P: StartupPlatform>(
     if cancellation.is_cancelled() {
         return Err(ClientError::before_start(ClientFailure::Cancelled));
     }
-    let mut cursor = platform
-        .capture_log_cursor()
-        .map_err(|_| ClientError::before_start(ClientFailure::EvidenceUnavailable))?;
     let process = platform
         .start(&executable, root, arguments)
         .map_err(|_| ClientError::before_start(ClientFailure::ProcessStart))?;
@@ -168,86 +154,19 @@ pub fn start_and_supervise<P: StartupPlatform>(
         total: Some(2),
     });
     let started = platform.now();
-    let mut shipping_seen = false;
-    let mut authorized = false;
-    let mut ready_state_seen = false;
-    let mut evidence_tail = String::new();
-
     let mut bootstrap_exited_at = None;
     loop {
-        if cancellation.is_cancelled() {
-            return fail(platform, process, ClientFailure::Cancelled);
-        }
-        if platform.now().saturating_sub(started) >= timeout {
-            log::error!(
-                "TFT client readiness timed out: shipping={shipping_seen} authorized={authorized} ready_state={ready_state_seen}"
-            );
-            return fail(platform, process, ClientFailure::Timeout);
-        }
         let shipping = match platform.shipping_running(&process) {
             Ok(running) => running,
             Err(_) => return fail(platform, process, ClientFailure::Supervision),
         };
-        if shipping && !shipping_seen {
-            log::info!("TFT shipping client observed; supervising until ready");
+        if shipping {
+            log::info!("TFT shipping client observed; handing off responsibility");
             progress(OperationProgress {
                 stage: ProgressStage::Start,
                 completed: 2,
                 total: Some(2),
             });
-        }
-        shipping_seen |= shipping;
-        match platform.bootstrap_state(&process) {
-            Ok(BootstrapState::Running) => bootstrap_exited_at = None,
-            Ok(BootstrapState::Exited) => {
-                if shipping_seen {
-                    // The standalone bootstrap hands off to the shipping client
-                    // and then exits. Once the shipping client has been observed,
-                    // an exited bootstrap is a normal handoff, not a failure.
-                    if bootstrap_exited_at.is_none() {
-                        bootstrap_exited_at = Some(platform.now());
-                        log::info!("TFT bootstrap exited; supervising the shipping client");
-                    }
-                } else if let Some(exited_at) = bootstrap_exited_at {
-                    if platform.now().saturating_sub(exited_at) > BOOTSTRAP_HANDOFF_GRACE {
-                        return fail(platform, process, ClientFailure::BootstrapExited);
-                    }
-                } else {
-                    bootstrap_exited_at = Some(platform.now());
-                }
-            }
-            Err(_) => return fail(platform, process, ClientFailure::Supervision),
-        }
-        let fresh = match platform.read_fresh_log(&mut cursor) {
-            Ok(fresh) => fresh,
-            Err(_) => return fail(platform, process, ClientFailure::Supervision),
-        };
-        evidence_tail.push_str(&fresh);
-        if evidence_tail.contains(UNAUTHORIZED_SIGNAL) {
-            return fail(platform, process, ClientFailure::AuthorizationRejected);
-        }
-        if !authorized && evidence_tail.contains(AUTHORIZED_SIGNAL) {
-            log::info!("TFT client authorized; waiting for a ready state");
-            progress(OperationProgress {
-                stage: ProgressStage::Supervise,
-                completed: 1,
-                total: Some(3),
-            });
-        }
-        authorized |= evidence_tail.contains(AUTHORIZED_SIGNAL);
-        let ready_state = evidence_tail.contains(HOME_SIGNAL)
-            || evidence_tail.contains(LOBBY_SIGNAL)
-            || evidence_tail.contains(RECONNECT_SIGNAL);
-        if !ready_state_seen && ready_state {
-            log::info!("TFT client reached a ready state");
-            progress(OperationProgress {
-                stage: ProgressStage::Supervise,
-                completed: 2,
-                total: Some(3),
-            });
-        }
-        ready_state_seen |= ready_state;
-        if shipping_seen && authorized && ready_state_seen {
             progress(OperationProgress {
                 stage: ProgressStage::Supervise,
                 completed: 3,
@@ -258,7 +177,26 @@ pub fn start_and_supervise<P: StartupPlatform>(
                 .map_err(|_| ClientError::before_start(ClientFailure::Supervision))?;
             return Ok(());
         }
-        retain_signal_tail(&mut evidence_tail);
+        if cancellation.is_cancelled() {
+            return fail(platform, process, ClientFailure::Cancelled);
+        }
+        if platform.now().saturating_sub(started) >= timeout {
+            log::error!("TFT shipping client did not start before the timeout");
+            return fail(platform, process, ClientFailure::Timeout);
+        }
+        match platform.bootstrap_state(&process) {
+            Ok(BootstrapState::Running) => bootstrap_exited_at = None,
+            Ok(BootstrapState::Exited) => {
+                if let Some(exited_at) = bootstrap_exited_at {
+                    if platform.now().saturating_sub(exited_at) > BOOTSTRAP_HANDOFF_GRACE {
+                        return fail(platform, process, ClientFailure::BootstrapExited);
+                    }
+                } else {
+                    bootstrap_exited_at = Some(platform.now());
+                }
+            }
+            Err(_) => return fail(platform, process, ClientFailure::Supervision),
+        }
 
         let elapsed = platform.now().saturating_sub(started);
         let remaining = timeout.saturating_sub(elapsed);
@@ -308,15 +246,4 @@ fn fail<P: StartupPlatform>(
         CleanupStatus::Failed
     };
     Err(ClientError { failure, cleanup })
-}
-
-fn retain_signal_tail(value: &mut String) {
-    if value.len() <= MAX_SIGNAL_LENGTH {
-        return;
-    }
-    let mut split = value.len() - MAX_SIGNAL_LENGTH;
-    while !value.is_char_boundary(split) {
-        split += 1;
-    }
-    value.drain(..split);
 }

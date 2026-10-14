@@ -212,12 +212,17 @@ impl StartupPlatform for NativePlatform {
         }
         let mut child = tree.child;
         drop(tree.job);
-        thread::Builder::new()
+        // Kill-on-close is already disabled: reaping is optional housekeeping,
+        // not another readiness condition for the detached client.
+        if thread::Builder::new()
             .name("spatula-process-reaper".to_string())
             .spawn(move || {
                 let _ = child.wait();
             })
-            .map_err(|_| PlatformError)?;
+            .is_err()
+        {
+            log::debug!("handed-off client reaper could not start");
+        }
         Ok(())
     }
 

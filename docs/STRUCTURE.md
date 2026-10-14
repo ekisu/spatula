@@ -176,8 +176,8 @@ resolve trusted target
   -> verify the active generation
   -> acquire fresh browser authorization
   -> preflight and start TFTClient
-  -> observe shipping process, authorization, and frontend readiness
-  -> hand control to TFTClient
+  -> detect the operation-owned shipping process
+  -> hand process responsibility to TFTClient
 ```
 
 The operation layer owns sequencing, operation-wide cancellation, retry policy,
@@ -339,18 +339,19 @@ holds a cross-process launch lease while it stays alive through client handoff
 until the managed Wine prefix exits; the older public Vanguard and installer
 rewrites are deliberately absent.
 
-Success requires all validated readiness signals rather than process creation
-alone:
+Success is the operation-owned shipping-process handoff:
 
 ```text
 shipping process observed
-  + RiotGamesApi authorization observed
-  + ETFTFrontendState::Home/::Lobby entry or active-game reconnect observed
+  -> transfer process responsibility immediately
 ```
 
-On timeout, cancellation, startup failure, or explicit authorization rejection,
-the module terminates only the process tree started by the operation. After
-readiness it stops inspection and leaves TFTClient under user control.
+This boundary does not claim that authorization, the frontend, or a game is
+ready, and supervision does not read client logs. Before shipping appears,
+timeout, cancellation, startup failure, or bootstrap failure terminates only the
+process tree started by the operation. Once shipping is running, handoff wins
+before later cancellation or timeout cleanup and leaves TFTClient under user
+control.
 
 Launch settings and command arguments are secret-bearing data. They should use
 the same non-printing treatment as authorization material and must not appear in
@@ -481,8 +482,8 @@ Integration tests under `tests/` exercise boundaries through public APIs:
   corruption, and disk preflight.
 - `updater_transaction.rs`: deterministic fault injection at every journal
   phase, recovery, commit, and rollback.
-- `client_supervision.rs`: process ownership, timeout/cleanup, log freshness,
-  and every readiness-signal combination.
+- `client_supervision.rs`: process ownership, shipping handoff, bootstrap grace,
+  and timeout/cancellation cleanup before handoff.
 - `live_clean_install_benchmark.rs`: explicit opt-in Linux clean-install timing,
   deep verification, canonical inventory comparison, and transient cleanup.
 

@@ -146,7 +146,7 @@ That managed observation shows the client accepted launch authorization in that
 run; it does not establish repeatable ordinary login, MFA, identity accuracy, or
 cryptographic identity validation.
 
-## Runtime And Readiness
+## Runtime And Client Handoff
 
 On Linux, `Run` overlaps bounded Wine release discovery/acquisition with game
 target resolution and reconciliation, then initializes the prefix and installs byte-verified
@@ -156,13 +156,14 @@ replacement, prefix migration/recreation, repair, rollback, and runtime
 generations remain future work. Windows uses native launch and must not create
 Wine state.
 
-Client readiness requires all three allowlisted signals: the shipping process is
-running, the fresh client log contains Authorized, and it either enters the known
-ready TFT frontend state Home or Lobby or begins an active-game reconnect. The
-production adapter captures a start cursor, reads only fresh text for those signal
-checks, and retains only a bounded matching tail. It does not expose general log
-content to diagnostics. Agents and tests must not broadly inspect or retain
-Riot/Wine logs, private client state, process arguments, or authenticated traffic.
+Startup supervision hands off responsibility as soon as the operation-owned
+shipping process is running. It does not wait for authorization, frontend, or
+active-game log signals and does not read client logs. This is deliberately a
+process handoff, not a claim that the frontend or game is ready. Until shipping
+appears, bootstrap exit receives a bounded grace period and timeout or
+cancellation still cleans up the owned process tree. Agents and tests must not
+inspect or retain Riot/Wine logs, private client state, process arguments, or
+authenticated traffic.
 
 ## Remaining Work
 

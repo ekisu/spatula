@@ -15,11 +15,11 @@ mechanics are in `docs/updater-internals.md`.
 
 Spatula is a Rust desktop launcher (eframe/egui, cross-platform Windows+Linux,
 Linux-first) for the standalone Teamfight Tactics client. It owns
-everything up to TFTClient's frontend: a launcher-managed installation chosen
+everything up to TFTClient's shipping process: a launcher-managed installation chosen
 from a pinned root, install/update/verify/repair of a trusted release, embedded
 browser login, and supervised launch of the client. PBE and region-bound Live
 use the same direct launch boundary, with Live settings pinned to the freshly
-confirmed account region. Once the client frontend is ready,
+confirmed account region. Once the owned shipping process is running,
 TFTClient owns all later behavior. It deliberately does not emulate Riot Client
 Services or LeagueClient, and does not touch parties, matchmaking, social
 features, or gameplay.
@@ -141,14 +141,16 @@ this glossary.
 - **Bootstrap / shipping client** - the standalone client is split:
   `TFTClient.exe` is a handoff *stub* that spawns
   `TFTClient-Win64-Shipping.exe` (the real client, hosting the CEF frontend)
-  and exits. Supervision must treat a bootstrap exit *after* the shipping
-  process is observed as a normal handoff, not a failure (30 s grace before a
-  bootstrap that never produced a shipping client fails).
-- **Readiness signals** - the three signals that mean launch succeeded: the
-  shipping process is running, the log contains `"loginState":"Authorized"`,
-  and the log contains either an `Entering state` transition to the known ready
-  TFT frontend state `Home` or `Lobby`, or `Reconnecting to GameId[` when an
-  active game bypasses the frontend. Process creation alone is never readiness.
+  and exits. Supervision hands off as soon as the operation-owned shipping
+  process is running. A bootstrap that exits without producing one gets a 30 s
+  grace period before failure.
+- **Shipping handoff** - the process-responsibility boundary for a successful
+  launch. Detecting the operation-owned `TFTClient-Win64-Shipping.exe` transfers
+  responsibility immediately, before any later timeout or cancellation can
+  terminate it. It is not evidence that authorization succeeded, the frontend
+  is ready, or a game is ready; supervision does not read client logs to decide
+  handoff. Process creation alone is insufficient unless it is the owned
+  shipping process.
 - **Trust stages** - the dependency chain every install must walk: pinned key
   -> authenticated RMAN -> manifest metadata -> validated RBUN -> verified
   chunks -> selected layout -> verified staged generation -> verified active
