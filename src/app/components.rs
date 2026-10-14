@@ -2,7 +2,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
-use egui_taffy::bg::simple::TuiBackground;
 use egui_taffy::{TuiBuilderLogic, taffy, tui};
 use taffy::prelude::{auto, length, percent};
 
@@ -10,7 +9,7 @@ use super::model::{AppModel, ChannelState};
 use crate::channel::{LiveRegion, TftChannel};
 use crate::config::{
     ConfigurationSource, FilePreferencesStore, LauncherPreferences, PreferencesFailure,
-    PreferencesLoad, PreferencesStore, RuntimeConfig, StorageLayout,
+    PreferencesLoad, PreferencesStore, RuntimeConfig, StorageLayout, production_data_directory,
 };
 use crate::error::{FailureCode, LauncherError};
 use crate::operation::{
@@ -30,7 +29,6 @@ const FAINT: Color32 = Color32::from_rgb(119, 121, 114);
 const LINE: Color32 = Color32::from_rgba_unmultiplied_const(255, 255, 255, 28);
 const LIME: Color32 = Color32::from_rgb(215, 245, 109);
 const LIME_INK: Color32 = Color32::from_rgb(24, 32, 11);
-const RUST: Color32 = Color32::from_rgb(231, 123, 82);
 const GREEN: Color32 = Color32::from_rgb(108, 219, 154);
 const DANGER: Color32 = Color32::from_rgb(255, 141, 124);
 
@@ -98,66 +96,12 @@ const TONE_GHOST: ButtonTone = ButtonTone {
     pressed_stroke: Stroke::NONE,
 };
 
-/// Semi-transparent overlay tone for controls painted over hero artwork
-/// (e.g. the progress Cancel pill), mirroring the design's translucent dark
-/// fill with a subtle light border.
-const TONE_OVERLAY: ButtonTone = ButtonTone {
-    fill: Color32::from_rgba_unmultiplied_const(10, 13, 13, 140),
-    hover_fill: Color32::from_rgba_unmultiplied_const(20, 25, 25, 165),
-    pressed_fill: Color32::from_rgba_unmultiplied_const(7, 10, 10, 180),
-    stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgba_unmultiplied_const(255, 255, 255, 46),
-    },
-    hover_stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgba_unmultiplied_const(255, 255, 255, 70),
-    },
-    pressed_stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgba_unmultiplied_const(255, 255, 255, 46),
-    },
-};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OnboardingStep {
-    Storage,
-    SignInChoice,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DraftValidation {
     Missing,
     Validating,
     Valid(StorageLayout),
     Invalid(PreferencesFailure),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OnboardingDraft {
-    pub step: OnboardingStep,
-    pub selected_root: Option<PathBuf>,
-    pub validation: DraftValidation,
-    generation: u64,
-    probing_region: bool,
-    live_region: Option<LiveRegion>,
-    finishing: bool,
-    error: Option<String>,
-}
-
-impl Default for OnboardingDraft {
-    fn default() -> Self {
-        Self {
-            step: OnboardingStep::Storage,
-            selected_root: None,
-            validation: DraftValidation::Missing,
-            generation: 0,
-            probing_region: false,
-            live_region: None,
-            finishing: false,
-            error: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -168,7 +112,6 @@ pub enum BootstrapFailure {
 
 pub enum BootstrapState {
     Loading,
-    Onboarding(OnboardingDraft),
     Ready(AppRuntime),
     InvalidPreferences(BootstrapFailure),
     ExplicitConfigurationError(LauncherError),
@@ -205,41 +148,89 @@ impl AppRuntime {
     }
 }
 
+/// Why an install-location choice was opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PickerTarget {
-    Onboarding,
-    Settings,
-    /// First-install location prompt: Install & play asks for the install
-    /// location before starting, instead of silently using the stored root.
+enum InstallIntent {
+    /// Choose a folder, relocate the runtime, and start installing.
     Install,
+    /// Choose a folder and only relocate the runtime (Welcome / Settings).
+    Relocate,
+    /// Choose a different folder for a region-bound Live install.
+    ChangeRegion {
+        account: LiveRegion,
+        installed: LiveRegion,
+    },
+}
+
+/// Pending in-app install-location choice. The native folder picker fills the
+/// path, `StorageLayout` validates it, and `Use this folder` commits it.
+struct InstallLocation {
+    open: bool,
+    intent: InstallIntent,
+    selected_root: Option<PathBuf>,
+    validation: DraftValidation,
+    generation: u64,
+    applying: bool,
+    error: Option<String>,
+}
+
+impl Default for InstallLocation {
+    fn default() -> Self {
+        Self {
+            open: false,
+            intent: InstallIntent::Relocate,
+            selected_root: None,
+            validation: DraftValidation::Missing,
+            generation: 0,
+            applying: false,
+            error: None,
+        }
+    }
+}
+
+impl InstallLocation {
+    fn is_busy(&self) -> bool {
+        self.applying || matches!(self.validation, DraftValidation::Validating)
+    }
+}
+
+/// A detected account region that does not match the configured Live region.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RegionNotice {
+    account: LiveRegion,
+    installed: LiveRegion,
+}
+
+/// Automatic Riot-region resolution for the signed-in account, plus the value
+/// shown in the account menu.
+#[derive(Default)]
+struct RegionState {
+    generation: u64,
+    probing: bool,
+    attempted_account: Option<String>,
+    region_account: Option<String>,
+    region: Option<LiveRegion>,
 }
 
 enum AsyncEvent {
     Bootstrapped(BootstrapResult),
     Picked {
-        target: PickerTarget,
         generation: u64,
         path: PathBuf,
     },
     Validated {
-        target: PickerTarget,
         generation: u64,
         result: Result<StorageLayout, PreferencesFailure>,
     },
-    OnboardingFinished {
-        result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
-    },
-    OnboardingRegionProbed {
-        generation: u64,
-        result: Result<LiveRegion, BootstrapFailure>,
-    },
-    SettingsPrepared {
-        generation: u64,
-        result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
-    },
     InstallPrepared {
         generation: u64,
+        intent: InstallIntent,
         result: Result<(RuntimeConfig, OperationService), BootstrapFailure>,
+    },
+    AccountRegionProbed {
+        generation: u64,
+        account_id: String,
+        result: Result<LiveRegion, BootstrapFailure>,
     },
     ChannelRegionProbed {
         generation: u64,
@@ -252,36 +243,9 @@ enum AsyncEvent {
 }
 
 enum BootstrapResult {
-    Onboarding,
     Ready(RuntimeConfig, OperationService),
     Invalid(BootstrapFailure),
     ExplicitError(LauncherError),
-}
-
-#[derive(Default)]
-struct SettingsChange {
-    selected_root: Option<PathBuf>,
-    validation: Option<DraftValidation>,
-    generation: u64,
-    applying: bool,
-    error: Option<String>,
-}
-
-/// Pending first-install location choice. Install & play opens the native
-/// folder picker; the picked path is validated and, once valid, the runtime
-/// is relocated to it and the install starts automatically.
-#[derive(Default)]
-struct InstallPrompt {
-    selected_root: Option<PathBuf>,
-    validation: Option<DraftValidation>,
-    generation: u64,
-    applying: bool,
-}
-
-impl InstallPrompt {
-    fn is_busy(&self) -> bool {
-        self.applying || matches!(self.validation, Some(DraftValidation::Validating))
-    }
 }
 
 pub struct App {
@@ -289,14 +253,14 @@ pub struct App {
     events: mpsc::SyncSender<AsyncEvent>,
     event_receiver: mpsc::Receiver<AsyncEvent>,
     settings_open: bool,
-    settings_change: SettingsChange,
-    install_prompt: InstallPrompt,
+    install_location: InstallLocation,
     hero_art: egui::TextureHandle,
     channel_generation: u64,
     channel_switching: bool,
-    live_region_confirmed: bool,
-    pending_live_region: Option<LiveRegion>,
+    pending_region_notice: Option<RegionNotice>,
     channel_error: Option<String>,
+    details_open: bool,
+    region: RegionState,
     window_title: Option<String>,
 }
 
@@ -313,14 +277,14 @@ impl App {
             events,
             event_receiver,
             settings_open: false,
-            settings_change: SettingsChange::default(),
-            install_prompt: InstallPrompt::default(),
+            install_location: InstallLocation::default(),
             hero_art,
             channel_generation: 0,
             channel_switching: false,
-            live_region_confirmed: false,
-            pending_live_region: None,
+            pending_region_notice: None,
             channel_error: None,
+            details_open: false,
+            region: RegionState::default(),
             window_title: None,
         }
     }
@@ -345,9 +309,6 @@ impl App {
             match event {
                 AsyncEvent::Bootstrapped(result) => {
                     self.bootstrap = match result {
-                        BootstrapResult::Onboarding => {
-                            BootstrapState::Onboarding(OnboardingDraft::default())
-                        }
                         BootstrapResult::Ready(config, operation) => {
                             let runtime = AppRuntime::new(config, operation, ctx);
                             let _ = runtime.operation.request(OperationRequest::Inspect);
@@ -361,105 +322,70 @@ impl App {
                         }
                     };
                 }
-                AsyncEvent::Picked {
-                    target,
-                    generation,
-                    path,
-                } => {
-                    if self.generation(target) != Some(generation) {
+                AsyncEvent::Picked { generation, path } => {
+                    if self.install_location.generation != generation {
                         continue;
                     }
-                    self.set_selection(target, path.clone());
-                    spawn_validation(self.events.clone(), ctx.clone(), target, generation, path);
+                    self.install_location.selected_root = Some(path.clone());
+                    self.install_location.validation = DraftValidation::Validating;
+                    self.install_location.error = None;
+                    spawn_validation(self.events.clone(), ctx.clone(), generation, path);
                 }
-                AsyncEvent::Validated {
-                    target,
+                AsyncEvent::Validated { generation, result } => {
+                    if self.install_location.generation != generation {
+                        continue;
+                    }
+                    self.install_location.validation = match result {
+                        Ok(layout) => DraftValidation::Valid(layout),
+                        Err(failure) => DraftValidation::Invalid(failure),
+                    };
+                }
+                AsyncEvent::InstallPrepared {
                     generation,
+                    intent,
                     result,
                 } => {
-                    if self.generation(target) == Some(generation) {
-                        self.set_validation(target, result);
-                    }
-                    if target == PickerTarget::Install {
-                        let config = match &self.bootstrap {
-                            BootstrapState::Ready(runtime) => Some(runtime.config.clone()),
-                            _ => None,
-                        };
-                        if let Some(config) = config {
-                            self.apply_install_location(&config, ctx);
-                        }
-                    }
-                }
-                AsyncEvent::OnboardingFinished { result } => match result {
-                    Ok((config, operation)) => {
-                        self.live_region_confirmed =
-                            config.preferences.channel() == TftChannel::Live;
-                        let runtime = AppRuntime::new(config, operation, ctx);
-                        let _ = runtime.operation.request(OperationRequest::Inspect);
-                        self.bootstrap = BootstrapState::Ready(runtime);
-                    }
-                    Err(failure) => {
-                        if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
-                            draft.finishing = false;
-                            draft.error = Some(bootstrap_failure_text(&failure));
-                        }
-                    }
-                },
-                AsyncEvent::OnboardingRegionProbed { generation, result } => {
-                    if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
-                        if draft.generation != generation || !draft.probing_region {
-                            continue;
-                        }
-                        draft.probing_region = false;
-                        match result {
-                            Ok(region) => {
-                                draft.live_region = Some(region);
-                                draft.error = None;
-                            }
-                            Err(failure) => {
-                                draft.error = Some(bootstrap_failure_text(&failure));
-                            }
-                        }
-                    }
-                }
-                AsyncEvent::SettingsPrepared { generation, result } => {
-                    if self.settings_change.generation != generation {
+                    if self.install_location.generation != generation {
                         continue;
                     }
-                    self.settings_change.applying = false;
+                    self.install_location.applying = false;
                     match result {
                         Ok((config, operation)) => {
-                            self.live_region_confirmed = false;
+                            let request = match intent {
+                                InstallIntent::Install => OperationRequest::Run,
+                                InstallIntent::Relocate | InstallIntent::ChangeRegion { .. } => {
+                                    OperationRequest::Inspect
+                                }
+                            };
+                            if let InstallIntent::ChangeRegion { account, .. } = intent {
+                                self.region.region = Some(account);
+                                self.region.region_account = self.region.attempted_account.clone();
+                            }
                             let runtime = AppRuntime::new(config, operation, ctx);
-                            let _ = runtime.operation.request(OperationRequest::Inspect);
+                            let _ = runtime.operation.request(request);
                             self.bootstrap = BootstrapState::Ready(runtime);
-                            self.settings_change = SettingsChange::default();
+                            self.install_location = InstallLocation::default();
+                            self.pending_region_notice = None;
                         }
                         Err(failure) => {
-                            self.settings_change.error = Some(bootstrap_failure_text(&failure));
+                            self.install_location.error = Some(bootstrap_failure_text(&failure));
                         }
                     }
                 }
-                AsyncEvent::InstallPrepared { generation, result } => {
-                    if self.install_prompt.generation != generation {
+                AsyncEvent::AccountRegionProbed {
+                    generation,
+                    account_id,
+                    result,
+                } => {
+                    if self.region.generation != generation {
                         continue;
                     }
-                    self.install_prompt.applying = false;
-                    match result {
-                        Ok((config, operation)) => {
-                            self.live_region_confirmed = false;
-                            let runtime = AppRuntime::new(config, operation, ctx);
-                            let _ = runtime.operation.request(OperationRequest::Run);
-                            self.bootstrap = BootstrapState::Ready(runtime);
-                        }
-                        Err(_) => {
-                            // Relocation failed; stay idle so the user can retry.
-                            // (Deliberately silent: there is no install dialog to
-                            // surface inline errors in, and the picker can simply
-                            // be reopened.)
-                        }
+                    self.region.probing = false;
+                    if let Ok(region) = result {
+                        self.region.region = Some(region);
+                        self.region.region_account = Some(account_id);
+                        self.apply_resolved_region(region, ctx, false);
                     }
-                    self.install_prompt = InstallPrompt::default();
                 }
                 AsyncEvent::ChannelRegionProbed { generation, result } => {
                     if self.channel_generation != generation {
@@ -469,7 +395,9 @@ impl App {
                     match result {
                         Ok(region) => {
                             self.channel_error = None;
-                            self.confirm_live_region(region, ctx);
+                            self.region.region = Some(region);
+                            self.region.region_account = self.region.attempted_account.clone();
+                            self.apply_resolved_region(region, ctx, true);
                         }
                         Err(failure) => {
                             self.channel_error = Some(bootstrap_failure_text(&failure));
@@ -483,8 +411,12 @@ impl App {
                     self.channel_switching = false;
                     match result {
                         Ok((config, operation)) => {
-                            self.live_region_confirmed =
-                                config.preferences.channel() == TftChannel::Live;
+                            if config.preferences.channel() == TftChannel::Live
+                                && let Some(region) = config.preferences.live_region()
+                            {
+                                self.region.region = Some(region);
+                                self.region.region_account = self.region.attempted_account.clone();
+                            }
                             let runtime = AppRuntime::new(config, operation, ctx);
                             let _ = runtime.operation.request(OperationRequest::Inspect);
                             self.bootstrap = BootstrapState::Ready(runtime);
@@ -499,225 +431,166 @@ impl App {
         }
     }
 
-    fn generation(&self, target: PickerTarget) -> Option<u64> {
-        match target {
-            PickerTarget::Onboarding => match &self.bootstrap {
-                BootstrapState::Onboarding(draft) => Some(draft.generation),
-                _ => None,
-            },
-            PickerTarget::Settings => Some(self.settings_change.generation),
-            PickerTarget::Install => Some(self.install_prompt.generation),
-        }
+    fn reset_region(&mut self) {
+        let generation = self.region.generation.wrapping_add(1);
+        self.region = RegionState {
+            generation,
+            ..RegionState::default()
+        };
     }
 
-    fn set_selection(&mut self, target: PickerTarget, path: PathBuf) {
-        match target {
-            PickerTarget::Onboarding => {
-                if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
-                    draft.selected_root = Some(path);
-                    draft.validation = DraftValidation::Validating;
-                    draft.live_region = None;
-                    draft.error = None;
-                }
-            }
-            PickerTarget::Settings => {
-                self.settings_change.selected_root = Some(path);
-                self.settings_change.validation = Some(DraftValidation::Validating);
-                self.settings_change.error = None;
-            }
-            PickerTarget::Install => {
-                self.install_prompt.selected_root = Some(path);
-                self.install_prompt.validation = Some(DraftValidation::Validating);
-            }
+    /// Resolve the Riot account's Live region after sign-in (or at startup when
+    /// an account presentation record already exists) and surface it later in
+    /// the account menu. This never forces the Live route.
+    fn maybe_resolve_region(&mut self, account_id: Option<&str>, ctx: &egui::Context) {
+        let Some(account_id) = account_id else {
+            return;
+        };
+        if self.region.probing
+            || self.region.attempted_account.as_deref() == Some(account_id)
+            || self.region.region_account.as_deref() == Some(account_id)
+        {
+            return;
         }
+        let BootstrapState::Ready(runtime) = &self.bootstrap else {
+            return;
+        };
+        self.region.generation = self.region.generation.wrapping_add(1);
+        self.region.probing = true;
+        self.region.attempted_account = Some(account_id.to_owned());
+        if self.region.region_account.as_deref() != Some(account_id) {
+            self.region.region = None;
+        }
+        let generation = self.region.generation;
+        let account_id = account_id.to_owned();
+        let config = runtime.config.clone();
+        let sender = self.events.clone();
+        let repaint = ctx.clone();
+        std::thread::Builder::new()
+            .name("spatula-account-region".to_owned())
+            .spawn(move || {
+                let result = probe_account_region(&config)
+                    .and_then(|observation| live_region_from_observation(&observation))
+                    .map_err(BootstrapFailure::Runtime);
+                let _ = sender.send(AsyncEvent::AccountRegionProbed {
+                    generation,
+                    account_id,
+                    result,
+                });
+                repaint.request_repaint();
+            })
+            .expect("account region probe thread should start");
     }
 
-    fn set_validation(
+    /// Act on a freshly resolved account region. A region-bound Live install
+    /// for a different region is never reassigned silently; the change-location
+    /// branch is surfaced instead.
+    fn apply_resolved_region(
         &mut self,
-        target: PickerTarget,
-        result: Result<StorageLayout, PreferencesFailure>,
+        region: LiveRegion,
+        ctx: &egui::Context,
+        prepare_live: bool,
     ) {
-        let validation = match result {
-            Ok(layout) => DraftValidation::Valid(layout),
-            Err(failure) => DraftValidation::Invalid(failure),
+        let BootstrapState::Ready(runtime) = &self.bootstrap else {
+            return;
         };
-        match target {
-            PickerTarget::Onboarding => {
-                if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
-                    draft.validation = validation;
-                }
-            }
-            PickerTarget::Settings => self.settings_change.validation = Some(validation),
-            PickerTarget::Install => self.install_prompt.validation = Some(validation),
+        let live_selected =
+            prepare_live || runtime.config.preferences.channel() == TftChannel::Live;
+        if !live_selected {
+            return;
+        }
+        let installed = runtime.config.preferences.live_region();
+        if let Some(installed) = installed
+            && installed != region
+        {
+            self.pending_region_notice = Some(RegionNotice {
+                account: region,
+                installed,
+            });
+            return;
+        }
+        if prepare_live {
+            self.confirm_live_region(region, ctx);
         }
     }
 
-    fn open_picker(&mut self, target: PickerTarget, ctx: &egui::Context) {
-        let generation = match target {
-            PickerTarget::Onboarding => match &mut self.bootstrap {
-                BootstrapState::Onboarding(draft) => {
-                    draft.generation += 1;
-                    draft.generation
-                }
-                _ => return,
-            },
-            PickerTarget::Settings => {
-                self.settings_change.generation += 1;
-                self.settings_change.generation
-            }
-            PickerTarget::Install => {
-                self.install_prompt.generation += 1;
-                self.install_prompt.generation
-            }
+    fn open_install_location(&mut self, intent: InstallIntent) {
+        let BootstrapState::Ready(runtime) = &self.bootstrap else {
+            return;
         };
+        if runtime.config.source == ConfigurationSource::Environment || runtime.operation.is_busy()
+        {
+            return;
+        }
+        self.settings_open = false;
+        self.install_location = InstallLocation {
+            open: true,
+            intent,
+            selected_root: Some(runtime.config.storage.data_root().to_path_buf()),
+            validation: DraftValidation::Valid(runtime.config.storage.clone()),
+            generation: 0,
+            applying: false,
+            error: None,
+        };
+    }
+
+    fn open_install_picker(&mut self, ctx: &egui::Context) {
+        if !self.install_location.open || self.install_location.applying {
+            return;
+        }
+        self.install_location.generation += 1;
+        let generation = self.install_location.generation;
+        let seed = self.install_location.selected_root.clone();
         let sender = self.events.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("spatula-directory-picker".to_owned())
             .spawn(move || {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    let _ = sender.send(AsyncEvent::Picked {
-                        target,
-                        generation,
-                        path,
-                    });
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(seed) = seed {
+                    dialog = dialog.set_directory(seed);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    let _ = sender.send(AsyncEvent::Picked { generation, path });
                     repaint.request_repaint();
                 }
             })
             .expect("directory picker thread should start");
     }
 
-    fn finish_onboarding(&mut self, ctx: &egui::Context, channel: TftChannel) {
-        let selection = match &mut self.bootstrap {
-            BootstrapState::Onboarding(draft)
-                if matches!(draft.validation, DraftValidation::Valid(_)) && !draft.finishing =>
-            {
-                if channel == TftChannel::Live && draft.live_region.is_none() {
-                    return;
-                }
-                draft.finishing = true;
-                draft.error = None;
-                draft
-                    .selected_root
-                    .clone()
-                    .map(|root| (root, draft.live_region))
-            }
-            _ => None,
-        };
-        let Some((root, live_region)) = selection else {
-            return;
-        };
-        let sender = self.events.clone();
-        let repaint = ctx.clone();
-        std::thread::Builder::new()
-            .name("spatula-onboarding-finish".to_owned())
-            .spawn(move || {
-                let result = prepare_persisted_runtime(root, "en_US", channel, live_region);
-                let _ = sender.send(AsyncEvent::OnboardingFinished { result });
-                repaint.request_repaint();
-            })
-            .expect("onboarding finish thread should start");
-    }
-
-    fn probe_onboarding_region(&mut self, ctx: &egui::Context) {
-        let root = match &mut self.bootstrap {
-            BootstrapState::Onboarding(draft)
-                if matches!(draft.validation, DraftValidation::Valid(_))
-                    && !draft.probing_region
-                    && !draft.finishing =>
-            {
-                draft.probing_region = true;
-                draft.error = None;
-                draft
-                    .selected_root
-                    .clone()
-                    .map(|root| (root, draft.generation))
-            }
-            _ => None,
-        };
-        let Some((root, generation)) = root else {
-            return;
-        };
-        let sender = self.events.clone();
-        let repaint = ctx.clone();
-        std::thread::Builder::new()
-            .name("spatula-onboarding-region".to_owned())
-            .spawn(move || {
-                let result = probe_region_for_preferences(
-                    LauncherPreferences::new(root, "en_US").map_err(BootstrapFailure::Preferences),
-                );
-                let _ = sender.send(AsyncEvent::OnboardingRegionProbed { generation, result });
-                repaint.request_repaint();
-            })
-            .expect("onboarding region thread should start");
-    }
-
-    fn apply_settings(&mut self, config: &RuntimeConfig, ctx: &egui::Context) {
-        if self.settings_change.applying
-            || self.install_prompt.applying
+    fn apply_install_location(&mut self, ctx: &egui::Context) {
+        if self.install_location.applying
             || self.channel_switching
-            || self.pending_live_region.is_some()
+            || self.pending_region_notice.is_some()
             || matches!(&self.bootstrap, BootstrapState::Ready(runtime) if runtime.operation.is_busy())
         {
             return;
         }
-        let Some(root) = self.settings_change.selected_root.clone() else {
+        let Some(root) = self.install_location.selected_root.clone() else {
             return;
         };
-        if !matches!(
-            self.settings_change.validation,
-            Some(DraftValidation::Valid(_))
-        ) {
+        if !matches!(self.install_location.validation, DraftValidation::Valid(_)) {
             return;
         }
-        self.settings_change.applying = true;
-        self.settings_change.error = None;
-        let preferences = config.preferences.clone();
-        let generation = self.settings_change.generation;
-        let sender = self.events.clone();
-        let repaint = ctx.clone();
-        std::thread::Builder::new()
-            .name("spatula-settings-prepare".to_owned())
-            .spawn(move || {
-                let result = prepare_relocated_runtime(root, &preferences);
-                let _ = sender.send(AsyncEvent::SettingsPrepared { generation, result });
-                repaint.request_repaint();
-            })
-            .expect("settings preparation thread should start");
-    }
-
-    /// Relocate the runtime to a freshly picked first-install location, then
-    /// report back via [`AsyncEvent::InstallPrepared`] so the install can
-    /// start automatically. Mirrors [`App::apply_settings`] but commits
-    /// without opening the settings dialog.
-    fn apply_install_location(&mut self, config: &RuntimeConfig, ctx: &egui::Context) {
-        if self.install_prompt.applying
-            || self.channel_switching
-            || self.settings_change.applying
-            || self.pending_live_region.is_some()
-            || matches!(&self.bootstrap, BootstrapState::Ready(runtime) if runtime.operation.is_busy())
-        {
-            return;
-        }
-        let Some(root) = self.install_prompt.selected_root.clone() else {
+        let BootstrapState::Ready(runtime) = &self.bootstrap else {
             return;
         };
-        if !matches!(
-            self.install_prompt.validation,
-            Some(DraftValidation::Valid(_))
-        ) {
-            return;
-        }
-        self.install_prompt.applying = true;
-        let preferences = config.preferences.clone();
-        let generation = self.install_prompt.generation;
+        self.install_location.applying = true;
+        self.install_location.error = None;
+        let preferences = runtime.config.preferences.clone();
+        let generation = self.install_location.generation;
+        let intent = self.install_location.intent;
         let sender = self.events.clone();
         let repaint = ctx.clone();
         std::thread::Builder::new()
             .name("spatula-install-prepare".to_owned())
             .spawn(move || {
-                let result = prepare_relocated_runtime(root, &preferences);
-                let _ = sender.send(AsyncEvent::InstallPrepared { generation, result });
+                let result = prepare_relocated_runtime(root, &preferences, intent);
+                let _ = sender.send(AsyncEvent::InstallPrepared {
+                    generation,
+                    intent,
+                    result,
+                });
                 repaint.request_repaint();
             })
             .expect("install preparation thread should start");
@@ -728,13 +601,10 @@ impl App {
             return;
         };
         if self.channel_switching
-            || self.settings_change.applying
-            || self.install_prompt.applying
-            || self.pending_live_region.is_some()
-            || self.settings_open
+            || self.install_location.applying
+            || self.pending_region_notice.is_some()
             || runtime.operation.is_busy()
-            || (runtime.config.preferences.channel() == channel
-                && !(channel == TftChannel::Live && !self.live_region_confirmed))
+            || runtime.config.preferences.channel() == channel
         {
             return;
         }
@@ -762,18 +632,16 @@ impl App {
             .expect("channel selection thread should start");
     }
 
+    /// Commit a region-bound Live selection after the region was confirmed
+    /// against the account.
     fn confirm_live_region(&mut self, region: LiveRegion, ctx: &egui::Context) {
         let BootstrapState::Ready(runtime) = &self.bootstrap else {
             return;
         };
-        if self.channel_switching
-            || self.settings_change.applying
-            || self.install_prompt.applying
-            || runtime.operation.is_busy()
-        {
+        if runtime.operation.is_busy() {
             return;
         }
-        self.pending_live_region = None;
+        self.pending_region_notice = None;
         self.channel_generation += 1;
         self.channel_switching = true;
         self.channel_error = None;
@@ -798,28 +666,37 @@ impl eframe::App for App {
             options.max_passes = std::num::NonZeroUsize::new(3).expect("three is non-zero");
         });
         self.drain_events(ui.ctx());
-        let (account, signed_in, account_region) = match &self.bootstrap {
+
+        let (account, account_id, signed_in, account_region) = match &self.bootstrap {
             BootstrapState::Ready(runtime) => {
                 let identity = runtime
                     .snapshot
                     .lock()
                     .ok()
                     .and_then(|snapshot| snapshot.account.clone());
-                let region = identity.as_ref().and_then(|_| {
-                    (runtime.config.preferences.channel() == TftChannel::Live)
-                        .then(|| runtime.config.preferences.release_track().routing_id().to_owned())
-                });
                 (
-                    identity
-                        .as_ref()
-                        .map_or_else(|| account_state(&runtime.snapshot), |value| value.display_name()),
+                    identity.as_ref().map_or_else(
+                        || account_state(&runtime.snapshot),
+                        |value| value.display_name(),
+                    ),
+                    identity.as_ref().map(|value| value.account_id.clone()),
                     identity.is_some(),
-                    region,
+                    self.region
+                        .region
+                        .or_else(|| runtime.config.preferences.live_region()),
                 )
             }
-            _ => ("Sign in to continue".to_owned(), false, None),
+            _ => ("Sign in to continue".to_owned(), None, false, None),
         };
         self.update_window_title(ui.ctx(), &account);
+        self.maybe_resolve_region(account_id.as_deref(), ui.ctx());
+
+        let mut action = UiAction::None;
+        let ready = matches!(self.bootstrap, BootstrapState::Ready(_))
+            && signed_in
+            && !self.channel_switching
+            && self.pending_region_notice.is_none()
+            && !self.install_location.is_busy();
         egui::Panel::top("launcher-topbar")
             .exact_size(68.0)
             .frame(
@@ -836,72 +713,84 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 topbar(
                     ui,
+                    &mut action,
                     &mut self.settings_open,
                     &account,
-                    account_region.as_deref(),
-                    matches!(self.bootstrap, BootstrapState::Ready(_))
-                        && signed_in
-                        && !self.channel_switching
-                        && !self.settings_change.applying
-                        && self.pending_live_region.is_none(),
-                )
+                    account_region.map(|region| region.routing_id()),
+                    ready,
+                );
             });
 
-        let mut action = UiAction::None;
-        let content_margin = if matches!(self.bootstrap, BootstrapState::Onboarding(_)) {
-            egui::Margin::ZERO
-        } else {
-            egui::Margin::same(22)
-        };
+        let mut details_open = self.details_open;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BACKGROUND)
-                    .inner_margin(content_margin),
+                    .inner_margin(egui::Margin::same(22)),
             )
             .show(ui, |ui| {
-                action = match &mut self.bootstrap {
-                    BootstrapState::Loading => message_screen(ui, "Preparing Spatula", "Loading launcher preferences and services..."),
-                    BootstrapState::Onboarding(draft) => onboarding_screen(ui, draft),
+                let panel_action = match &mut self.bootstrap {
+                    BootstrapState::Loading => message_screen(
+                        ui,
+                        "Preparing Spatula",
+                        "Loading launcher preferences and services...",
+                    ),
                     BootstrapState::Ready(runtime) => {
-                        let snapshot = runtime.snapshot.lock().map(|value| value.clone()).unwrap_or_else(|_| OperationSnapshot::idle());
-                        let model = AppModel::from_snapshot_for(snapshot, runtime.config.preferences.release_track());
+                        let snapshot = runtime
+                            .snapshot
+                            .lock()
+                            .map(|value| value.clone())
+                            .unwrap_or_else(|_| OperationSnapshot::idle());
+                        let model = AppModel::from_snapshot_for(
+                            snapshot,
+                            runtime.config.preferences.release_track(),
+                        );
+                        if !model.operation.is_active() {
+                            details_open = false;
+                        }
                         if model.operation.account.is_none() {
-                            signed_out_screen(ui, &model, &runtime.operation, &self.hero_art)
-                        } else {
-                            let route_needed = (runtime.config.preferences.channel()
-                                != TftChannel::Live
-                                || !self.live_region_confirmed)
-                                && !self.channel_switching
-                                && !self.settings_change.applying
-                                && !self.install_prompt.is_busy()
-                                && !runtime.operation.is_busy()
-                                && !model.operation.is_active()
-                                && self.channel_error.is_none();
-                            let panel_action = launcher_panel(
+                            signed_out_screen(
                                 ui,
                                 &model,
                                 &runtime.operation,
                                 &self.hero_art,
-                                ChannelUiState {
-                                    transitioning: self.channel_switching
-                                        || self.settings_change.applying
-                                        || self.install_prompt.is_busy(),
-                                    live_region_confirmed: self.live_region_confirmed,
-                                    error: self.channel_error.as_deref(),
-                                },
-                            );
-                            if route_needed && matches!(panel_action, UiAction::None) {
-                                UiAction::SelectChannel(TftChannel::Live)
-                            } else {
-                                panel_action
-                            }
+                                runtime.config.storage.data_root(),
+                                runtime.config.source != ConfigurationSource::Environment
+                                    && !runtime.operation.is_busy(),
+                            )
+                        } else {
+                            launcher_panel(
+                                ui,
+                                &model,
+                                &runtime.operation,
+                                &self.hero_art,
+                                self.channel_switching,
+                                self.channel_error.as_deref(),
+                                &mut details_open,
+                            )
                         }
                     }
-                    BootstrapState::InvalidPreferences(failure) => message_screen(ui, "Preferences need attention", &format!("{} Delete or repair the preferences file, then restart Spatula.", bootstrap_failure_text(failure))),
-                    BootstrapState::ExplicitConfigurationError(failure) => message_screen(ui, "Environment configuration is invalid", &format!("{failure} Check SPATULA_CONFIGURATION_SOURCE and its configured paths, then restart Spatula.")),
+                    BootstrapState::InvalidPreferences(failure) => message_screen(
+                        ui,
+                        "Preferences need attention",
+                        &format!(
+                            "{} Delete or repair the preferences file, then restart Spatula.",
+                            bootstrap_failure_text(failure)
+                        ),
+                    ),
+                    BootstrapState::ExplicitConfigurationError(failure) => message_screen(
+                        ui,
+                        "Environment configuration is invalid",
+                        &format!(
+                            "{failure} Check SPATULA_CONFIGURATION_SOURCE and its configured paths, then restart Spatula."
+                        ),
+                    ),
                 };
+                if !matches!(panel_action, UiAction::None) {
+                    action = panel_action;
+                }
             });
+        self.details_open = details_open;
 
         if self.settings_open {
             if let BootstrapState::Ready(runtime) = &self.bootstrap {
@@ -917,7 +806,6 @@ impl eframe::App for App {
                 let dialog_action = settings_dialog(
                     ui.ctx(),
                     &mut self.settings_open,
-                    &mut self.settings_change,
                     &runtime.config,
                     &model,
                     &runtime.operation,
@@ -930,36 +818,38 @@ impl eframe::App for App {
             }
         }
 
-        if let Some(region) = self.pending_live_region {
-            match live_region_confirmation_dialog(ui.ctx(), region) {
-                RegionConfirmation::Pending => {}
-                RegionConfirmation::Cancel => self.pending_live_region = None,
-                RegionConfirmation::UseLive => {
-                    action = UiAction::ConfirmLiveRegion(region);
+        if self.install_location.open {
+            match install_location_dialog(ui.ctx(), &self.install_location) {
+                InstallLocationAction::None => {}
+                InstallLocationAction::Browse => self.open_install_picker(ui.ctx()),
+                InstallLocationAction::Cancel => {
+                    self.install_location = InstallLocation::default();
+                }
+                InstallLocationAction::Apply => self.apply_install_location(ui.ctx()),
+            }
+        }
+
+        if let Some(notice) = self.pending_region_notice {
+            match region_change_dialog(ui.ctx(), notice) {
+                RegionChange::Pending => {}
+                RegionChange::Cancel => self.pending_region_notice = None,
+                RegionChange::ChangeLocation => {
+                    self.pending_region_notice = None;
+                    self.open_install_location(InstallIntent::ChangeRegion {
+                        account: notice.account,
+                        installed: notice.installed,
+                    });
                 }
             }
         }
 
         match action {
             UiAction::None => {}
-            UiAction::Pick(target) => self.open_picker(target, ui.ctx()),
-            UiAction::StorageContinue => {
-                if let BootstrapState::Onboarding(draft) = &mut self.bootstrap {
-                    draft.step = OnboardingStep::SignInChoice;
-                }
+            UiAction::OpenInstallLocation(intent) => self.open_install_location(intent),
+            UiAction::SelectChannel(channel) => {
+                self.settings_open = false;
+                self.select_channel(channel, ui.ctx());
             }
-            UiAction::StorageBack => {
-                if let BootstrapState::Onboarding(draft) = &mut self.bootstrap
-                    && !draft.probing_region
-                    && !draft.finishing
-                {
-                    draft.step = OnboardingStep::Storage;
-                }
-            }
-            UiAction::ProbeOnboardingRegion => self.probe_onboarding_region(ui.ctx()),
-            UiAction::Finish { channel } => self.finish_onboarding(ui.ctx(), channel),
-            UiAction::SelectChannel(channel) => self.select_channel(channel, ui.ctx()),
-            UiAction::ConfirmLiveRegion(region) => self.confirm_live_region(region, ui.ctx()),
             UiAction::SignIn => {
                 if let BootstrapState::Ready(runtime) = &self.bootstrap {
                     let _ = runtime.operation.request(OperationRequest::SignIn);
@@ -972,13 +862,7 @@ impl eframe::App for App {
                         .request(OperationRequest::ClearSignInData)
                         .is_ok()
                 {
-                    self.live_region_confirmed = false;
-                }
-            }
-            UiAction::ApplySettings => {
-                if let BootstrapState::Ready(runtime) = &self.bootstrap {
-                    let config = runtime.config.clone();
-                    self.apply_settings(&config, ui.ctx());
+                    self.reset_region();
                 }
             }
         }
@@ -992,16 +876,10 @@ impl eframe::App for App {
 #[derive(Clone, Copy)]
 enum UiAction {
     None,
-    Pick(PickerTarget),
-    StorageContinue,
-    StorageBack,
-    ProbeOnboardingRegion,
-    Finish { channel: TftChannel },
+    OpenInstallLocation(InstallIntent),
     SelectChannel(TftChannel),
-    ConfirmLiveRegion(LiveRegion),
     SignIn,
     ClearSignInData,
-    ApplySettings,
 }
 
 fn spawn_bootstrap(sender: mpsc::SyncSender<AsyncEvent>, repaint: egui::Context) {
@@ -1021,7 +899,19 @@ fn spawn_bootstrap(sender: mpsc::SyncSender<AsyncEvent>, repaint: egui::Context)
                         BootstrapResult::Invalid(BootstrapFailure::Preferences(failure))
                     }
                     Ok(store) => match store.load() {
-                        PreferencesLoad::Missing => BootstrapResult::Onboarding,
+                        PreferencesLoad::Missing => {
+                            match production_data_directory()
+                                .map_err(BootstrapFailure::Preferences)
+                                .and_then(|root| {
+                                    LauncherPreferences::new(root, "en_US")
+                                        .map_err(BootstrapFailure::Preferences)
+                                })
+                                .and_then(prepare_and_save_runtime)
+                            {
+                                Ok((config, service)) => BootstrapResult::Ready(config, service),
+                                Err(failure) => BootstrapResult::Invalid(failure),
+                            }
+                        }
                         PreferencesLoad::Invalid(failure) => {
                             BootstrapResult::Invalid(BootstrapFailure::Preferences(failure))
                         }
@@ -1050,7 +940,6 @@ fn spawn_bootstrap(sender: mpsc::SyncSender<AsyncEvent>, repaint: egui::Context)
 fn spawn_validation(
     sender: mpsc::SyncSender<AsyncEvent>,
     repaint: egui::Context,
-    target: PickerTarget,
     generation: u64,
     path: PathBuf,
 ) {
@@ -1058,35 +947,26 @@ fn spawn_validation(
         .name("spatula-storage-validation".to_owned())
         .spawn(move || {
             let result = StorageLayout::new(path);
-            let _ = sender.send(AsyncEvent::Validated {
-                target,
-                generation,
-                result,
-            });
+            let _ = sender.send(AsyncEvent::Validated { generation, result });
             repaint.request_repaint();
         })
         .expect("storage validation thread should start");
 }
 
-fn prepare_persisted_runtime(
-    root: PathBuf,
-    locale: &str,
-    channel: TftChannel,
-    live_region: Option<LiveRegion>,
-) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
-    let preferences = LauncherPreferences::new(root, locale)
-        .and_then(|preferences| preferences.with_selection(channel, live_region))
-        .map_err(BootstrapFailure::Preferences)?;
-    prepare_and_save_runtime(preferences)
-}
-
 fn prepare_relocated_runtime(
     root: PathBuf,
     current: &LauncherPreferences,
+    intent: InstallIntent,
 ) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
     let preferences = current
         .with_data_root(root)
         .map_err(BootstrapFailure::Preferences)?;
+    let preferences = match intent {
+        InstallIntent::ChangeRegion { account, .. } => preferences
+            .with_selection(TftChannel::Live, Some(account))
+            .map_err(BootstrapFailure::Preferences)?,
+        InstallIntent::Install | InstallIntent::Relocate => preferences,
+    };
     prepare_and_save_runtime(preferences)
 }
 
@@ -1123,15 +1003,6 @@ fn prepare_and_save_runtime(
         .save(&preferences)
         .map_err(BootstrapFailure::Preferences)?;
     Ok((config, operation))
-}
-
-fn probe_region_for_preferences(
-    preferences: Result<LauncherPreferences, BootstrapFailure>,
-) -> Result<LiveRegion, BootstrapFailure> {
-    let config =
-        RuntimeConfig::from_preferences(preferences?).map_err(BootstrapFailure::Preferences)?;
-    let observation = probe_account_region(&config).map_err(BootstrapFailure::Runtime)?;
-    live_region_from_observation(&observation).map_err(BootstrapFailure::Runtime)
 }
 
 fn bootstrap_failure_text(failure: &BootstrapFailure) -> String {
@@ -1193,1013 +1064,9 @@ fn message_screen(ui: &mut egui::Ui, title: &str, description: &str) -> UiAction
     UiAction::None
 }
 
-fn onboarding_screen(ui: &mut egui::Ui, draft: &OnboardingDraft) -> UiAction {
-    let mut action = UiAction::None;
-    let available = ui.available_size();
-    let (rect, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-    let aside_width = 340.0_f32
-        .min(rect.width() * 0.4)
-        .min((rect.width() - 260.0).max(0.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        tui(ui, ui.id().with("onboarding-screen"))
-            .reserve_available_space()
-            .style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Row,
-                align_items: Some(taffy::AlignItems::Stretch),
-                size: percent(1.0_f32),
-                ..Default::default()
-            })
-            .show(|tui| {
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: length(aside_width),
-                        height: percent(1.0_f32),
-                    },
-                    flex_shrink: 0.0,
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    let rect = ui.max_rect();
-                    ui.painter()
-                        .rect_filled(rect, 0.0, Color32::from_rgb(20, 22, 22));
-                    ui.painter().line_segment(
-                        [rect.right_top(), rect.right_bottom()],
-                        Stroke::new(1.0, LINE),
-                    );
-                    onboarding_aside(ui, rect, draft.step);
-                });
-                tui.style(taffy::Style {
-                    flex_grow: 1.0,
-                    flex_basis: length(0.0_f32),
-                    min_size: taffy::Size {
-                        width: length(260.0_f32),
-                        height: percent(1.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| onboarding_main(ui, ui.max_rect(), draft, &mut action));
-            });
-    });
-    action
-}
-
-fn onboarding_aside(ui: &mut egui::Ui, rect: egui::Rect, step: OnboardingStep) {
-    let padding = if rect.width() < 340.0 {
-        36.0_f32
-    } else {
-        55.0_f32
-    };
-    let top = if rect.height() < 600.0 {
-        38.0_f32
-    } else {
-        58.0_f32
-    };
-    tui(ui, ui.id().with("onboarding-aside"))
-        .with_allocated_rect(rect)
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Column,
-            justify_content: Some(taffy::JustifyContent::SpaceBetween),
-            align_items: Some(taffy::AlignItems::Stretch),
-            size: percent(1.0_f32),
-            padding: taffy::Rect {
-                top: length(top),
-                right: length(padding),
-                bottom: length(43.0_f32),
-                left: length(padding),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                align_items: Some(taffy::AlignItems::Stretch),
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.style(taffy::Style {
-                    flex_direction: taffy::FlexDirection::Column,
-                    gap: length(19.0_f32),
-                    ..Default::default()
-                })
-                .add(|tui| {
-                    tui.ui(|ui| {
-                        ui.label(
-                            RichText::new("FIRST RUN")
-                                .font(FontId::new(12.0, bold_family()))
-                                .color(LIME),
-                        );
-                    });
-                    tui.ui(|ui| {
-                        ui.label(
-                            RichText::new("Get ready\nfor your\nnext game.")
-                                .font(FontId::new(40.0, serif_family()))
-                                .line_height(Some(38.4))
-                                .color(INK),
-                        );
-                    });
-                    tui.style(taffy::Style {
-                        margin: taffy::Rect {
-                            top: length(24.0_f32),
-                            ..length(0.0_f32)
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "Spatula keeps TFT and\neverything it needs in\none place.",
-                            )
-                            .color(MUTED)
-                            .size(15.0)
-                            .line_height(Some(20.25)),
-                        );
-                    });
-                });
-                tui.style(taffy::Style {
-                    flex_direction: taffy::FlexDirection::Column,
-                    gap: length(6.0_f32),
-                    margin: taffy::Rect {
-                        top: length(if rect.height() < 600.0 {
-                            30.0_f32
-                        } else {
-                            27.0_f32
-                        }),
-                        ..length(0.0_f32)
-                    },
-                    ..Default::default()
-                })
-                .add(|tui| {
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: percent(1.0_f32),
-                            height: length(28.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        setup_step(
-                            ui,
-                            1,
-                            "Choose storage",
-                            step == OnboardingStep::Storage,
-                            step == OnboardingStep::SignInChoice,
-                        );
-                    });
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: percent(1.0_f32),
-                            height: length(28.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        setup_step(
-                            ui,
-                            2,
-                            "Confirm account region",
-                            step == OnboardingStep::SignInChoice,
-                            false,
-                        );
-                    });
-                });
-            });
-            tui.style(taffy::Style {
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: auto(),
-                },
-                ..Default::default()
-            })
-            .ui(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Your Riot password is never seen or stored by Spatula. Sign-in happens in Riot's secure browser window.")
-                            .color(FAINT)
-                            .size(11.0),
-                    )
-                    .wrap(),
-                );
-            });
-        });
-}
-
-fn setup_step(ui: &mut egui::Ui, number: u8, label: &str, current: bool, complete: bool) {
-    tui(ui, ui.id().with(("setup-step", number)))
-        .reserve_available_width()
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Row,
-            align_items: Some(taffy::AlignItems::Center),
-            gap: length(10.0_f32),
-            size: taffy::Size {
-                width: percent(1.0_f32),
-                height: length(28.0_f32),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                size: length(28.0_f32),
-                flex_shrink: 0.0,
-                ..Default::default()
-            })
-            .ui(|ui| {
-                let (circle, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-                if complete {
-                    ui.painter().circle_filled(circle.center(), 13.0, GREEN);
-                    let center = circle.center();
-                    ui.painter().line_segment(
-                        [center + Vec2::new(-5.0, 0.0), center + Vec2::new(-1.0, 4.0)],
-                        Stroke::new(1.8, Color32::from_rgb(17, 32, 23)),
-                    );
-                    ui.painter().line_segment(
-                        [center + Vec2::new(-1.0, 4.0), center + Vec2::new(6.0, -5.0)],
-                        Stroke::new(1.8, Color32::from_rgb(17, 32, 23)),
-                    );
-                } else {
-                    ui.painter().circle_stroke(
-                        circle.center(),
-                        13.0,
-                        Stroke::new(1.0, if current { LIME } else { LINE }),
-                    );
-                    ui.painter().text(
-                        circle.center(),
-                        egui::Align2::CENTER_CENTER,
-                        number,
-                        FontId::new(12.0, egui::FontFamily::Proportional),
-                        if current { LIME } else { FAINT },
-                    );
-                }
-            });
-            tui.style(taffy::Style {
-                flex_grow: 1.0,
-                flex_basis: length(0.0_f32),
-                min_size: taffy::Size {
-                    width: length(0.0_f32),
-                    height: length(28.0_f32),
-                },
-                ..Default::default()
-            })
-            .wrap_mode(egui::TextWrapMode::Extend)
-            .ui(|ui| {
-                ui.label(
-                    RichText::new(label)
-                        .color(if current || complete { INK } else { FAINT })
-                        .size(14.0),
-                );
-            });
-        });
-}
-
-fn onboarding_main(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    draft: &OnboardingDraft,
-    action: &mut UiAction,
-) {
-    let padding = if rect.width() >= 760.0 {
-        84.0_f32
-    } else {
-        42.0_f32
-    };
-    tui(ui, ui.id().with("onboarding-content"))
-        .with_allocated_rect(rect)
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Column,
-            justify_content: Some(taffy::JustifyContent::Center),
-            align_items: Some(taffy::AlignItems::Stretch),
-            size: percent(1.0_f32),
-            padding: taffy::Rect {
-                top: length(0.0_f32),
-                right: length(padding),
-                bottom: length(0.0_f32),
-                left: length(padding),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: auto(),
-                },
-                ..Default::default()
-            })
-            .ui(|ui| draw_onboarding_content(ui, draft, action));
-        });
-}
-
-fn draw_onboarding_content(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut UiAction) {
-    match draft.step {
-        OnboardingStep::Storage => onboarding_storage(ui, draft, action),
-        OnboardingStep::SignInChoice => onboarding_sign_in(ui, draft, action),
-    }
-    if let Some(error) = &draft.error {
-        ui.add_space(12.0);
-        ui.label(RichText::new(error).color(DANGER).size(12.0));
-    }
-}
-
-fn onboarding_storage(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut UiAction) {
-    let compact = ui.available_width() < 400.0;
-    let copy_height = if compact { 152.0_f32 } else { 93.0_f32 };
-    let content_height = if compact { 493.0_f32 } else { 434.0_f32 };
-    let validation = match &draft.validation {
-        DraftValidation::Missing => {
-            "About 10 GB of free space is recommended. Choose a folder to continue.".to_owned()
-        }
-        DraftValidation::Validating => "Checking folder safety and write access...".to_owned(),
-        DraftValidation::Invalid(failure) => format!("Cannot use this folder: {failure}."),
-        DraftValidation::Valid(_) => {
-            "Folder is ready. Update space is checked before changes are made.".to_owned()
-        }
-    };
-    let validation_color = match draft.validation {
-        DraftValidation::Invalid(_) => DANGER,
-        DraftValidation::Valid(_) => GREEN,
-        DraftValidation::Validating => LIME,
-        DraftValidation::Missing => FAINT,
-    };
-    tui(ui, ui.id().with("onboarding-storage"))
-        .reserve_available_width()
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Column,
-            align_items: Some(taffy::AlignItems::Stretch),
-            size: taffy::Size {
-                width: percent(1.0_f32),
-                height: length(content_height),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                gap: length(15.0_f32),
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(copy_height),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.ui(|ui| {
-                    onboarding_heading(ui, "Where should Spatula live?");
-                });
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: percent(1.0_f32),
-                        height: auto(),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Choose one folder. We will organize the game, temporary downloads, and compatibility files inside it.")
-                                .color(MUTED)
-                                .size(14.0),
-                        )
-                        .wrap()
-                        .halign(egui::Align::LEFT),
-                    );
-                });
-            });
-            tui.style(taffy::Style {
-                margin: taffy::Rect {
-                    top: length(32.0_f32),
-                    ..length(0.0_f32)
-                },
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(18.0_f32),
-                },
-                ..Default::default()
-            })
-            .ui(|ui| {
-                ui.label(
-                    RichText::new("Storage location")
-                        .font(FontId::new(13.0, bold_family()))
-                        .color(INK),
-                );
-            });
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Row,
-                align_items: Some(taffy::AlignItems::Center),
-                gap: length(10.0_f32),
-                margin: taffy::Rect {
-                    top: length(11.0_f32),
-                    ..length(0.0_f32)
-                },
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(50.0_f32),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.style(taffy::Style {
-                    flex_grow: 1.0,
-                    flex_basis: length(0.0_f32),
-                    min_size: taffy::Size {
-                        width: length(120.0_f32),
-                        height: length(48.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(21, 24, 24))
-                        .stroke(Stroke::new(1.0, LINE))
-                        .corner_radius(12)
-                        .inner_margin(egui::Margin::symmetric(15, 13))
-                        .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new((ui.available_width() - 30.0).max(90.0), 22.0));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(draft.selected_root.as_ref().map_or_else(
-                                        || "No folder selected".to_owned(),
-                                        |path| path.display().to_string(),
-                                    ))
-                                    .color(if draft.selected_root.is_some() { INK } else { FAINT })
-                                    .size(14.0),
-                                )
-                                .truncate(),
-                            );
-                        });
-                });
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: length(112.0_f32),
-                        height: length(50.0_f32),
-                    },
-                    flex_shrink: 0.0,
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    if toned_button(
-                        ui,
-                        &TONE_SECONDARY,
-                        true,
-                        Vec2::new(112.0, 50.0),
-                        egui::Button::new(
-                            RichText::new("Browse...")
-                                .color(INK)
-                                .font(FontId::new(13.0, bold_family())),
-                        )
-                        .corner_radius(11),
-                    )
-                    .clicked()
-                    {
-                        *action = UiAction::Pick(PickerTarget::Onboarding);
-                    }
-                });
-            });
-            tui.style(taffy::Style {
-                margin: taffy::Rect {
-                    top: length(26.0_f32),
-                    ..length(0.0_f32)
-                },
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(78.0_f32),
-                },
-                ..Default::default()
-            })
-            .ui(onboarding_storage_map);
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                justify_content: Some(taffy::JustifyContent::SpaceBetween),
-                align_items: Some(taffy::AlignItems::Stretch),
-                margin: taffy::Rect {
-                    top: length(18.0_f32),
-                    ..length(0.0_f32)
-                },
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(108.0_f32),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: percent(1.0_f32),
-                        height: auto(),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(validation).color(validation_color).size(11.0),
-                        )
-                        .wrap()
-                        .halign(egui::Align::LEFT),
-                    );
-                });
-                tui.style(taffy::Style {
-                    align_self: Some(taffy::AlignItems::End),
-                    size: taffy::Size {
-                        width: length(118.0_f32),
-                        height: length(50.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    if toned_button(
-                        ui,
-                        &TONE_PRIMARY,
-                        matches!(draft.validation, DraftValidation::Valid(_)),
-                        Vec2::new(118.0, 50.0),
-                        primary_button("Continue", 118.0),
-                    )
-                    .clicked()
-                    {
-                        *action = UiAction::StorageContinue;
-                    }
-                });
-            });
-        });
-}
-
-fn onboarding_storage_map(ui: &mut egui::Ui) {
-    let width = ui.available_width();
-    let rect = ui.allocate_space(Vec2::new(width, 78.0)).1;
-    ui.painter()
-        .rect_filled(rect, 12.0, Color32::from_rgb(23, 26, 26));
-    ui.painter()
-        .rect_stroke(rect, 12.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-    let item_width = rect.width() / 3.0;
-    for (index, (label, path)) in [
-        ("Game installs", "/installs"),
-        ("Linux runtime", "/wine"),
-        ("Downloads", "/cache"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let item = egui::Rect::from_min_size(
-            egui::pos2(rect.left() + item_width * index as f32, rect.top()),
-            Vec2::new(item_width, rect.height()),
-        );
-        if index > 0 {
-            ui.painter().line_segment(
-                [item.left_top(), item.left_bottom()],
-                Stroke::new(1.0, LINE),
-            );
-        }
-        ui.painter().text(
-            item.left_top() + Vec2::new(15.0, 18.0),
-            egui::Align2::LEFT_TOP,
-            label,
-            FontId::new(11.0, egui::FontFamily::Proportional),
-            FAINT,
-        );
-        ui.painter().text(
-            item.left_top() + Vec2::new(15.0, 43.0),
-            egui::Align2::LEFT_TOP,
-            path,
-            FontId::new(13.0, bold_family()),
-            INK,
-        );
-    }
-}
-
-fn onboarding_sign_in(ui: &mut egui::Ui, draft: &OnboardingDraft, action: &mut UiAction) {
-    if let Some(region) = draft.live_region {
-        onboarding_region_confirmation(ui, draft, region, action);
-        return;
-    }
-    let compact = ui.available_width() < 400.0;
-    let later_width = if compact { 102.0 } else { 132.0 };
-    let sign_in_width = if compact { 140.0 } else { 156.0 };
-    let copy_height = if compact { 175.0_f32 } else { 93.0_f32 };
-    let card_height = if compact { 220.0_f32 } else { 190.0_f32 };
-    let content_height = if compact { 516.0_f32 } else { 426.0_f32 };
-    tui(ui, ui.id().with("onboarding-sign-in"))
-        .reserve_available_width()
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Column,
-            align_items: Some(taffy::AlignItems::Stretch),
-            size: taffy::Size {
-                width: percent(1.0_f32),
-                height: length(content_height),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                gap: length(15.0_f32),
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(copy_height),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.ui(|ui| onboarding_heading(ui, "Connect your Riot account"));
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: percent(1.0_f32),
-                        height: auto(),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Sign in to let Riot confirm your Live region. Spatula keeps sign-in data only in a dedicated browser profile, and you can clear it at any time.")
-                                .color(MUTED)
-                                .size(14.0),
-                        )
-                        .wrap()
-                        .halign(egui::Align::LEFT),
-                    );
-                });
-            });
-            tui.style(taffy::Style {
-                margin: taffy::Rect {
-                    top: length(41.0_f32),
-                    ..length(0.0_f32)
-                },
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(card_height),
-                },
-                ..Default::default()
-            })
-            .ui(|ui| {
-                let card = ui.max_rect();
-                ui.painter()
-                    .rect_filled(card, 18.0, Color32::from_rgb(29, 33, 33));
-                ui.painter().rect_stroke(
-                    card,
-                    18.0,
-                    Stroke::new(1.0, LINE),
-                    egui::StrokeKind::Inside,
-                );
-                egui_taffy::tui(ui, ui.id().with("riot-sign-in-card"))
-                    .with_allocated_rect(card)
-                    .style(taffy::Style {
-                        flex_direction: taffy::FlexDirection::Column,
-                        align_items: Some(taffy::AlignItems::Start),
-                        gap: length(22.0_f32),
-                        padding: length(24.0_f32),
-                        size: percent(1.0_f32),
-                        ..Default::default()
-                    })
-                    .show(|tui| {
-                        tui.style(taffy::Style {
-                            size: length(44.0_f32),
-                            ..Default::default()
-                        })
-                        .ui(|ui| paint_riot_mark(ui, ui.max_rect()));
-                        tui.style(taffy::Style {
-                            flex_direction: taffy::FlexDirection::Column,
-                            gap: length(10.0_f32),
-                            size: taffy::Size {
-                                width: percent(1.0_f32),
-                                height: auto(),
-                            },
-                            ..Default::default()
-                        })
-                        .add(|tui| {
-                            tui.ui(|ui| {
-                                ui.label(
-                                    RichText::new("Sign in with Riot Games")
-                                        .font(FontId::new(20.0, bold_family()))
-                                        .color(INK),
-                                );
-                            });
-                            tui.style(taffy::Style {
-                                size: taffy::Size {
-                                    width: percent(1.0_f32),
-                                    height: auto(),
-                                },
-                                ..Default::default()
-                            })
-                            .ui(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("A separate Riot sign-in window will open. Spatula uses Riot's authenticated account response to detect the matching Live release region.")
-                                            .color(MUTED)
-                                            .size(13.0),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                    });
-            });
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Row,
-                justify_content: Some(taffy::JustifyContent::SpaceBetween),
-                align_items: Some(taffy::AlignItems::Center),
-                margin: taffy::Rect {
-                    top: length(if compact { 30.0_f32 } else { 52.0_f32 }),
-                    ..length(0.0_f32)
-                },
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(50.0_f32),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: length(76.0_f32),
-                        height: length(50.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    if toned_button(
-                        ui,
-                        &TONE_GHOST,
-                        true,
-                        Vec2::new(76.0, 50.0),
-                        egui::Button::new(RichText::new("Back").color(MUTED).size(13.0)),
-                    )
-                    .clicked()
-                    {
-                        *action = UiAction::StorageBack;
-                    }
-                });
-                tui.style(taffy::Style {
-                    flex_direction: taffy::FlexDirection::Row,
-                    gap: length(10.0_f32),
-                    size: taffy::Size {
-                        width: length(later_width + sign_in_width + 10.0),
-                        height: length(50.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .add(|tui| {
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(later_width),
-                            height: length(50.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        if toned_button(
-                            ui,
-                            &TONE_SECONDARY,
-                            !draft.finishing && !draft.probing_region,
-                            Vec2::new(later_width, 50.0),
-                            egui::Button::new(
-                                RichText::new("Do this later")
-                                    .color(INK)
-                                    .font(FontId::new(14.0, bold_family())),
-                            )
-                            .corner_radius(11),
-                        )
-                        .clicked()
-                        {
-                            *action = UiAction::Finish {
-                                channel: TftChannel::Pbe,
-                            };
-                        }
-                    });
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(sign_in_width),
-                            height: length(50.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        if toned_button(
-                            ui,
-                            &TONE_PRIMARY,
-                            !draft.finishing && !draft.probing_region,
-                            Vec2::new(sign_in_width, 50.0),
-                            primary_button(
-                                if draft.probing_region {
-                                    "Detecting region..."
-                                } else {
-                                    "Open Riot sign-in"
-                                },
-                                sign_in_width,
-                            ),
-                        )
-                        .clicked()
-                        {
-                            *action = UiAction::ProbeOnboardingRegion;
-                        }
-                    });
-                });
-            });
-        });
-}
-
-fn onboarding_region_confirmation(
-    ui: &mut egui::Ui,
-    draft: &OnboardingDraft,
-    region: LiveRegion,
-    action: &mut UiAction,
-) {
-    let compact = ui.available_width() < 400.0;
-    let content_height = if compact { 470.0_f32 } else { 400.0_f32 };
-    tui(ui, ui.id().with("onboarding-region-confirmation"))
-        .reserve_available_width()
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Column,
-            justify_content: Some(taffy::JustifyContent::SpaceBetween),
-            align_items: Some(taffy::AlignItems::Stretch),
-            size: taffy::Size {
-                width: percent(1.0_f32),
-                height: length(content_height),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                gap: length(15.0_f32),
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: auto(),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.ui(|ui| onboarding_heading(ui, "Confirm your Live region"));
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: percent(1.0_f32),
-                        height: auto(),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Riot's authenticated account response selected this region. Live releases are region-specific; choose whether to manage Live or stay on PBE.")
-                                .color(MUTED)
-                                .size(14.0),
-                        )
-                        .wrap(),
-                    );
-                });
-            });
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                justify_content: Some(taffy::JustifyContent::Center),
-                align_items: Some(taffy::AlignItems::Center),
-                gap: length(8.0_f32),
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(150.0_f32),
-                },
-                ..Default::default()
-            })
-            .add_with_background_ui(
-                TuiBackground::new()
-                    .with_background_color(SURFACE_HIGH)
-                    .with_border_color(LINE)
-                    .with_border_width(1.0)
-                    .with_corner_radius(18)
-                    .draw(),
-                |tui, _| {
-                    tui.ui(|ui| {
-                        ui.label(
-                            RichText::new(region.id())
-                                .font(FontId::new(34.0, serif_family()))
-                                .color(LIME),
-                        );
-                    });
-                    tui.ui(|ui| {
-                        ui.label(RichText::new("Account-derived Live region").color(MUTED).size(12.0));
-                    });
-                },
-            );
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Row,
-                justify_content: Some(taffy::JustifyContent::SpaceBetween),
-                align_items: Some(taffy::AlignItems::Center),
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: length(50.0_f32),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: length(76.0_f32),
-                        height: length(50.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    if toned_button(
-                        ui,
-                        &TONE_GHOST,
-                        !draft.finishing,
-                        Vec2::new(76.0, 50.0),
-                        egui::Button::new(RichText::new("Back").color(MUTED).size(13.0)),
-                    )
-                    .clicked()
-                    {
-                        *action = UiAction::StorageBack;
-                    }
-                });
-                tui.style(taffy::Style {
-                    flex_direction: taffy::FlexDirection::Row,
-                    gap: length(10.0_f32),
-                    size: taffy::Size {
-                        width: length(if compact { 248.0_f32 } else { 286.0_f32 }),
-                        height: length(50.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .add(|tui| {
-                    let pbe_width = if compact { 102.0_f32 } else { 120.0_f32 };
-                    let live_width = if compact { 136.0_f32 } else { 156.0_f32 };
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(pbe_width),
-                            height: length(50.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        if toned_button(
-                            ui,
-                            &TONE_SECONDARY,
-                            !draft.finishing,
-                            Vec2::new(pbe_width, 50.0),
-                            secondary_button_sized("Use PBE", pbe_width, 50.0),
-                        )
-                        .clicked()
-                        {
-                            *action = UiAction::Finish {
-                                channel: TftChannel::Pbe,
-                            };
-                        }
-                    });
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(live_width),
-                            height: length(50.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        let label = if draft.finishing {
-                            "Saving...".to_owned()
-                        } else {
-                            format!("Use Live ({region})")
-                        };
-                        if toned_button(
-                            ui,
-                            &TONE_PRIMARY,
-                            !draft.finishing,
-                            Vec2::new(live_width, 50.0),
-                            primary_button(&label, live_width),
-                        )
-                        .clicked()
-                        {
-                            *action = UiAction::Finish {
-                                channel: TftChannel::Live,
-                            };
-                        }
-                    });
-                });
-            });
-        });
-}
-
-fn paint_riot_mark(ui: &egui::Ui, rect: egui::Rect) {
-    ui.painter().rect_filled(rect, 13.0, RUST);
-    let image_rect = rect.shrink(9.0);
-    egui::Image::from_bytes(
-        "bytes://riot-games.svg",
-        include_bytes!("../../assets/riot-games.svg").as_slice(),
-    )
-    .fit_to_exact_size(image_rect.size())
-    .paint_at(ui, image_rect);
-}
-
-fn onboarding_heading(ui: &mut egui::Ui, text: &str) {
-    let size = if ui.available_width() < 400.0 {
-        32.0
-    } else {
-        36.0
-    };
-    ui.label(
-        RichText::new(text)
-            .font(FontId::new(size, bold_family()))
-            .line_height(Some(40.0))
-            .color(INK),
-    );
-}
-
 fn topbar(
     ui: &mut egui::Ui,
+    action: &mut UiAction,
     settings_open: &mut bool,
     account: &str,
     region: Option<&str>,
@@ -2240,7 +1107,7 @@ fn topbar(
                         flex_shrink: 0.0,
                         ..Default::default()
                     })
-                    .ui(|ui| account_identity(ui, account, region));
+                    .ui(|ui| account_menu(ui, account, region, action));
                     tui.style(taffy::Style {
                         size: length(38.0_f32),
                         ..Default::default()
@@ -2263,117 +1130,82 @@ fn topbar(
         });
 }
 
-fn account_identity(ui: &mut egui::Ui, account: &str, region: Option<&str>) {
-    let max_text_width = 260.0_f32;
+/// Compact account text button plus the Riot-account dropdown. The region is
+/// shown whenever it is known, regardless of the selected channel.
+fn account_menu(ui: &mut egui::Ui, account: &str, region: Option<&str>, action: &mut UiAction) {
+    let text = format!("{account}  \u{25be}");
     let text_width = ui
-        .fonts_mut(|f| {
-            f.layout_no_wrap(
-                account.to_owned(),
-                FontId::new(11.0, egui::FontFamily::Proportional),
-                Color32::PLACEHOLDER,
-            )
-            .size()
-            .x
+        .fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    text.clone(),
+                    FontId::new(13.0, egui::FontFamily::Proportional),
+                    Color32::PLACEHOLDER,
+                )
+                .size()
+                .x
         })
-        .min(max_text_width);
-    tui(ui, ui.id().with("account-identity"))
-        .style(taffy::Style {
-            size: taffy::Size {
-                width: auto(),
-                height: auto(),
-            },
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Row,
-                align_items: Some(taffy::AlignItems::Center),
-                gap: length(9.0_f32),
-                padding: taffy::Rect {
-                    left: length(12.0_f32),
-                    right: length(12.0_f32),
-                    top: length(7.0_f32),
-                    bottom: length(7.0_f32),
-                },
-                size: taffy::Size {
-                    width: auto(),
-                    height: length(38.0_f32),
-                },
-                ..Default::default()
-            })
-            .add_with_background_ui(
-                TuiBackground::new()
-                    .with_background_color(SURFACE_HIGH)
-                    .with_border_color(LINE)
-                    .with_border_width(1.0)
-                    .with_corner_radius(11)
-                    .draw(),
-                |tui, _| {
-                    tui.style(taffy::Style {
-                        size: length(20.0_f32),
-                        flex_shrink: 0.0,
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 7.0, LIME);
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            account.chars().next().unwrap_or('?'),
-                            FontId::new(9.0, bold_family()),
-                            LIME_INK,
-                        );
-                    });
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(text_width),
-                            height: auto(),
-                        },
-                        flex_shrink: 0.0,
-                        ..Default::default()
-                    })
-                    .wrap_mode(egui::TextWrapMode::Extend)
-                    .ui(|ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(account).color(MUTED).size(11.0))
-                                .truncate(),
-                        );
-                    });
-                    if let Some(region) = region {
-                        tui.style(taffy::Style {
-                            size: taffy::Size {
-                                width: length(1.0_f32),
-                                height: length(18.0_f32),
-                            },
-                            flex_shrink: 0.0,
-                            ..Default::default()
-                        })
-                        .ui(|ui| {
-                            let rect = ui.max_rect();
-                            ui.painter().rect_filled(rect, 0.5, LINE);
-                        });
-                        tui.style(taffy::Style {
-                            size: taffy::Size {
-                                width: auto(),
-                                height: auto(),
-                            },
-                            flex_shrink: 0.0,
-                            ..Default::default()
-                        })
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .ui(|ui| {
-                            ui.label(
-                                RichText::new(region)
-                                    .color(LIME)
-                                    .font(FontId::new(10.0, bold_family())),
-                            );
-                        });
-                    }
-                },
+        .min(280.0);
+    let response = toned_button(
+        ui,
+        &TONE_GHOST,
+        true,
+        Vec2::new(text_width + 22.0, 34.0),
+        egui::Button::new(RichText::new(text).color(INK).size(13.0)).corner_radius(9),
+    );
+    egui::Popup::menu(&response)
+        .width(276.0)
+        .gap(8.0)
+        .frame(
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::same(14)),
+        )
+        .show(|ui| {
+            ui.set_width(276.0);
+            ui.label(
+                RichText::new("Riot account")
+                    .font(FontId::new(10.0, bold_family()))
+                    .color(FAINT),
             );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(account)
+                    .font(FontId::new(14.0, bold_family()))
+                    .color(INK),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("Region: {}", region.unwrap_or("not available")))
+                    .color(MUTED)
+                    .size(12.0),
+            );
+            ui.add_space(10.0);
+            menu_divider(ui);
+            ui.add_space(8.0);
+            let sign_out = ui.add(
+                egui::Button::new(RichText::new("Sign out").color(DANGER).size(13.0))
+                    .fill(SURFACE)
+                    .stroke(Stroke::NONE)
+                    .min_size(Vec2::new(ui.available_width(), 32.0))
+                    .corner_radius(9),
+            );
+            if sign_out.clicked() {
+                *action = UiAction::ClearSignInData;
+                egui::Popup::close_all(ui.ctx());
+            }
         });
+}
+
+fn menu_divider(ui: &mut egui::Ui) {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(1.0, LINE),
+    );
 }
 
 fn paint_gear(ui: &egui::Ui, rect: egui::Rect) {
@@ -2436,6 +1268,8 @@ fn signed_out_screen(
     model: &AppModel,
     operation: &OperationService,
     hero_art: &egui::TextureHandle,
+    data_root: &std::path::Path,
+    can_change_location: bool,
 ) -> UiAction {
     let mut action = UiAction::None;
     let available = ui.available_size();
@@ -2446,7 +1280,7 @@ fn signed_out_screen(
     ui.painter().rect_filled(rect, 20.0, BACKGROUND);
     ui.painter()
         .rect_stroke(rect, 20.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-    let narrow = rect.width() < 760.0;
+    let narrow = rect.width() < 850.0;
     let left_width = if narrow {
         rect.width() * 0.46
     } else {
@@ -2469,7 +1303,7 @@ fn signed_out_screen(
                     flex_direction: taffy::FlexDirection::Column,
                     justify_content: Some(taffy::JustifyContent::Center),
                     align_items: Some(taffy::AlignItems::Stretch),
-                    gap: length(20.0_f32),
+                    gap: length(18.0_f32),
                     padding: taffy::Rect {
                         top: length(30.0_f32),
                         right: length(if narrow { 30.0_f32 } else { 48.0_f32 }),
@@ -2484,7 +1318,14 @@ fn signed_out_screen(
                     ..Default::default()
                 })
                 .add(|tui| {
-                    tui.ui(|ui| {
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: percent(1.0_f32),
+                            height: auto(),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
                         ui.label(
                             RichText::new("WELCOME TO SPATULA")
                                 .font(FontId::new(11.0, bold_family()))
@@ -2503,7 +1344,7 @@ fn signed_out_screen(
                             egui::Label::new(
                                 RichText::new("Your next game starts here.")
                                     .font(FontId::new(
-                                        if narrow { 40.0 } else { 55.0 },
+                                        if narrow { 38.0 } else { 52.0 },
                                         serif_family(),
                                     ))
                                     .line_height(Some(if narrow { 40.0 } else { 55.0 }))
@@ -2511,6 +1352,127 @@ fn signed_out_screen(
                             )
                             .wrap(),
                         );
+                    });
+                    tui.style(taffy::Style {
+                        size: taffy::Size {
+                            width: length(170.0_f32),
+                            height: length(50.0_f32),
+                        },
+                        ..Default::default()
+                    })
+                    .ui(|ui| {
+                        let label = if signing_in {
+                            "Signing in..."
+                        } else {
+                            "Sign in with Riot"
+                        };
+                        let icon = egui::Image::from_bytes(
+                            "bytes://riot-games.svg",
+                            include_bytes!("../../assets/riot-games.svg").as_slice(),
+                        )
+                        .fit_to_exact_size(Vec2::splat(22.0));
+                        let button = egui::Button::image_and_text(
+                            icon,
+                            RichText::new(label)
+                                .color(LIME_INK)
+                                .font(FontId::new(13.0, bold_family())),
+                        )
+                        .corner_radius(12)
+                        .min_size(Vec2::new(170.0, 50.0));
+                        if toned_button(ui, &TONE_PRIMARY, !active, Vec2::new(174.0, 50.0), button)
+                            .clicked()
+                        {
+                            action = UiAction::SignIn;
+                        }
+                    });
+                    tui.style(taffy::Style {
+                        flex_direction: taffy::FlexDirection::Column,
+                        align_items: Some(taffy::AlignItems::Stretch),
+                        gap: length(6.0_f32),
+                        size: taffy::Size {
+                            width: percent(1.0_f32),
+                            height: auto(),
+                        },
+                        ..Default::default()
+                    })
+                    .add(|tui| {
+                        tui.style(taffy::Style {
+                            margin: taffy::Rect {
+                                top: length(16.0_f32),
+                                ..length(0.0_f32)
+                            },
+                            size: taffy::Size {
+                                width: percent(1.0_f32),
+                                height: length(1.0_f32),
+                            },
+                            ..Default::default()
+                        })
+                        .ui(|ui| {
+                            let rect = ui.max_rect();
+                            ui.painter().line_segment(
+                                [rect.left_center(), rect.right_center()],
+                                Stroke::new(1.0, LINE),
+                            );
+                        });
+                        tui.style(taffy::Style {
+                            size: taffy::Size {
+                                width: percent(1.0_f32),
+                                height: auto(),
+                            },
+                            ..Default::default()
+                        })
+                        .ui(|ui| {
+                            ui.label(RichText::new("Install location").color(MUTED).size(11.0));
+                        });
+                        tui.style(taffy::Style {
+                            flex_direction: taffy::FlexDirection::Row,
+                            align_items: Some(taffy::AlignItems::Center),
+                            gap: length(10.0_f32),
+                            size: taffy::Size {
+                                width: percent(1.0_f32),
+                                height: auto(),
+                            },
+                            ..Default::default()
+                        })
+                        .add(|tui| {
+                            tui.style(taffy::Style {
+                                flex_grow: 1.0,
+                                flex_basis: length(0.0_f32),
+                                min_size: taffy::Size {
+                                    width: length(0.0_f32),
+                                    height: auto(),
+                                },
+                                ..Default::default()
+                            })
+                            .ui(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(data_root.display().to_string())
+                                            .color(INK)
+                                            .size(12.0),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                            tui.style(taffy::Style {
+                                size: taffy::Size {
+                                    width: length(72.0_f32),
+                                    height: length(28.0_f32),
+                                },
+                                flex_shrink: 0.0,
+                                ..Default::default()
+                            })
+                            .ui(|ui| {
+                                if can_change_location {
+                                    if text_link(ui, "Change", INK, 12.0).clicked() {
+                                        action =
+                                            UiAction::OpenInstallLocation(InstallIntent::Relocate);
+                                    }
+                                } else {
+                                    ui.label(RichText::new("Change").color(FAINT).size(12.0));
+                                }
+                            });
+                        });
                     });
                     tui.style(taffy::Style {
                         size: taffy::Size {
@@ -2522,61 +1484,33 @@ fn signed_out_screen(
                     .ui(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Sign in with Riot. Spatula will prepare the standalone client, keep it current, and get you into TFT.")
-                                    .color(MUTED)
-                                    .size(13.0),
+                                RichText::new(
+                                    "Your Riot password is never seen or stored by Spatula.",
+                                )
+                                .color(MUTED)
+                                .size(11.0),
                             )
                             .wrap(),
                         );
                     });
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: length(210.0_f32.min(left_width - 60.0)),
-                            height: length(50.0_f32),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        let label = if signing_in {
-                            "Signing in..."
-                        } else {
-                            "Sign in with Riot"
-                        };
-                        let response = toned_button(
-                            ui,
-                            &TONE_PRIMARY,
-                            !active,
-                            Vec2::new(ui.available_width(), 50.0),
-                            primary_button(label, ui.available_width()),
-                        );
-                        let icon = egui::Rect::from_center_size(
-                            egui::pos2(response.rect.left() + 27.0, response.rect.center().y),
-                            Vec2::splat(22.0),
-                        );
-                        egui::Image::from_bytes(
-                            "bytes://riot-games.svg",
-                            include_bytes!("../../assets/riot-games.svg").as_slice(),
-                        )
-                        .fit_to_exact_size(icon.size())
-                        .paint_at(ui, icon);
-                        if response.clicked() {
-                            action = UiAction::SignIn;
-                        }
-                    });
-                    tui.style(taffy::Style {
-                        size: taffy::Size {
-                            width: percent(1.0_f32),
-                            height: auto(),
-                        },
-                        ..Default::default()
-                    })
-                    .ui(|ui| {
-                        if model.operation.request == Some(OperationRequest::SignIn)
-                            && model.operation.phase == OperationPhase::Failed
-                        {
-                            ui.label(RichText::new("Sign-in failed. Try again.").color(DANGER).size(10.0));
-                        }
-                    });
+                    if model.operation.request == Some(OperationRequest::SignIn)
+                        && model.operation.phase == OperationPhase::Failed
+                    {
+                        tui.style(taffy::Style {
+                            size: taffy::Size {
+                                width: percent(1.0_f32),
+                                height: auto(),
+                            },
+                            ..Default::default()
+                        })
+                        .ui(|ui| {
+                            ui.label(
+                                RichText::new("Sign-in failed. Try again.")
+                                    .color(DANGER)
+                                    .size(10.0),
+                            );
+                        });
+                    }
                 });
                 tui.style(taffy::Style {
                     flex_grow: 1.0,
@@ -2593,19 +1527,16 @@ fn signed_out_screen(
     action
 }
 
-#[derive(Clone, Copy)]
-struct ChannelUiState<'a> {
-    transitioning: bool,
-    live_region_confirmed: bool,
-    error: Option<&'a str>,
-}
-
+/// The signed-in launcher surface: full-bleed artwork with a bottom/left scrim
+/// and a single left-aligned action area. There is no nested card.
 fn launcher_panel(
     ui: &mut egui::Ui,
     model: &AppModel,
     operation: &OperationService,
     hero_art: &egui::TextureHandle,
-    channel_ui: ChannelUiState<'_>,
+    transitioning: bool,
+    channel_error: Option<&str>,
+    details_open: &mut bool,
 ) -> UiAction {
     let available = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(
@@ -2613,152 +1544,36 @@ fn launcher_panel(
         egui::Sense::hover(),
     );
     paint_hero_art(ui, rect, hero_art);
-    ui.painter()
-        .rect_stroke(rect, 20.0, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
-    let narrow = rect.width() < 760.0;
-    let padding = if narrow { 24.0_f32 } else { 56.0_f32 };
-    let card_height = if narrow { 222.0_f32 } else { 232.0_f32 };
-    let card_width = if narrow { rect.width() - 48.0 } else { 580.0 };
-    let mut panel_action = UiAction::None;
+    let narrow = rect.width() < 850.0;
+    let left = if narrow { 28.0_f32 } else { 56.0_f32 };
+    let bottom = if narrow { 28.0_f32 } else { 48.0_f32 };
+    let content_width = if narrow {
+        (rect.width() - left * 2.0).max(0.0)
+    } else {
+        520.0_f32
+    };
+    let mut action = UiAction::None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        tui(ui, ui.id().with("artwork-overlay"))
+        tui(ui, ui.id().with("launcher-content"))
             .reserve_available_space()
             .style(taffy::Style {
                 flex_direction: taffy::FlexDirection::Column,
-                justify_content: Some(taffy::JustifyContent::SpaceBetween),
+                justify_content: Some(taffy::JustifyContent::End),
                 align_items: Some(taffy::AlignItems::Start),
-                size: percent(1.0_f32),
+                gap: length(20.0_f32),
                 padding: taffy::Rect {
-                    top: length(if narrow { 26.0_f32 } else { 45.0_f32 }),
+                    top: length(0.0_f32),
                     right: length(0.0_f32),
-                    bottom: length(if narrow { 26.0_f32 } else { 45.0_f32 }),
-                    left: length(padding),
+                    bottom: length(bottom),
+                    left: length(left),
                 },
+                size: percent(1.0_f32),
                 ..Default::default()
             })
             .show(|tui| {
                 tui.style(taffy::Style {
                     size: taffy::Size {
-                        width: auto(),
-                        height: length(32.0_f32),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| release_version_badge(ui, model));
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: length(card_width),
-                        height: length(card_height),
-                    },
-                    ..Default::default()
-                })
-                .ui(|ui| {
-                    let card = ui.max_rect();
-                    ui.painter().rect_filled(
-                        card,
-                        18.0,
-                        Color32::from_rgba_unmultiplied(7, 10, 10, 209),
-                    );
-                    ui.painter().rect_stroke(
-                        card,
-                        18.0,
-                        Stroke::new(1.0, Color32::from_white_alpha(31)),
-                        egui::StrokeKind::Inside,
-                    );
-                    panel_action = game_copy(
-                        ui,
-                        model,
-                        operation,
-                        narrow,
-                        channel_ui.transitioning,
-                        channel_ui.live_region_confirmed,
-                        channel_ui.error,
-                    );
-                });
-            });
-    });
-    panel_action
-}
-
-fn release_version_badge(ui: &mut egui::Ui, model: &AppModel) {
-    let version = model
-        .channel
-        .current_version
-        .as_deref()
-        .or(model.channel.installed_version.as_deref())
-        .and_then(release_version_label);
-    let Some(version) = version else {
-        return;
-    };
-    egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(10, 13, 13, 184))
-        .stroke(Stroke::new(1.0, Color32::from_white_alpha(33)))
-        .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(version)
-                    .font(FontId::new(10.0, bold_family()))
-                    .color(INK),
-            );
-        });
-}
-
-fn release_version_label(version: &str) -> Option<String> {
-    let mut parts = version.strip_prefix("rls-")?.split('.');
-    let major = parts.next()?.parse::<u16>().ok()?;
-    let minor = parts.next()?.parse::<u16>().ok()?;
-    Some(format!("TFT {major}.{minor}"))
-}
-
-fn game_copy(
-    ui: &mut egui::Ui,
-    model: &AppModel,
-    operation: &OperationService,
-    narrow: bool,
-    channel_switching: bool,
-    live_region_confirmed: bool,
-    channel_error: Option<&str>,
-) -> UiAction {
-    let mut action = UiAction::None;
-    let title_size = if narrow { 43.0 } else { 57.0 };
-    tui(ui, ui.id().with("launcher-action-card"))
-        .reserve_available_space()
-        .style(taffy::Style {
-            flex_direction: taffy::FlexDirection::Column,
-            justify_content: Some(taffy::JustifyContent::SpaceBetween),
-            align_items: Some(taffy::AlignItems::Stretch),
-            padding: taffy::Rect {
-                top: length(25.0_f32),
-                right: length(30.0_f32),
-                bottom: length(28.0_f32),
-                left: length(30.0_f32),
-            },
-            size: percent(1.0_f32),
-            ..Default::default()
-        })
-        .show(|tui| {
-            tui.style(taffy::Style {
-                flex_direction: taffy::FlexDirection::Column,
-                align_items: Some(taffy::AlignItems::Stretch),
-                gap: length(if narrow { 9.0_f32 } else { 0.0_f32 }),
-                size: taffy::Size {
-                    width: percent(1.0_f32),
-                    height: auto(),
-                },
-                ..Default::default()
-            })
-            .add(|tui| {
-                tui.ui(|ui| {
-                    ui.label(
-                            RichText::new("Enchanted Wilds")
-                            .font(FontId::new(title_size, serif_family()))
-                            .color(INK),
-                    );
-                });
-                tui.style(taffy::Style {
-                    size: taffy::Size {
-                        width: percent(1.0_f32),
+                        width: length(content_width),
                         height: auto(),
                     },
                     ..Default::default()
@@ -2766,14 +1581,64 @@ fn game_copy(
                 .ui(|ui| {
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Build around powerful Wisps and discover new traits in Enchanted Wilds.")
-                                .color(MUTED)
-                                .size(14.0),
+                            RichText::new("Enchanted Wilds")
+                                .font(FontId::new(
+                                    if narrow { 43.0 } else { 57.0 },
+                                    serif_family(),
+                                ))
+                                .color(INK),
                         )
                         .wrap(),
                     );
                 });
+                tui.style(taffy::Style {
+                    size: taffy::Size {
+                        width: length(content_width),
+                        height: auto(),
+                    },
+                    ..Default::default()
+                })
+                .ui(|ui| {
+                    action = launcher_actions(
+                        ui,
+                        model,
+                        operation,
+                        transitioning,
+                        channel_error,
+                        details_open,
+                    );
+                });
             });
+    });
+    action
+}
+
+fn launcher_actions(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    operation: &OperationService,
+    transitioning: bool,
+    channel_error: Option<&str>,
+    details_open: &mut bool,
+) -> UiAction {
+    if model.operation.is_active() {
+        active_action_area(ui, model, operation, details_open)
+    } else {
+        idle_action_area(ui, model, operation, transitioning, channel_error)
+    }
+}
+
+fn idle_action_area(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    operation: &OperationService,
+    transitioning: bool,
+    channel_error: Option<&str>,
+) -> UiAction {
+    let mut action = UiAction::None;
+    tui(ui, ui.id().with("launcher-idle"))
+        .reserve_available_width()
+        .show(|tui| {
             tui.style(taffy::Style {
                 flex_direction: taffy::FlexDirection::Row,
                 align_items: Some(taffy::AlignItems::Center),
@@ -2794,17 +1659,11 @@ fn game_copy(
                     ..Default::default()
                 })
                 .ui(|ui| {
-                    let blocked =
-                        channel_switching
-                            || (model.track.channel() == TftChannel::Live
-                                && !live_region_confirmed)
-                            || channel_error.is_some()
-                            || operation.is_busy()
-                            || model.operation.is_active()
-                            || model
-                                .channel
-                                .primary_request_for(model.track.channel())
-                                .is_none();
+                    let primary = model.channel.primary_request_for(model.track.channel());
+                    let blocked = transitioning
+                        || channel_error.is_some()
+                        || operation.is_busy()
+                        || primary.is_none();
                     let label = launcher_action_label(model);
                     if toned_button(
                         ui,
@@ -2816,12 +1675,8 @@ fn game_copy(
                     .clicked()
                     {
                         if model.channel.state == ChannelState::Absent {
-                            // First install always prompts for the install
-                            // location instead of silently using the stored root.
-                            action = UiAction::Pick(PickerTarget::Install);
-                        } else if let Some(request) =
-                            model.channel.primary_request_for(model.track.channel())
-                        {
+                            action = UiAction::OpenInstallLocation(InstallIntent::Install);
+                        } else if let Some(request) = primary {
                             let _ = operation.request(request);
                         }
                     }
@@ -2835,16 +1690,213 @@ fn game_copy(
                     },
                     ..Default::default()
                 })
-                .ui(|ui| action_status(ui, model, operation, channel_error));
+                .ui(|ui| {
+                    if let Some(error) = channel_error {
+                        ui.label(
+                            RichText::new("Channel setup failed")
+                                .color(DANGER)
+                                .size(12.0),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(error).color(MUTED).size(10.0)).wrap(),
+                        );
+                    } else if let Some((note, color)) = idle_note(model) {
+                        ui.add(
+                            egui::Label::new(RichText::new(note).color(color).size(12.0)).wrap(),
+                        );
+                    }
+                });
             });
         });
     action
 }
 
-fn launcher_action_label(model: &AppModel) -> String {
-    if model.operation.is_active() {
-        return active_action_label(model.operation.request).to_owned();
+fn active_action_area(
+    ui: &mut egui::Ui,
+    model: &AppModel,
+    operation: &OperationService,
+    details_open: &mut bool,
+) -> UiAction {
+    let activity = LauncherActivity::from_operation(
+        model.operation.request,
+        model.operation.phase,
+        model.operation.progress.map(|progress| progress.stage),
+    );
+    let fraction = model.operation.progress.and_then(|progress| {
+        progress
+            .total
+            .filter(|total| *total > 0)
+            .map(|total| progress.completed as f32 / total as f32)
+    });
+    let percentage = fraction.map(|value| (value * 100.0).round() as u32);
+    let label = match (activity.determinate(), percentage) {
+        (true, Some(percentage)) => format!("{} \u{00b7} {percentage}%", activity.label()),
+        _ => activity.label().to_owned(),
+    };
+    let open = *details_open;
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(label)
+                .font(FontId::new(15.0, bold_family()))
+                .color(INK),
+        );
+        ui.add_space(12.0);
+        paint_progress_track(ui, activity.determinate(), fraction);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let label = if open { "Hide details" } else { "Details" };
+            if text_link(ui, label, MUTED, 12.0).clicked() {
+                *details_open = !*details_open;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Cooperative cancellation: the operation layer exposes no
+                // non-cancellable stage signal, so Cancel stays enabled.
+                if toned_button(
+                    ui,
+                    &TONE_SECONDARY,
+                    true,
+                    Vec2::new(92.0, 34.0),
+                    secondary_button_sized("Cancel", 92.0, 34.0),
+                )
+                .clicked()
+                {
+                    let _ = operation.cancel();
+                }
+            });
+        });
+        if open {
+            ui.add_space(12.0);
+            let (rule, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [rule.left_center(), rule.right_center()],
+                Stroke::new(1.0, Color32::from_white_alpha(38)),
+            );
+            ui.add_space(9.0);
+            details_row(ui, "Current step", &current_step_text(model));
+            ui.add_space(3.0);
+            details_row(ui, "Installation", &installation_text(model));
+        }
+    });
+    UiAction::None
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LauncherActivity {
+    CheckingUpdates,
+    Downloading,
+    Installing,
+    SigningIn,
+    StartingTft,
+    Working,
+}
+
+impl LauncherActivity {
+    fn from_operation(
+        request: Option<OperationRequest>,
+        phase: OperationPhase,
+        stage: Option<ProgressStage>,
+    ) -> Self {
+        match phase {
+            OperationPhase::AcquiringAuthorization => Self::SigningIn,
+            OperationPhase::StartingClient | OperationPhase::SupervisingStartup => {
+                Self::StartingTft
+            }
+            OperationPhase::ClearingSignInData => Self::Working,
+            OperationPhase::PreparingRuntime | OperationPhase::ReconcilingInstallation => {
+                match stage {
+                    Some(ProgressStage::Download) => Self::Downloading,
+                    _ => Self::Installing,
+                }
+            }
+            OperationPhase::VerifyingInstallation => match request {
+                Some(OperationRequest::Inspect) => Self::CheckingUpdates,
+                _ => Self::Installing,
+            },
+            OperationPhase::ResolvingTarget => match request {
+                Some(OperationRequest::Inspect) => Self::CheckingUpdates,
+                _ => Self::Installing,
+            },
+            OperationPhase::Idle
+            | OperationPhase::Ready
+            | OperationPhase::Completed
+            | OperationPhase::Cancelled
+            | OperationPhase::Failed => Self::Working,
+        }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::CheckingUpdates => "Checking for updates",
+            Self::Downloading => "Downloading",
+            Self::Installing => "Installing",
+            Self::SigningIn => "Signing in",
+            Self::StartingTft => "Starting TFT",
+            Self::Working => "Working",
+        }
+    }
+
+    fn determinate(self) -> bool {
+        matches!(
+            self,
+            Self::Downloading | Self::Installing | Self::StartingTft
+        )
+    }
+}
+
+fn text_link(ui: &mut egui::Ui, text: &str, color: Color32, size: f32) -> egui::Response {
+    ui.add(
+        egui::Label::new(RichText::new(text).color(color).size(size).underline())
+            .sense(egui::Sense::click()),
+    )
+}
+
+fn details_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(MUTED).size(12.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).color(INK).size(12.0));
+        });
+    });
+}
+
+fn paint_progress_track(ui: &mut egui::Ui, determinate: bool, fraction: Option<f32>) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 6.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 3.0, Color32::from_white_alpha(31));
+    if determinate {
+        let fraction = fraction.unwrap_or(0.0).clamp(0.0, 1.0);
+        if fraction > 0.0 {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(
+                    rect.left_top(),
+                    egui::pos2(rect.left() + rect.width() * fraction, rect.bottom()),
+                ),
+                3.0,
+                LIME,
+            );
+        }
+    } else {
+        ui.ctx().request_repaint();
+        let time = ui.ctx().input(|input| input.time);
+        let phase = (time / 1.6).fract() as f32;
+        let eased = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
+        let shuttle_width = rect.width() * 0.4;
+        let shuttle_left = rect.left() + (rect.width() - shuttle_width) * eased;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(shuttle_left, rect.top()),
+                egui::pos2(shuttle_left + shuttle_width, rect.bottom()),
+            ),
+            3.0,
+            LIME,
+        );
+    }
+}
+
+fn launcher_action_label(model: &AppModel) -> String {
     match model.channel.state {
         ChannelState::Absent => "Install & play",
         ChannelState::Current => "Play",
@@ -2855,223 +1907,109 @@ fn launcher_action_label(model: &AppModel) -> String {
     .to_owned()
 }
 
-fn active_action_label(request: Option<OperationRequest>) -> &'static str {
-    match request {
-        Some(OperationRequest::Ensure) => "Installing...",
-        Some(OperationRequest::Update) => "Updating...",
-        Some(OperationRequest::Repair) => "Repairing...",
-        Some(OperationRequest::Verify) => "Verifying...",
-        Some(OperationRequest::Inspect) => "Checking...",
-        Some(OperationRequest::Launch) => "Launching...",
-        Some(OperationRequest::SignIn) => "Signing in...",
-        Some(OperationRequest::ClearSignInData) => "Clearing sign-in data...",
-        Some(OperationRequest::Run) | None => "Working...",
-    }
-}
-
-fn action_status(
-    ui: &mut egui::Ui,
-    model: &AppModel,
-    operation: &OperationService,
-    channel_error: Option<&str>,
-) {
-    let full_width = ui.available_width();
-    let show_cancel = model.operation.is_active();
-    let width = if show_cancel {
-        (full_width - 108.0).max(0.0)
-    } else {
-        full_width
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 50.0), egui::Sense::click());
-    if response.clicked() && model.operation.is_active() {
-        let _ = operation.cancel();
-    }
-    if let Some(error) = channel_error {
-        ui.painter().text(
-            rect.left_top() + Vec2::new(0.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            "Channel setup failed",
-            FontId::new(12.0, bold_family()),
-            DANGER,
-        );
-        ui.painter().text(
-            rect.left_top() + Vec2::new(0.0, 24.0),
-            egui::Align2::LEFT_TOP,
-            error,
-            FontId::proportional(10.0),
-            MUTED,
-        );
-    } else if let Some(progress) = model.operation.progress {
-        let fraction = progress
-            .total
-            .filter(|total| *total > 0)
-            .map_or(0.0, |total| progress.completed as f32 / total as f32);
-        let percent = (fraction * 100.0).round() as u32;
-        ui.painter().text(
-            rect.left_top() + Vec2::new(0.0, 5.0),
-            egui::Align2::LEFT_TOP,
-            progress_label(model.operation.phase, progress.stage, percent),
-            FontId::new(12.0, bold_family()),
-            MUTED,
-        );
-        let track = egui::Rect::from_min_size(
-            rect.left_top() + Vec2::new(0.0, 34.0),
-            Vec2::new(width, 6.0),
-        );
-        ui.painter()
-            .rect_filled(track, 3.0, Color32::from_white_alpha(31));
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(
-                track.left_top(),
-                egui::pos2(
-                    track.left() + track.width() * fraction.clamp(0.0, 1.0),
-                    track.bottom(),
-                ),
-            ),
-            3.0,
-            LIME,
-        );
-    } else if model.operation.is_active() {
-        ui.ctx().request_repaint();
-        ui.painter().text(
-            rect.left_top() + Vec2::new(0.0, 10.0),
-            egui::Align2::LEFT_TOP,
-            busy_copy(model.operation.phase),
-            FontId::new(12.0, bold_family()),
-            MUTED,
-        );
-        let track = egui::Rect::from_min_size(
-            rect.left_top() + Vec2::new(0.0, 34.0),
-            Vec2::new(width, 6.0),
-        );
-        ui.painter()
-            .rect_filled(track, 3.0, Color32::from_white_alpha(31));
-        let time = ui.ctx().input(|input| input.time);
-        let phase = (time / 1.6).fract() as f32;
-        let eased = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
-        let shuttle_width = track.width() * 0.4;
-        let shuttle_left = track.left() + (track.width() - shuttle_width) * eased;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(shuttle_left, track.top()),
-                egui::pos2(shuttle_left + shuttle_width, track.bottom()),
-            ),
-            3.0,
-            LIME,
-        );
-    } else if let Some((heading, description, color)) = state_copy(model) {
-        ui.painter().text(
-            rect.left_top() + Vec2::new(0.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            heading,
-            FontId::new(12.0, bold_family()),
-            color,
-        );
-        ui.painter().text(
-            rect.left_top() + Vec2::new(0.0, 24.0),
-            egui::Align2::LEFT_TOP,
-            description,
-            FontId::proportional(10.0),
-            MUTED,
-        );
-    }
-    if show_cancel {
-        // Visible Cancel pill over the artwork, matching the design's
-        // semi-transparent overlay treatment. The whole status rect remains
-        // clickable as before; this gives the affordance a visible target.
-        let button_size = Vec2::new(96.0, 38.0);
-        let button_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                rect.max.x + 12.0,
-                rect.top() + (rect.height() - button_size.y) / 2.0,
-            ),
-            button_size,
-        );
-        let mut style = ui.style().clone();
-        apply_tone(&mut Arc::make_mut(&mut style).visuals, &TONE_OVERLAY);
-        ui.scope_builder(egui::UiBuilder::new().style(style), |ui| {
-            if ui
-                .put(
-                    button_rect,
-                    egui::Button::new(RichText::new("Cancel").color(INK).size(12.0))
-                        .corner_radius(11.0),
-                )
-                .clicked()
-            {
-                let _ = operation.cancel();
-            }
-        });
-    }
-}
-
-fn progress_label(phase: OperationPhase, stage: ProgressStage, percent: u32) -> String {
-    let activity = match stage {
-        ProgressStage::Download if phase == OperationPhase::PreparingRuntime => {
-            "Downloading runtime"
+fn idle_note(model: &AppModel) -> Option<(&'static str, Color32)> {
+    match model.channel.state {
+        ChannelState::Damaged | ChannelState::Interrupted => {
+            Some(("Some game files need attention.", DANGER))
         }
-        ProgressStage::Download => "Downloading game files",
+        _ => None,
+    }
+}
+
+fn current_step_text(model: &AppModel) -> String {
+    if let Some(progress) = model.operation.progress {
+        return match (model.operation.phase, progress.stage) {
+            (OperationPhase::PreparingRuntime, ProgressStage::Download) => {
+                "Downloading runtime".to_owned()
+            }
+            _ => stage_text(progress.stage).to_owned(),
+        };
+    }
+    busy_step(model.operation.phase).to_owned()
+}
+
+fn stage_text(stage: ProgressStage) -> &'static str {
+    match stage {
+        ProgressStage::Download => "Downloading",
         ProgressStage::Materialize => "Installing game files",
         ProgressStage::VerifyArtifact => "Verifying runtime",
         ProgressStage::Extract => "Extracting runtime",
         ProgressStage::Configure => "Configuring runtime",
-        ProgressStage::Bootstrap => "Booting wine prefix",
+        ProgressStage::Bootstrap => "Booting Wine prefix",
         ProgressStage::Commit => "Committing update",
         ProgressStage::Start | ProgressStage::Supervise => "Starting client",
         ProgressStage::Inspect | ProgressStage::Verify => "Verifying files",
-    };
-    format!("{activity} · {percent}%")
-}
-
-fn busy_copy(phase: OperationPhase) -> &'static str {
-    match phase {
-        OperationPhase::ResolvingTarget => "Resolving installation target...",
-        OperationPhase::ReconcilingInstallation => "Preparing installation...",
-        OperationPhase::VerifyingInstallation => "Verifying installation...",
-        OperationPhase::PreparingRuntime => "Preparing runtime...",
-        OperationPhase::AcquiringAuthorization => "Waiting for browser authorization...",
-        OperationPhase::StartingClient | OperationPhase::SupervisingStartup => {
-            "Starting TFT Client..."
-        }
-        OperationPhase::ClearingSignInData => "Clearing sign-in data...",
-        _ => "Working...",
     }
 }
 
-fn state_copy(model: &AppModel) -> Option<(&'static str, &'static str, Color32)> {
-    Some(match model.channel.state {
-        ChannelState::Absent if model.track.channel() == TftChannel::Live => {
-            ("Not installed", "Download the standalone client.", INK)
+fn busy_step(phase: OperationPhase) -> &'static str {
+    match phase {
+        OperationPhase::ResolvingTarget => "Resolving installation target",
+        OperationPhase::ReconcilingInstallation => "Preparing installation",
+        OperationPhase::VerifyingInstallation => "Verifying installation",
+        OperationPhase::PreparingRuntime => "Preparing runtime",
+        OperationPhase::AcquiringAuthorization => "Waiting for browser authorization",
+        OperationPhase::StartingClient | OperationPhase::SupervisingStartup => {
+            "Starting TFT Client"
         }
-        ChannelState::Absent => ("Not installed", "Download and prepare TFT PBE.", INK),
-        ChannelState::Current if model.track.channel() == TftChannel::Live => {
-            ("Ready to play", "The standalone client is current.", GREEN)
+        OperationPhase::ClearingSignInData => "Clearing sign-in data",
+        _ => "Working",
+    }
+}
+
+fn installation_text(model: &AppModel) -> String {
+    match model.track.channel() {
+        TftChannel::Pbe => "PBE".to_owned(),
+        TftChannel::Live => format!("Live \u{00b7} {}", model.track.routing_id()),
+    }
+}
+
+fn release_version_label(version: &str) -> Option<String> {
+    let mut parts = version.strip_prefix("rls-")?.split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next()?.parse::<u16>().ok()?;
+    Some(format!("TFT {major}.{minor}"))
+}
+
+fn installation_foot(model: &AppModel) -> Option<String> {
+    let version = model
+        .channel
+        .current_version
+        .as_deref()
+        .or(model.channel.installed_version.as_deref())
+        .and_then(release_version_label);
+    match model.track.channel() {
+        TftChannel::Pbe => Some(match version {
+            Some(version) => format!("{version} \u{00b7} PBE"),
+            None => "PBE".to_owned(),
+        }),
+        TftChannel::Live => {
+            let region = model.track.routing_id();
+            Some(match version {
+                Some(version) => format!("{version} \u{00b7} Live \u{00b7} {region}"),
+                None => format!("Live \u{00b7} {region}"),
+            })
         }
-        ChannelState::Outdated if model.track.channel() == TftChannel::Live => {
-            ("Update available", "A newer TFT build is ready.", LIME)
-        }
-        ChannelState::Outdated => ("Update available", "A newer PBE build is ready.", LIME),
-        ChannelState::Damaged | ChannelState::Interrupted => {
-            ("Repair required", "Some game files need attention.", DANGER)
-        }
-        _ => return None,
-    })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegionConfirmation {
+enum RegionChange {
     Pending,
     Cancel,
-    UseLive,
+    ChangeLocation,
 }
 
-fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> RegionConfirmation {
-    let mut result = RegionConfirmation::Pending;
+/// Region-change branch: a region-bound Live install must never be reassigned
+/// silently, so the only action is to choose another install location.
+fn region_change_dialog(ctx: &egui::Context, notice: RegionNotice) -> RegionChange {
+    let mut result = RegionChange::Pending;
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
-        egui::Id::new("live-region-backdrop"),
+        egui::Id::new("region-change-backdrop"),
     ))
     .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(205));
-    egui::Window::new("live-region-confirmation")
+    egui::Window::new("region-change-dialog")
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -3079,7 +2017,7 @@ fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> R
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(
             460.0_f32.min(ctx.content_rect().width() - 32.0),
-            260.0_f32,
+            300.0_f32.min(ctx.content_rect().height() - 32.0),
         ))
         .frame(
             egui::Frame::new()
@@ -3091,15 +2029,20 @@ fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> R
         .show(ctx, |ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new("Confirm your Live region")
-                        .color(INK)
-                        .font(FontId::new(24.0, bold_family())),
+                    RichText::new(format!(
+                        "This account uses {}",
+                        notice.account.routing_id()
+                    ))
+                    .color(INK)
+                    .font(FontId::new(23.0, bold_family())),
                 );
                 ui.add_space(12.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!(
-                            "Riot's authenticated account response selected {region}. Live releases are region-specific."
+                            "Your Live installation is for {}. Choose another install location for {}.",
+                            notice.installed.routing_id(),
+                            notice.account.routing_id()
                         ))
                         .color(MUTED)
                         .size(14.0),
@@ -3114,23 +2057,9 @@ fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> R
                     .inner_margin(egui::Margin::symmetric(16, 12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Account-derived region")
-                                    .color(MUTED)
-                                    .size(12.0),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(region.id())
-                                            .color(LIME)
-                                            .font(FontId::new(18.0, bold_family())),
-                                    );
-                                },
-                            );
-                        });
+                        summary_row(ui, "Current installation", notice.installed.routing_id());
+                        ui.add_space(8.0);
+                        summary_row(ui, "Detected region", notice.account.routing_id());
                     });
                 ui.add_space(22.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3139,11 +2068,11 @@ fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> R
                         &TONE_PRIMARY,
                         true,
                         Vec2::new(150.0, 46.0),
-                        primary_button("Use Live", 150.0),
+                        primary_button("Change location", 150.0),
                     )
                     .clicked()
                     {
-                        result = RegionConfirmation::UseLive;
+                        result = RegionChange::ChangeLocation;
                     }
                     if toned_button(
                         ui,
@@ -3154,30 +2083,209 @@ fn live_region_confirmation_dialog(ctx: &egui::Context, region: LiveRegion) -> R
                     )
                     .clicked()
                     {
-                        result = RegionConfirmation::Cancel;
+                        result = RegionChange::Cancel;
                     }
                 });
             });
         });
     if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-        RegionConfirmation::Cancel
+        RegionChange::Cancel
     } else {
         result
+    }
+}
+
+fn summary_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(MUTED).size(12.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(value)
+                    .color(LIME)
+                    .font(FontId::new(16.0, bold_family())),
+            );
+        });
+    });
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstallLocationAction {
+    None,
+    Browse,
+    Cancel,
+    Apply,
+}
+
+/// In-app install-location modal shared by `Install & play`, the Welcome
+/// `Change` action, Settings relocation, and the region-change branch.
+fn install_location_dialog(ctx: &egui::Context, state: &InstallLocation) -> InstallLocationAction {
+    let mut action = InstallLocationAction::None;
+    let size = Vec2::new(
+        480.0_f32.min(ctx.content_rect().width() - 32.0),
+        320.0_f32.min(ctx.content_rect().height() - 32.0),
+    );
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("install-location-backdrop"),
+    ))
+    .rect_filled(ctx.content_rect(), 0.0, Color32::from_black_alpha(205));
+    egui::Window::new("install-location-dialog")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(size)
+        .frame(
+            egui::Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, LINE))
+                .corner_radius(18)
+                .inner_margin(egui::Margin::same(24)),
+        )
+        .show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Choose install location")
+                        .color(INK)
+                        .font(FontId::new(22.0, bold_family())),
+                );
+                ui.add_space(10.0);
+                match state.intent {
+                    InstallIntent::ChangeRegion { account, installed } => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Your current folder holds a {} installation. Choose a different folder for {}.",
+                                    installed.routing_id(),
+                                    account.routing_id()
+                                ))
+                                .color(MUTED)
+                                .size(13.0),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    InstallIntent::Install | InstallIntent::Relocate => {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Spatula manages the game, downloads, and runtime files inside this folder.",
+                                )
+                                .color(MUTED)
+                                .size(13.0),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    let button_width = 104.0_f32;
+                    let path_width = (ui.available_width() - button_width - 10.0).max(80.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(21, 24, 24))
+                        .stroke(Stroke::new(1.0, LINE))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::symmetric(15, 13))
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new((path_width - 30.0).max(40.0), 22.0));
+                            let (path, color) = match &state.selected_root {
+                                Some(path) => (path.display().to_string(), INK),
+                                None => ("No folder selected".to_owned(), FAINT),
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(path).color(color).size(13.0))
+                                    .truncate(),
+                            );
+                        });
+                    if toned_button(
+                        ui,
+                        &TONE_SECONDARY,
+                        !state.applying,
+                        Vec2::new(button_width, 46.0),
+                        secondary_button_sized("Browse\u{2026}", button_width, 46.0),
+                    )
+                    .clicked()
+                    {
+                        action = InstallLocationAction::Browse;
+                    }
+                });
+                ui.add_space(12.0);
+                let (text, color) = install_validation_text(&state.validation);
+                ui.add(egui::Label::new(RichText::new(text).color(color).size(12.0)).wrap());
+                if let Some(error) = &state.error {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(RichText::new(error).color(DANGER).size(12.0)).wrap());
+                }
+                ui.add_space(20.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = matches!(state.validation, DraftValidation::Valid(_))
+                        && !state.applying;
+                    if toned_button(
+                        ui,
+                        &TONE_PRIMARY,
+                        ready,
+                        Vec2::new(160.0, 46.0),
+                        primary_button(
+                            if state.applying {
+                                "Applying\u{2026}"
+                            } else {
+                                "Use this folder"
+                            },
+                            160.0,
+                        ),
+                    )
+                    .clicked()
+                    {
+                        action = InstallLocationAction::Apply;
+                    }
+                    if toned_button(
+                        ui,
+                        &TONE_SECONDARY,
+                        !state.applying,
+                        Vec2::new(100.0, 46.0),
+                        secondary_button_sized("Cancel", 100.0, 46.0),
+                    )
+                    .clicked()
+                    {
+                        action = InstallLocationAction::Cancel;
+                    }
+                });
+            });
+        });
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        InstallLocationAction::Cancel
+    } else {
+        action
+    }
+}
+
+fn install_validation_text(validation: &DraftValidation) -> (String, Color32) {
+    match validation {
+        DraftValidation::Missing => ("Choose a folder to continue.".to_owned(), FAINT),
+        DraftValidation::Validating => (
+            "Checking folder safety and write access\u{2026}".to_owned(),
+            LIME,
+        ),
+        DraftValidation::Invalid(failure) => {
+            (format!("Cannot use this folder: {failure}."), DANGER)
+        }
+        DraftValidation::Valid(_) => ("Folder is ready.".to_owned(), GREEN),
     }
 }
 
 fn settings_dialog(
     ctx: &egui::Context,
     open: &mut bool,
-    change: &mut SettingsChange,
     config: &RuntimeConfig,
     model: &AppModel,
     operation: &OperationService,
 ) -> UiAction {
     let mut action = UiAction::None;
     let size = Vec2::new(
-        538.0_f32.min(ctx.content_rect().width() - 32.0),
-        488.0_f32.min(ctx.content_rect().height() - 32.0),
+        560.0_f32.min(ctx.content_rect().width() - 32.0),
+        620.0_f32.min(ctx.content_rect().height() - 32.0),
     );
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
@@ -3205,12 +2313,9 @@ fn settings_dialog(
                 }),
         )
         .show(ctx, |ui| {
-            ui.set_min_size(Vec2::new(size.x - 44.0, size.y - 32.0));
-            let running = operation.is_busy() || model.operation.is_active() || change.applying;
-            let selected_root = change
-                .selected_root
-                .as_deref()
-                .unwrap_or_else(|| config.storage.data_root());
+            ui.set_min_width(size.x - 44.0);
+            let running = operation.is_busy() || model.operation.is_active();
+            let can_relocate = config.source != ConfigurationSource::Environment && !running;
             tui(ui, ui.id().with("settings-layout"))
                 .reserve_available_space()
                 .style(taffy::Style {
@@ -3259,7 +2364,7 @@ fn settings_dialog(
                                 true,
                                 Vec2::splat(38.0),
                                 egui::Button::new(
-                                    RichText::new("×")
+                                    RichText::new("\u{00d7}")
                                         .color(INK)
                                         .font(FontId::new(18.0, bold_family())),
                                 )
@@ -3274,47 +2379,19 @@ fn settings_dialog(
                     taffy_divider(tui, 15.0);
                     tui.style(taffy::Style {
                         flex_direction: taffy::FlexDirection::Column,
-                        gap: length(19.0_f32),
+                        gap: length(11.0_f32),
                         margin: taffy::Rect {
-                            top: length(26.0_f32),
+                            top: length(24.0_f32),
                             ..length(0.0_f32)
                         },
                         size: taffy::Size {
                             width: percent(1.0_f32),
-                            height: length(132.0_f32),
+                            height: auto(),
                         },
                         ..Default::default()
                     })
                     .add(|tui| {
-                        tui.style(taffy::Style {
-                            flex_direction: taffy::FlexDirection::Column,
-                            gap: length(7.0_f32),
-                            size: taffy::Size {
-                                width: percent(1.0_f32),
-                                height: length(63.0_f32),
-                            },
-                            ..Default::default()
-                        })
-                        .add(|tui| {
-                            tui.ui(|ui| setting_heading(ui, "Storage location"));
-                            tui.style(taffy::Style {
-                                size: taffy::Size {
-                                    width: percent(1.0_f32),
-                                    height: auto(),
-                                },
-                                ..Default::default()
-                            })
-                            .ui(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Game files, downloads, and the Linux compatibility runtime are managed under this folder.")
-                                            .color(MUTED)
-                                            .size(13.0),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
+                        tui.ui(|ui| setting_heading(ui, "Install location"));
                         tui.style(taffy::Style {
                             flex_direction: taffy::FlexDirection::Row,
                             align_items: Some(taffy::AlignItems::Center),
@@ -3348,68 +2425,128 @@ fn settings_dialog(
                                         ));
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(selected_root.display().to_string())
-                                                    .color(INK)
-                                                    .size(13.0),
+                                                RichText::new(
+                                                    config
+                                                        .storage
+                                                        .data_root()
+                                                        .display()
+                                                        .to_string(),
+                                                )
+                                                .color(INK)
+                                                .size(13.0),
                                             )
                                             .truncate(),
                                         );
                                     });
                             });
-                            let button_width = if change.selected_root.is_none() {
-                                122.0_f32
-                            } else {
-                                160.0_f32
-                            };
                             tui.style(taffy::Style {
                                 size: taffy::Size {
-                                    width: length(button_width),
+                                    width: length(96.0_f32),
                                     height: length(50.0_f32),
                                 },
                                 flex_shrink: 0.0,
                                 ..Default::default()
                             })
                             .ui(|ui| {
-                                if change.selected_root.is_none() {
-                                    if toned_button(
-                                        ui,
-                                        &TONE_SECONDARY,
-                                        config.source != ConfigurationSource::Environment
-                                            && !running
-                                            && !change.applying,
-                                        Vec2::new(122.0, 50.0),
-                                        secondary_button_sized("Change", 122.0, 50.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        action = UiAction::Pick(PickerTarget::Settings);
-                                    }
-                                } else if toned_button(
+                                if toned_button(
                                     ui,
-                                    &TONE_PRIMARY,
-                                    !running,
-                                    Vec2::new(160.0, 50.0),
-                                    primary_button(
-                                        if change.applying {
-                                            "Saving..."
-                                        } else {
-                                            "Use this folder"
-                                        },
-                                        160.0,
-                                    ),
+                                    &TONE_SECONDARY,
+                                    can_relocate,
+                                    Vec2::new(96.0, 50.0),
+                                    secondary_button_sized("Change", 96.0, 50.0),
                                 )
                                 .clicked()
                                 {
-                                    action = UiAction::ApplySettings;
+                                    action = UiAction::OpenInstallLocation(InstallIntent::Relocate);
                                 }
                             });
+                        });
+                    });
+                    taffy_divider(tui, 27.0);
+                    tui.style(taffy::Style {
+                        flex_direction: taffy::FlexDirection::Column,
+                        gap: length(9.0_f32),
+                        margin: taffy::Rect {
+                            top: length(24.0_f32),
+                            ..length(0.0_f32)
+                        },
+                        size: taffy::Size {
+                            width: percent(1.0_f32),
+                            height: auto(),
+                        },
+                        ..Default::default()
+                    })
+                    .add(|tui| {
+                        tui.ui(|ui| setting_heading(ui, "Channel"));
+                        tui.style(taffy::Style {
+                            flex_direction: taffy::FlexDirection::Row,
+                            gap: length(4.0_f32),
+                            size: taffy::Size {
+                                width: length(224.0_f32),
+                                height: length(40.0_f32),
+                            },
+                            ..Default::default()
+                        })
+                        .add(|tui| {
+                            for channel in [TftChannel::Live, TftChannel::Pbe] {
+                                let selected = channel == model.track.channel();
+                                tui.style(taffy::Style {
+                                    size: taffy::Size {
+                                        width: length(110.0_f32),
+                                        height: length(40.0_f32),
+                                    },
+                                    ..Default::default()
+                                })
+                                .ui(|ui| {
+                                    let label = match channel {
+                                        TftChannel::Live => "Live",
+                                        TftChannel::Pbe => "PBE",
+                                    };
+                                    let tone = if selected {
+                                        &TONE_SECONDARY
+                                    } else {
+                                        &TONE_GHOST
+                                    };
+                                    let color = if selected { INK } else { MUTED };
+                                    if toned_button(
+                                        ui,
+                                        tone,
+                                        can_relocate && !selected,
+                                        Vec2::new(110.0, 40.0),
+                                        egui::Button::new(
+                                            RichText::new(label)
+                                                .color(color)
+                                                .font(FontId::new(13.0, bold_family())),
+                                        )
+                                        .corner_radius(10),
+                                    )
+                                    .clicked()
+                                    {
+                                        action = UiAction::SelectChannel(channel);
+                                    }
+                                });
+                            }
+                        });
+                        tui.style(taffy::Style {
+                            size: taffy::Size {
+                                width: percent(1.0_f32),
+                                height: auto(),
+                            },
+                            ..Default::default()
+                        })
+                        .ui(|ui| {
+                            ui.label(
+                                RichText::new("Live uses your Riot region.")
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
                         });
                     });
                     taffy_divider(tui, 27.0);
                     settings_action_row(
                         tui,
                         "Installation tools",
-                        "Routine verification and repair are automatic.\nUse these only when troubleshooting.",
+                        "Routine verification and repair are automatic.",
                         156.0,
                         |ui| {
                             if toned_button(
@@ -3429,7 +2566,7 @@ fn settings_dialog(
                     settings_action_row(
                         tui,
                         "Sign-in data",
-                        "Delete the entire dedicated browser profile.\nYou will need to sign in again.",
+                        "Delete the dedicated browser profile and account record.",
                         168.0,
                         |ui| {
                             if toned_button(
@@ -3437,12 +2574,7 @@ fn settings_dialog(
                                 &TONE_DANGER,
                                 !running,
                                 Vec2::new(168.0, 50.0),
-                                secondary_button_colored(
-                                    "Clear sign-in data",
-                                    168.0,
-                                    50.0,
-                                    DANGER,
-                                ),
+                                secondary_button_colored("Clear sign-in data", 168.0, 50.0, DANGER),
                             )
                             .clicked()
                             {
@@ -3450,6 +2582,34 @@ fn settings_dialog(
                             }
                         },
                     );
+                    if let Some(foot) = installation_foot(model) {
+                        tui.style(taffy::Style {
+                            margin: taffy::Rect {
+                                top: length(22.0_f32),
+                                ..length(0.0_f32)
+                            },
+                            size: taffy::Size {
+                                width: percent(1.0_f32),
+                                height: auto(),
+                            },
+                            ..Default::default()
+                        })
+                        .ui(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(foot).color(FAINT).size(12.0));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Clearing sign-in data signs you out.")
+                                                .color(FAINT)
+                                                .size(11.0),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    }
                 });
         });
     if close {
@@ -3698,8 +2858,76 @@ fn paint_hero_art(ui: &egui::Ui, rect: egui::Rect, texture: &egui::TextureHandle
         .uv(cover_uv(rect, size))
         .corner_radius(20)
         .paint_at(ui, rect);
-    ui.painter()
-        .rect_filled(rect, 20.0, Color32::from_rgba_unmultiplied(7, 16, 16, 115));
+    paint_hero_scrim(ui, rect);
+}
+
+/// Bottom-fading and left-side scrim over the launcher artwork, so the
+/// left/bottom copy stays legible without a nested card behind it. Painted as a
+/// single gradient mesh rather than stacked translucent strips, which removes
+/// the visible banding and the darker overlap where the two scrims met.
+fn paint_hero_scrim(ui: &egui::Ui, rect: egui::Rect) {
+    const COLS: usize = 48;
+    const ROWS: usize = 64;
+    let mut mesh = egui::Mesh::default();
+    mesh.reserve_vertices((COLS + 1) * (ROWS + 1));
+    mesh.reserve_triangles(COLS * ROWS * 2);
+    for row in 0..=ROWS {
+        let v = row as f32 / ROWS as f32;
+        for col in 0..=COLS {
+            let u = col as f32 / COLS as f32;
+            let alpha = 1.0 - (1.0 - scrim_bottom_alpha(v)) * (1.0 - scrim_left_alpha(u));
+            mesh.colored_vertex(
+                egui::pos2(
+                    rect.left() + rect.width() * u,
+                    rect.top() + rect.height() * v,
+                ),
+                Color32::from_rgba_unmultiplied(7, 12, 12, (alpha * 255.0).round() as u8),
+            );
+        }
+    }
+    let stride = (COLS + 1) as u32;
+    for row in 0..ROWS as u32 {
+        for col in 0..COLS as u32 {
+            let top_left = row * stride + col;
+            let top_right = top_left + 1;
+            let bottom_left = top_left + stride;
+            let bottom_right = bottom_left + 1;
+            mesh.add_triangle(top_left, top_right, bottom_left);
+            mesh.add_triangle(top_right, bottom_right, bottom_left);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    // The artwork is rounded; paint the panel ground back over the four corner
+    // triangles so the square scrim does not darken them.
+    ui.painter().rect_stroke(
+        rect,
+        20.0,
+        Stroke::new(20.0, BACKGROUND),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// Vertical scrim strength, following the design's stops: a clear top easing
+/// into a strong bottom fade.
+fn scrim_bottom_alpha(y: f32) -> f32 {
+    let y = y.clamp(0.0, 1.0);
+    if y <= 0.20 {
+        0.08
+    } else if y <= 0.48 {
+        lerp_alpha(0.08, 0.28, (y - 0.20) / 0.28)
+    } else {
+        lerp_alpha(0.28, 0.94, (y - 0.48) / 0.52)
+    }
+}
+
+/// Horizontal scrim strength: a subtle left edge fading out by ~70% width.
+fn scrim_left_alpha(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    0.25 * (1.0 - x / 0.70).clamp(0.0, 1.0)
+}
+
+fn lerp_alpha(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
 }
 
 fn paint_login_art(ui: &egui::Ui, rect: egui::Rect, texture: &egui::TextureHandle) {
@@ -3738,12 +2966,98 @@ fn cover_uv(rect: egui::Rect, image: Vec2) -> egui::Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channel::ReleaseTrack;
+
+    fn model_for(track: ReleaseTrack) -> AppModel {
+        AppModel::from_snapshot_for(OperationSnapshot::idle(), track)
+    }
 
     #[test]
-    fn onboarding_starts_without_a_persisted_or_selected_path() {
-        let draft = OnboardingDraft::default();
-        assert_eq!(draft.step, OnboardingStep::Storage);
-        assert_eq!(draft.selected_root, None);
-        assert_eq!(draft.validation, DraftValidation::Missing);
+    fn launcher_actions_follow_the_channel_state() {
+        for (state, expected) in [
+            (ChannelState::Absent, "Install & play"),
+            (ChannelState::Current, "Play"),
+            (ChannelState::Outdated, "Update & play"),
+            (ChannelState::Damaged, "Repair & play"),
+            (ChannelState::Interrupted, "Repair & play"),
+        ] {
+            let mut model = model_for(ReleaseTrack::pbe());
+            model.channel.state = state;
+            assert_eq!(launcher_action_label(&model), expected);
+        }
+    }
+
+    #[test]
+    fn repair_state_carries_the_attention_note() {
+        let mut model = model_for(ReleaseTrack::pbe());
+        model.channel.state = ChannelState::Damaged;
+        assert_eq!(
+            idle_note(&model).map(|(note, _)| note),
+            Some("Some game files need attention.")
+        );
+        model.channel.state = ChannelState::Current;
+        assert!(idle_note(&model).is_none());
+    }
+
+    #[test]
+    fn internal_phases_map_to_named_launcher_activities() {
+        assert_eq!(
+            LauncherActivity::from_operation(
+                Some(OperationRequest::Inspect),
+                OperationPhase::ResolvingTarget,
+                None,
+            ),
+            LauncherActivity::CheckingUpdates
+        );
+        assert_eq!(
+            LauncherActivity::from_operation(
+                Some(OperationRequest::Run),
+                OperationPhase::ReconcilingInstallation,
+                Some(ProgressStage::Download),
+            ),
+            LauncherActivity::Downloading
+        );
+        assert_eq!(
+            LauncherActivity::from_operation(
+                Some(OperationRequest::Run),
+                OperationPhase::ReconcilingInstallation,
+                Some(ProgressStage::Materialize),
+            ),
+            LauncherActivity::Installing
+        );
+        assert_eq!(
+            LauncherActivity::from_operation(
+                Some(OperationRequest::Run),
+                OperationPhase::AcquiringAuthorization,
+                None,
+            ),
+            LauncherActivity::SigningIn
+        );
+        assert_eq!(
+            LauncherActivity::from_operation(
+                Some(OperationRequest::Run),
+                OperationPhase::SupervisingStartup,
+                Some(ProgressStage::Supervise),
+            ),
+            LauncherActivity::StartingTft
+        );
+        assert!(LauncherActivity::Downloading.determinate());
+        assert!(!LauncherActivity::CheckingUpdates.determinate());
+    }
+
+    #[test]
+    fn details_installation_text_names_channel_and_region() {
+        let pbe = model_for(ReleaseTrack::pbe());
+        assert_eq!(installation_text(&pbe), "PBE");
+        let live = model_for(ReleaseTrack::live(LiveRegion::Br1));
+        assert_eq!(installation_text(&live), "Live \u{00b7} BR");
+    }
+
+    #[test]
+    fn install_intent_is_default_relocate_and_not_open() {
+        let prompt = InstallLocation::default();
+        assert!(!prompt.open);
+        assert_eq!(prompt.intent, InstallIntent::Relocate);
+        assert!(!prompt.is_busy());
     }
 }

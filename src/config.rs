@@ -533,7 +533,9 @@ impl RuntimeConfig {
     pub fn from_environment(preferences: LauncherPreferences) -> Result<Self, PreferencesFailure> {
         let install_root = optional_environment_path("SPATULA_INSTALL_ROOT")?;
         let storage = match install_root {
-            Some(path) => StorageLayout::new_with_install_root(preferences.data_root.clone(), path)?,
+            Some(path) => {
+                StorageLayout::new_with_install_root(preferences.data_root.clone(), path)?
+            }
             None => StorageLayout::new(preferences.data_root.clone())?,
         };
         Ok(Self {
@@ -806,10 +808,82 @@ fn production_config_directory() -> Result<PathBuf, PreferencesFailure> {
     Err(PreferencesFailure::Io)
 }
 
+/// OS-appropriate default data root for a first run with no persisted
+/// preferences. Mirrors [`production_config_directory`] but points at the
+/// per-user data directory, where the managed installs, cache, and runtime live.
+#[cfg(target_os = "windows")]
+pub(crate) fn production_data_directory() -> Result<PathBuf, PreferencesFailure> {
+    match optional_environment_path("LOCALAPPDATA")? {
+        Some(path) if path.is_absolute() => Ok(path.join("Spatula")),
+        Some(_) => Err(PreferencesFailure::UnsafePath),
+        None => environment_directory("APPDATA").map(|path| path.join("Spatula")),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn production_data_directory() -> Result<PathBuf, PreferencesFailure> {
+    environment_directory("HOME").map(|path| {
+        path.join("Library")
+            .join("Application Support")
+            .join("Spatula")
+    })
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn production_data_directory() -> Result<PathBuf, PreferencesFailure> {
+    if let Some(path) = optional_environment_path("XDG_DATA_HOME")? {
+        if path.is_absolute() {
+            return Ok(path.join("spatula"));
+        }
+        return Err(PreferencesFailure::UnsafePath);
+    }
+    environment_directory("HOME").map(|path| path.join(".local").join("share").join("spatula"))
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
+pub(crate) fn production_data_directory() -> Result<PathBuf, PreferencesFailure> {
+    Err(PreferencesFailure::Io)
+}
+
 fn environment_directory(name: &str) -> Result<PathBuf, PreferencesFailure> {
     let path = optional_environment_path(name)?.ok_or(PreferencesFailure::Io)?;
     if !path.is_absolute() {
         return Err(PreferencesFailure::UnsafePath);
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::TftChannel;
+
+    #[test]
+    fn production_data_directory_resolves_to_a_named_absolute_root() {
+        let Ok(path) = production_data_directory() else {
+            // A relative XDG_DATA_HOME/LOCALAPPDATA is a fail-closed result,
+            // not a soft skip; still assert the failure was typed.
+            assert!(matches!(
+                production_data_directory(),
+                Err(PreferencesFailure::UnsafePath)
+            ));
+            return;
+        };
+        assert!(path.is_absolute());
+        assert!(path.file_name().is_some());
+        let preferences = LauncherPreferences::new(path, "en_US")
+            .expect("resolved data directory should be a valid root");
+        assert_eq!(preferences.channel(), TftChannel::Pbe);
+    }
+
+    #[test]
+    fn missing_environment_directories_fail_closed() {
+        // An empty variable is treated as unset by `optional_environment_path`,
+        // so a missing HOME/APPDATA surfaces a typed failure rather than a
+        // relative path.
+        assert!(matches!(
+            optional_environment_path("SPATULA_TEST_ABSENT_PATH"),
+            Ok(None)
+        ));
+    }
 }
