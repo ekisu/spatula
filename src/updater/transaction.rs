@@ -1658,8 +1658,11 @@ fn sync_tree(root: &Path) -> Result<(), LauncherError> {
         if metadata.is_dir() {
             sync_tree(&entry.path())?;
         } else if metadata.is_file() {
-            File::open(entry.path())
-                .and_then(|file| file.sync_all())
+            #[cfg(windows)]
+            let file = OpenOptions::new().write(true).open(entry.path());
+            #[cfg(not(windows))]
+            let file = File::open(entry.path());
+            file.and_then(|file| file.sync_all())
                 .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         }
     }
@@ -2013,6 +2016,20 @@ mod tests {
     use crate::updater::parsing::{Bundle, RmanChunk};
     use crate::updater::{Chunk, ManagedFile};
     use tempfile::TempDir;
+
+    #[test]
+    fn sync_tree_flushes_nested_files_without_changing_contents() {
+        let temporary = TempDir::new().unwrap();
+        let nested = temporary.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let path = nested.join("staged.bin");
+        let content = b"staged content";
+        fs::write(&path, content).unwrap();
+
+        sync_tree(temporary.path()).unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), content);
+    }
 
     fn encoded_chunk(content: &[u8], bundle_id: u64, offset: u64) -> (RmanChunk, Vec<u8>) {
         let digest = blake3::hash(content);
