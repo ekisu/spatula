@@ -1,11 +1,20 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(windows, feature = "windows-client-config-proxy")
+))]
 mod config_proxy;
 mod settings;
 mod supervisor;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(windows, feature = "windows-client-config-proxy")
+))]
 pub use config_proxy::run_client_config_proxy_if_invoked;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(windows, feature = "windows-client-config-proxy")
+))]
 pub(crate) use config_proxy::{ClientConfigProxy, ProxyError};
 pub(crate) use settings::CLIENT_CONFIG_URL;
 pub(crate) use settings::KeyPairPolicy;

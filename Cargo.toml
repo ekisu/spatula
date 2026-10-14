@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [features]
 inspection = ["eframe/inspection"]
+windows-client-config-proxy = []
 
 [dependencies]
 base64 = "0.22"
@@ -44,8 +45,10 @@ tiny_http = "0.12"
 x11-dl = "=2.21.0"
 
 [target.'cfg(windows)'.dependencies]
+tiny_http = "0.12"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",

@@ -1,5 +1,8 @@
 fn main() {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(windows, feature = "windows-client-config-proxy")
+    ))]
     if let Some(status) = spatula::client::run_client_config_proxy_if_invoked() {
         std::process::exit(status);
     }

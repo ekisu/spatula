@@ -1,6 +1,10 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
+#[cfg(target_os = "linux")]
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -10,6 +14,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 use fs2::FileExt;
 use serde_json::Value;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -18,6 +23,9 @@ use url::Url;
 use crate::channel::TftChannel;
 
 use super::CLIENT_CONFIG_URL;
+
+#[cfg(windows)]
+mod windows;
 
 const PROXY_MODE: &str = "--spatula-client-config-proxy";
 const CONFLICT_MARKER: &str = "conflict";
@@ -116,6 +124,8 @@ impl ClientConfigProxy {
                 Ok(())
             });
         }
+        #[cfg(windows)]
+        windows::detach(&mut command);
         let mut child = command.spawn().map_err(|_| ProxyError::Start)?;
         let stdout = child.stdout.take().ok_or(ProxyError::Start)?;
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -172,6 +182,7 @@ impl ClientConfigProxy {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn reset_persistence(path: &Path) -> Result<(), ProxyError> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
@@ -187,8 +198,19 @@ impl ClientConfigProxy {
             .map_err(|_| ProxyError::Persistence)
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn prefix_in_use(prefix: &Path) -> bool {
         !prefix_process_ids(prefix).is_empty()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn managed_installations_in_use(installs: &Path) -> Result<bool, ProxyError> {
+        windows::managed_installations_in_use(installs)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn reset_persistence(path: &Path) -> Result<(), ProxyError> {
+        windows::reset_persistence(path)
     }
 }
 
@@ -263,7 +285,18 @@ fn run_proxy(prefix: &Path, lease_path: &Path, channel: TftChannel) -> i32 {
             Ok(None) => {}
             Err(_) => return 1,
         }
-        if ClientConfigProxy::prefix_in_use(prefix) {
+        #[cfg(target_os = "linux")]
+        let in_use = ClientConfigProxy::prefix_in_use(prefix);
+        #[cfg(windows)]
+        let in_use = match ClientConfigProxy::managed_installations_in_use(prefix) {
+            Ok(in_use) => in_use,
+            Err(_) => {
+                // An unresolved matching image must not release the shared lease.
+                empty_since = None;
+                continue;
+            }
+        };
+        if in_use {
             client_seen = true;
             empty_since = None;
         } else if client_seen {
@@ -458,6 +491,7 @@ fn valid_managed_path(path: &Path) -> bool {
             .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
+#[cfg(target_os = "linux")]
 fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
     let file = OpenOptions::new()
         .read(true)
@@ -482,6 +516,12 @@ fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
     Ok(file)
 }
 
+#[cfg(windows)]
+fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
+    windows::open_launch_lease(path)
+}
+
+#[cfg(target_os = "linux")]
 fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
     let expected = prefix.as_os_str().as_bytes();
     let mut found = Vec::new();
@@ -546,9 +586,14 @@ mod tests {
 
     #[test]
     fn malformed_existing_player_policy_fails_closed() {
-        let body = serde_json::json!({PLAYER_POLICY_KEYS[0]: "true"});
-        assert!(mutate_player_policy(&serde_json::to_vec(&body).unwrap()).is_err());
+        for key in PLAYER_POLICY_KEYS {
+            for invalid in [serde_json::json!("true"), Value::Null, serde_json::json!(1)] {
+                let body = serde_json::json!({key: invalid});
+                assert!(mutate_player_policy(&serde_json::to_vec(&body).unwrap()).is_err());
+            }
+        }
         assert!(mutate_player_policy(b"[]").is_err());
+        assert!(mutate_player_policy(b"not-json").is_err());
     }
 
     #[test]
@@ -589,6 +634,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn persistence_reset_removes_stale_cache_and_recreates_private_directory() {
         let temporary = TempDir::new().unwrap();
@@ -607,6 +653,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn persistence_reset_refuses_a_symlink() {
         use std::os::unix::fs::symlink;

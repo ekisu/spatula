@@ -397,6 +397,31 @@ mod tests {
     }
 
     #[test]
+    fn proxy_routing_does_not_change_the_platform_default_keypair_policy() {
+        let paths = ClientSettingsPaths {
+            persistence: PathBuf::from("C:/data/persistence"),
+            integration: PathBuf::from("C:/data/integration"),
+            sessions: PathBuf::from("C:/data/sessions"),
+        };
+        let settings = RiotGamesApiSettings::build_with_policy(
+            "one-use-secret",
+            "en_US",
+            "session-id",
+            &paths,
+            KeyPairPolicy::PlatformDefault,
+            "http://127.0.0.1:29150",
+            ReleaseTrack::pbe(),
+        )
+        .unwrap();
+        let decoded = URL_SAFE_NO_PAD
+            .decode(settings.encoded.0.as_bytes())
+            .unwrap();
+        let value: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(value["client-config"]["url"], "http://127.0.0.1:29150");
+        assert!(value.get("keypair").is_none());
+    }
+
+    #[test]
     fn current_platform_selects_bypass_only_on_linux() {
         let expected = if cfg!(target_os = "linux") {
             KeyPairPolicy::LinuxActiveBypass
