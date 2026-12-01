@@ -83,9 +83,8 @@ this glossary.
   file set. Its presence distinguishes an owned install from a foreign one.
 - **Verification cache** - `verification.sqlite3` at the data root, keyed by
   (generation, manifest sha, path). Quick checks reuse an entry only when the
-  platform file identity/size/mtime still match; explicit verification and
-  staging/promotion always content-verify. It is a persistent performance
-  optimization, not a trust input.
+  platform file stamp still matches. Explicit verification and staging always
+  read content; post-promotion validation never trusts the persisted cache.
 - **Bundle work set** - the RBUN blobs and byte-range partials under `cache/`,
   kept only while a reconcile is in flight (so retries resume) and cleared
   after a successful commit. Stale bundles are purged at the start of the next
@@ -99,8 +98,10 @@ this glossary.
   journal's presence also classifies an install as `Interrupted`, unless its
   pinned track or active state belongs to another region, which is `Foreign`.
 - **Verify before promote / verify before commit** - the staged generation is
-  content-verified before it replaces the root, and the now-active generation
-  is content-verified again (Deep) before the transaction commits.
+  fully content-verified before it replaces the root. Before commit, the active
+  tree and install state are checked against the same target. Only an unchanged
+  file matching the current transaction's in-memory staging stamp can avoid
+  another hash. Recovery without that evidence uses Deep verification.
 - **Downgrade refusal** - a target with a comparable, older release version
   than the installed generation is refused as untrusted.
 - **One-use authorization code / PKCE verifier** - the Riot OAuth

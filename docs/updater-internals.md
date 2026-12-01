@@ -34,8 +34,9 @@ pinned signing key
 This is a *trust dependency* ordering, not a temporal pipeline. Selection
 ("selected file layout") happens during discovery, before any content bytes are
 fetched; compressed-frame and chunk verification happen during materialization.
-The hard content gates are the staged-generation verification
-(before promotion) and the active-generation verification (before commit).
+Staged-generation verification hashes the entire selected content before
+promotion. Active-generation validation checks the promoted tree before commit
+and rehashes files that do not match qualifying staging evidence.
 
 ## Discovery (from client config to a trusted manifest)
 
@@ -128,6 +129,11 @@ signed blob, bundles, chunks, flag strings, and files.
   offset, decompresses, and verifies content addressing: the **chunk id is the
   first 8 bytes of the BLAKE3 hash of the decompressed chunk**. Chunks are
   content-addressed by construction.
+- The updater derives IDs of all-zero chunks at power-of-two sizes from 1 byte
+  through 8 MiB. It generates those bytes only when both the ID and the size
+  match the authenticated manifest and selected chunk. They need no local or
+  CDN source, although a coalesced range may incidentally include their frames.
+  The normal generation verification still reads and hashes the output.
 
 ## Verification cache
 
@@ -152,7 +158,15 @@ Rules enforced in `health.rs`:
   **without hashing**; any drift forces full content verification.
 - **Deep mode never reads the cache**; it always hashes content.
 - **Staged verification** is always uncached.
-- **Active-generation verification** (before commit) is always Deep.
+- **Active-generation validation** (before commit) rechecks the promoted install
+  state and inventories the whole tree. During uninterrupted reconcile, Linux
+  and macOS may reuse current-transaction stamps from the uncached staging
+  pass: device, inode, length, mtime, and ctime must all match, and the ctime
+  must have a nonzero subsecond component. Files without qualifying stamps
+  and files whose stamps changed are rehashed.
+  Windows and recovery without the in-memory stamps still Deep-verify.
+  This gate never loads stamp evidence from SQLite; it can refresh SQLite
+  after validation to speed up ordinary Quick inspection.
 - A cache miss or cache-open failure falls back to content verification
   (warn-only; the operation never fails because the cache is broken).
 - Refresh is transactional (replace for a `Current` outcome) or an
@@ -162,9 +176,9 @@ Rules enforced in `health.rs`:
 
 ## Health inspection and classification
 
-`health.rs` classifies an install. `VerificationMode::Quick` (the routine
-inspect) vs `VerificationMode::Deep` (explicit verify, staged verify,
-verify-before-commit).
+`health.rs` classifies an install. Routine Quick inspection uses the persistent
+cache. Explicit Deep verification and the uncached staging scan read every
+file. Promoted validation has its own transaction-scoped evidence policy.
 
 Top-level gates (`inspect`), in order: cancellation, unfinished journal
 (`Interrupted`, or `Foreign` when the journal/active state belongs to another
@@ -188,6 +202,10 @@ BLAKE3 prefix mismatches, size mismatches, trailing bytes exist, or the
 post-read stat no longer matches the pre-read stat (the file changed while being
 verified).
 
+Sequential verification reads ahead into a bounded buffer and hashes each chunk
+directly from that buffer. Read-ahead does not move the authenticated chunk
+boundaries or change EOF, cancellation, or pre/post file identity checks.
+
 ## Transaction and reconcile
 
 `transaction.rs` owns the single reconciliation engine behind `Ensure`,
@@ -208,6 +226,19 @@ Reconcile keeps this local-chunk selection and range plan within its root-lock
 lifetime instead of re-hashing candidates to rebuild it. Copy-time local-chunk
 verification and both generation-verification gates remain independent checks;
 a public preview plan is never reused as execution authority.
+
+Local-source planning indexes needed chunk IDs, then walks installed files in
+path and byte-offset order. It stores only verified winners, not every repeated
+occurrence. A corrupt candidate leaves the ID pending so a later copy can still
+supply it. The existing schema 1 authenticated-layout and same-index hints are
+merged per file; they are still content-checked before selection.
+
+For an outdated install, locked reconcile can defer source verification for an
+ID only when every occurrence that needs reconstruction has a same-offset
+clone hint. Public plans still verify sources, as do repairs of the current
+generation. A shifted or unclonable-by-layout occurrence keeps the entire ID
+in the normal plan. Deferred IDs are not read from the installed tree or
+requested during acquisition merely as a fallback for a healthy staged clone.
 
 ### Preflight
 
@@ -235,13 +266,20 @@ contention) and is fully journaled:
 6. Journal written at `Prepare` phase.
 7. The body: create staging; copy the excluded-path directories (user data) and
    reusable files; fetch required compressed ranges; materialize each required
-   file from range artifacts and verified local chunks via `.spatula-part` temp
-   files; **staged-tree
+   file from range artifacts, verified local chunks, and optionally retained
+   bytes on a copy-on-write clone, via `.spatula-part` temp
+   files. If a deferred chunk has no usable source or the staging hash check
+   finds a mismatch at an unchecked inherited position, discard only staging
+   and replan once without deferral under the same lock and `Prepare` journal.
+   Re-run disk preflight and reuse matching cached ranges. Missing/extra files,
+   metadata drift, cancellation, and mismatches in ordinary writes do not
+   trigger the clone retry.
+   **Staged-tree
    verification (uncached) must be `Current` else `UntrustedRelease`**; write
    `InstallState` into staging and reload it (round-trip validation); fsync the
    tree; journal to `Backup`; rename old root to backup; journal to `Promote`;
-   rename staging to root; journal to `Validate`; **active-tree verification
-   (Deep) must be `Current` else `UnresolvedTransaction`**; journal to
+   rename staging to root; journal to `Validate`; **active validation against the
+   current staging proof must be `Current` else `UnresolvedTransaction`**; journal to
    `Commit`; journal to `Cleanup`; delete backup, clear the bundle work set,
    then delete the journal.
 8. Final report comes from a Quick inspect (a reporting pass, not a fresh
@@ -281,7 +319,7 @@ only for the duration of a reconcile, not as a persistent cache:
 - Materialization validates each compressed frame boundary, decoded size, and
   BLAKE3 chunk id. A corrupt complete range is deleted on failure so the next
   reconcile downloads it again.
-- Once the active tree has passed its Deep verification and the journal has
+- Once the active tree has passed validation and the journal has
   advanced to `Cleanup` (a "successful commit"), `clear_work_set` deletes every
   bundle and partial. A failure there propagates and leaves the journal at
   `Cleanup`, so the next run's `recover` finishes it. Rollback and interruption
@@ -297,7 +335,7 @@ only for the duration of a reconcile, not as a persistent cache:
   old root.
 - Journal at `Promote`/`Validate`: re-run active-tree verification (Deep).
   Success keeps the active tree; failure rolls back to the backup.
-- Journal at `Commit`/`Cleanup`: the active tree already passed Deep verification.
+- Journal at `Commit`/`Cleanup`: the active tree already passed validation.
   A valid matching generation is retained and cleanup finishes without comparing
   it to a newer discovered release; otherwise recovery restores an available
   backup or fails closed without deleting the only active tree.
@@ -337,6 +375,17 @@ copying a whole reusable file or excluded regular file first attempts a Btrfs/
 XFS `FICLONE` into a distinct create-new destination, preserves permissions,
 and removes a failed clone destination before falling back to `fs::copy`.
 Other platforms use `fs::copy`; managed files are never hardlinked.
+
+On Linux and the macOS headless benchmark, a replacement can also start from a
+copy-on-write clone. A schema 2/3 record must predict that at least 16 MiB and at
+least half of the replacement file retain the same chunk ID, size, and offset.
+The record is only a hint. In the optimistic attempt, inherited bytes are first
+hashed by the uncached staging-tree gate, not while constructing the draft.
+Other locally copied and downloaded chunks still receive their usual copy-time
+or decoding checks. A verified reconstruction attempt still checks the clone
+while materializing and uses its already-planned local or CDN source for a
+mismatch. The staging space budget remains conservative, both generation gates
+remain mandatory, and the installed file is never opened for writing.
 
 ## Install state
 

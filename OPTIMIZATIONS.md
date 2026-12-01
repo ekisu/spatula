@@ -9,7 +9,7 @@ rather than increasing transfer or disk concurrency:
   produced by its own planning pass. It no longer hashes those candidates a
   second time merely to rebuild the same plan. Public preview plans are still
   separate from execution, and materialization re-verifies local bytes while
-  copying. Staged verification and active Deep verification remain mandatory.
+  copying. At the time, both verification gates still hashed all content.
 - Local-chunk planning indexes target sizes and legacy records instead of
   repeatedly scanning all target chunks and installed files for each candidate.
 - A healthy Quick inspection skips the verification-cache DELETE/INSERT
@@ -142,9 +142,11 @@ optimized trial; it is excluded. The completed first result was preserved, the
 abandoned disposable root removed, and one replacement trial completed. All four
 accepted inventories match, including across the resumed command.
 
-The remaining largest stages are serial materialization and the two mandatory
+At that point the largest local stages were serial materialization and the two
 verification gates. Prior parallel-materialization experiments regressed on this
-host's spinning disk, so worker counts and verification policy remain unchanged.
+host's spinning disk. In the later [MacBook/APFS comparison](docs/benchmarks/real-pbe-update.md#follow-up-validate-promoted-files-against-their-staging-stamps),
+using in-memory staging stamps reduced median active validation from 16.82 s
+to 0.22 s while retaining the full staging check and both gates.
 
 Run this separately from offline checks, with an existing scratch parent on the
 source's reflink-capable filesystem:
@@ -287,8 +289,9 @@ The updater now records per-substage wall time for PBE reconcile
 staging setup before any download), `acquisition` (verified range downloads),
 `materialize` (staged file reconstruction), `staged_verify` (full staging tree
 check), `flush` (the durability barrier over the staged tree), `promote`
-(backup/promote renames), `deep_verify` (active Deep verification of the
-promoted tree), and `cleanup` (backup removal, work-set clearing, and the final
+(backup/promote renames), `deep_verify` (active validation of the promoted
+tree, using qualifying staging stamps when available), and `cleanup` (backup
+removal, work-set clearing, and the final
 report). `reconcile` logs them at info level, and the live benchmark records
 them alongside `RuntimeTimings`, so the dominant PBE substage is measurable
 without profiling before the next PBE optimization.
@@ -585,10 +588,10 @@ be promoted into a trust input.
    crash-resume guarantee. Each range currently syncs its file and cache
    directory; a Linux batch barrier could reduce stalls, but this changes resume
    durability rather than content trust and has no measured benefit yet.
-6. If repeated measurements show the two mandatory tree-verification gates are a
-   critical path, evaluate larger read buffers, storage-aware bounded parallel
-   hashing, and traversal/read ordering. Never replace active Deep verification
-   with cache metadata or remove either staged or active trust gate.
+6. If repeated measurements show full staging verification is still a critical
+   path, evaluate larger read buffers, storage-aware bounded parallel hashing,
+   and traversal/read ordering. Keep both trust gates and never use persisted
+   cache metadata as evidence for the active gate.
 
 The current production decision is therefore: keep `3+1` for `Run`, keep four
 PBE workers and serial materialization for standalone updater operations, retain

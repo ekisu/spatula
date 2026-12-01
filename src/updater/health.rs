@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use crate::channel::ReleaseTrack;
@@ -12,17 +12,39 @@ use super::state::InstallState;
 use super::verification_cache::{CacheEntry, VerificationCache, metadata_stamp};
 
 #[derive(Clone, Copy)]
-pub(crate) enum VerificationMode {
+pub(crate) enum VerificationMode<'a> {
     Quick,
     Deep,
+    Promoted(&'a StagedVerification<'a>),
 }
 
-type CacheSession<'a> = (
-    &'a BTreeMap<String, CacheEntry>,
-    &'a mut BTreeMap<String, CacheEntry>,
-);
+type FileStamps = BTreeMap<String, CacheEntry>;
+
+// Only a successful, uncached staging check can construct this evidence.
+// It is tied to this target and never serialized or read from SQLite.
+pub(crate) struct StagedVerification<'a> {
+    target: &'a TrustedTarget,
+    files: FileStamps,
+}
+
+// Ordinary Quick inspection has its own existing cache policy. Require a
+// nonzero subsecond change time before accepting an in-memory stamp at commit; the
+// Windows stamp does not record change time, so promotion there still hashes.
+fn promotion_stamp_supported(metadata: &fs::Metadata) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ctime_nsec() != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = metadata;
+        false
+    }
+}
 
 const HASH_BUFFER: usize = 64 * 1024;
+pub(crate) const SEQUENTIAL_BUFFER: usize = 256 * 1024;
 
 pub(crate) fn hash_chunk(
     reader: &mut impl Read,
@@ -53,11 +75,37 @@ pub(crate) fn hash_chunk(
     Ok(Some(hasher.finalize()))
 }
 
+/// Hash directly from the read-ahead buffer. Only consume this chunk's bytes,
+/// even when the underlying read filled the buffer past its signed boundary.
+pub(crate) fn hash_buffered_chunk(
+    reader: &mut impl BufRead,
+    mut remaining: u64,
+    cancellation: &CancellationToken,
+) -> Result<Option<blake3::Hash>, LauncherError> {
+    let mut hasher = blake3::Hasher::new();
+    while remaining > 0 {
+        if cancellation.is_cancelled() {
+            return Err(LauncherError::of(FailureCode::Cancelled));
+        }
+        let available = reader
+            .fill_buf()
+            .map_err(|error| LauncherError::of(FailureCode::Filesystem).caused_by(error))?;
+        if available.is_empty() {
+            return Ok(None);
+        }
+        let take = remaining.min(available.len() as u64) as usize;
+        hasher.update(&available[..take]);
+        reader.consume(take);
+        remaining -= take as u64;
+    }
+    Ok(Some(hasher.finalize()))
+}
+
 pub(crate) fn inspect(
     root: &Path,
     verification_cache: &Path,
     target: &TrustedTarget,
-    mode: VerificationMode,
+    mode: VerificationMode<'_>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<HealthReport, LauncherError> {
@@ -125,13 +173,25 @@ pub(crate) fn inspect(
     )
 }
 
-pub(crate) fn inspect_tree(
+pub(crate) fn inspect_staging<'a>(
     root: &Path,
-    target: &TrustedTarget,
+    target: &'a TrustedTarget,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
-) -> Result<HealthReport, LauncherError> {
-    inspect_tree_inner(root, target, None, cancellation, progress)
+    chunk_mismatch: &mut dyn FnMut(&str, usize),
+) -> Result<(HealthReport, Option<StagedVerification<'a>>), LauncherError> {
+    let mut files = FileStamps::new();
+    let report = inspect_tree_inner(
+        root,
+        target,
+        ScanStamps::Staging(&mut files),
+        cancellation,
+        progress,
+        chunk_mismatch,
+    )?;
+    let proof = (report.classification == InstallationHealth::Current)
+        .then_some(StagedVerification { target, files });
+    Ok((report, proof))
 }
 
 pub(crate) fn inspect_tree_cached(
@@ -139,7 +199,7 @@ pub(crate) fn inspect_tree_cached(
     verification_cache: &Path,
     target: &TrustedTarget,
     generation: &str,
-    mode: VerificationMode,
+    mode: VerificationMode<'_>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<HealthReport, LauncherError> {
@@ -150,7 +210,7 @@ pub(crate) fn inspect_tree_cached(
             None
         }
     };
-    let cached = if matches!(mode, VerificationMode::Quick) {
+    let quick_stamps = if matches!(mode, VerificationMode::Quick) {
         cache
             .as_ref()
             .and_then(|cache| cache.load(generation, &target.manifest_sha256).ok())
@@ -158,17 +218,33 @@ pub(crate) fn inspect_tree_cached(
         None
     }
     .unwrap_or_default();
-    let mut verified = BTreeMap::new();
+    let cached = match mode {
+        VerificationMode::Promoted(staged) if std::ptr::eq(staged.target, target) => &staged.files,
+        _ => &quick_stamps,
+    };
+    let mut verified = FileStamps::new();
+    let mut reused = 0;
     let report = inspect_tree_inner(
         root,
         target,
-        Some((&cached, &mut verified)),
+        ScanStamps::Active {
+            candidates: cached,
+            verified: &mut verified,
+            reused: &mut reused,
+        },
         cancellation,
         progress,
+        &mut |_, _| {},
     )?;
+    if matches!(mode, VerificationMode::Promoted(_)) {
+        log::debug!(
+            "promotion: retained {reused} staged file stamps; rehashed {} files",
+            verified.len() - reused
+        );
+    }
     if let Some(cache) = cache.as_mut() {
         let result = if report.classification == InstallationHealth::Current {
-            if matches!(mode, VerificationMode::Quick) && cached == verified {
+            if matches!(mode, VerificationMode::Quick) && *cached == verified {
                 Ok(())
             } else {
                 cache.replace(generation, &target.manifest_sha256, &verified)
@@ -183,12 +259,22 @@ pub(crate) fn inspect_tree_cached(
     Ok(report)
 }
 
+enum ScanStamps<'a> {
+    Staging(&'a mut FileStamps),
+    Active {
+        candidates: &'a FileStamps,
+        verified: &'a mut FileStamps,
+        reused: &'a mut usize,
+    },
+}
+
 fn inspect_tree_inner(
     root: &Path,
     target: &TrustedTarget,
-    mut cache: Option<CacheSession<'_>>,
+    mut stamps: ScanStamps<'_>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
+    chunk_mismatch: &mut dyn FnMut(&str, usize),
 ) -> Result<HealthReport, LauncherError> {
     let mut actual = BTreeMap::new();
     inventory(root, root, &mut actual)?;
@@ -208,24 +294,43 @@ fn inspect_tree_inner(
         match actual.get(key) {
             None => report.missing.push(file.path.clone()),
             Some(path) => {
-                let cached = cache
-                    .as_ref()
-                    .and_then(|(cached, _)| cached.get(&file.path));
+                let candidate = match &stamps {
+                    ScanStamps::Staging(_) => None,
+                    ScanStamps::Active { candidates, .. } => candidates.get(&file.path),
+                };
                 let verified = verify_file(
                     path,
                     file,
-                    cached,
+                    candidate,
                     cancellation,
                     &mut completed,
                     total,
                     progress,
                 )?;
-                if let Some(entry) = verified {
-                    if let Some((_, entries)) = cache.as_mut() {
-                        entries.insert(file.path.clone(), entry);
+                match verified {
+                    FileVerification::Verified {
+                        entry,
+                        reused,
+                        promotable,
+                    } => match &mut stamps {
+                        ScanStamps::Staging(entries) if promotable => {
+                            entries.insert(file.path.clone(), entry);
+                        }
+                        ScanStamps::Staging(_) => {}
+                        ScanStamps::Active {
+                            verified,
+                            reused: count,
+                            ..
+                        } => {
+                            **count += usize::from(reused);
+                            verified.insert(file.path.clone(), entry);
+                        }
+                    },
+                    FileVerification::ChunkMismatch(index) => {
+                        chunk_mismatch(&file.path, index);
+                        report.damaged.push(file.path.clone());
                     }
-                } else {
-                    report.damaged.push(file.path.clone());
+                    FileVerification::Damaged => report.damaged.push(file.path.clone()),
                 }
             }
         }
@@ -249,6 +354,16 @@ fn inspect_tree_inner(
     Ok(report)
 }
 
+enum FileVerification {
+    Verified {
+        entry: CacheEntry,
+        reused: bool,
+        promotable: bool,
+    },
+    ChunkMismatch(usize),
+    Damaged,
+}
+
 fn verify_file(
     path: &Path,
     expected: &ManagedFile,
@@ -257,7 +372,7 @@ fn verify_file(
     completed: &mut u64,
     total: u64,
     progress: &mut dyn FnMut(OperationProgress),
-) -> Result<Option<CacheEntry>, LauncherError> {
+) -> Result<FileVerification, LauncherError> {
     if fs::symlink_metadata(path)
         .map_err(|source| {
             LauncherError::of(FailureCode::Filesystem)
@@ -269,7 +384,14 @@ fn verify_file(
     {
         return Err(LauncherError::of(FailureCode::UnsafePath));
     }
-    let mut file = File::open(path).map_err(|source| {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|source| {
         LauncherError::of(FailureCode::Filesystem)
             .caused_by(source)
             .note(format!("opening managed file {}", path.display()))
@@ -280,7 +402,7 @@ fn verify_file(
             .note(format!("reading metadata of {}", path.display()))
     })?;
     if !before.is_file() || before.file_type().is_symlink() || before.len() != expected.size() {
-        return Ok(None);
+        return Ok(FileVerification::Damaged);
     }
     let stamp = metadata_stamp(&file, &before)?;
     let entry = CacheEntry {
@@ -294,16 +416,27 @@ fn verify_file(
             completed: *completed,
             total: Some(total),
         });
-        return Ok(Some(entry));
+        let after = file
+            .metadata()
+            .map_err(|source| LauncherError::of(FailureCode::Filesystem).caused_by(source))?;
+        if metadata_stamp(&file, &after)? != entry.stamp {
+            return Ok(FileVerification::Damaged);
+        }
+        return Ok(FileVerification::Verified {
+            entry,
+            reused: true,
+            promotable: false,
+        });
     }
 
-    for chunk in &expected.chunks {
+    let mut file = BufReader::with_capacity(SEQUENTIAL_BUFFER, file);
+    for (index, chunk) in expected.chunks.iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(LauncherError::of(FailureCode::Cancelled));
         }
-        let digest = match hash_chunk(&mut file, chunk.size, cancellation)? {
+        let digest = match hash_buffered_chunk(&mut file, chunk.size, cancellation)? {
             Some(digest) => digest,
-            None => return Ok(None),
+            None => return Ok(FileVerification::Damaged),
         };
         let actual = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes"));
         *completed += chunk.size;
@@ -313,7 +446,7 @@ fn verify_file(
             total: Some(total),
         });
         if actual != chunk.id {
-            return Ok(None);
+            return Ok(FileVerification::ChunkMismatch(index));
         }
     }
     let mut trailing = [0];
@@ -323,17 +456,21 @@ fn verify_file(
             .note(format!("reading tail of managed file {}", path.display()))
     })? != 0
     {
-        return Ok(None);
+        return Ok(FileVerification::Damaged);
     }
-    let after = file.metadata().map_err(|source| {
+    let after = file.get_ref().metadata().map_err(|source| {
         LauncherError::of(FailureCode::Filesystem)
             .caused_by(source)
             .note(format!("re-reading metadata of {}", path.display()))
     })?;
-    if metadata_stamp(&file, &after)? != entry.stamp || after.len() != entry.size {
-        return Ok(None);
+    if metadata_stamp(file.get_ref(), &after)? != entry.stamp || after.len() != entry.size {
+        return Ok(FileVerification::Damaged);
     }
-    Ok(Some(entry))
+    Ok(FileVerification::Verified {
+        entry,
+        reused: false,
+        promotable: promotion_stamp_supported(&after),
+    })
 }
 
 fn inventory(
@@ -400,7 +537,28 @@ fn is_empty(root: &Path) -> Result<bool, LauncherError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_hash_consumes_only_the_requested_chunk() {
+        let mut reader = BufReader::with_capacity(4, &b"abcde123"[..]);
+        let token = CancellationToken::new();
+        assert_eq!(
+            hash_buffered_chunk(&mut reader, 5, &token).unwrap(),
+            Some(blake3::hash(b"abcde"))
+        );
+        assert_eq!(
+            hash_buffered_chunk(&mut reader, 3, &token).unwrap(),
+            Some(blake3::hash(b"123"))
+        );
+        assert_eq!(hash_buffered_chunk(&mut reader, 1, &token).unwrap(), None);
+        token.cancel();
+        assert_eq!(
+            hash_buffered_chunk(&mut reader, 1, &token),
+            Err(LauncherError::of(FailureCode::Cancelled))
+        );
+    }
     use crate::updater::{Chunk, ManagedFile};
+    use std::fs::File;
     use tempfile::TempDir;
 
     fn target(content: &[u8]) -> TrustedTarget {
@@ -422,6 +580,72 @@ mod tests {
                 }],
             )],
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn promotion_reuses_stamps_but_rehashes_a_changed_file() {
+        let temporary = TempDir::new().unwrap();
+        let staging = temporary.path().join("staging");
+        let root = temporary.path().join("managed");
+        let cache = temporary.path().join("verification.sqlite3");
+        let token = CancellationToken::new();
+        let mut target = target(b"abc");
+        let digest = blake3::hash(b"def");
+        target.files[0].chunks.push(Chunk {
+            id: u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()),
+            size: 3,
+        });
+        fs::create_dir_all(staging.join("TFT")).unwrap();
+        fs::write(staging.join("TFT/content.bin"), b"abcdef").unwrap();
+        let (_, proof) =
+            inspect_staging(&staging, &target, &token, &mut |_| {}, &mut |_, _| {}).unwrap();
+        let proof = proof.unwrap();
+        let supports_stamps = !proof.files.is_empty();
+        fs::rename(staging, &root).unwrap();
+
+        let inspect = |mode, events: &mut Vec<_>| {
+            inspect_tree_cached(
+                &root,
+                &cache,
+                &target,
+                &"2".repeat(32),
+                mode,
+                &token,
+                &mut |event| events.push(event.completed),
+            )
+            .unwrap()
+            .classification
+        };
+        let mut events = Vec::new();
+        assert_eq!(
+            inspect(VerificationMode::Promoted(&proof), &mut events),
+            InstallationHealth::Current
+        );
+        assert_eq!(events, if supports_stamps { vec![6] } else { vec![3, 6] });
+        events.clear();
+        assert_eq!(
+            inspect(VerificationMode::Deep, &mut events),
+            InstallationHealth::Current
+        );
+        assert_eq!(events, [3, 6]);
+
+        // A byte-identical replacement is rehashed because it has a different inode.
+        let content = root.join("TFT/content.bin");
+        let replacement = root.join("TFT/replacement.tmp");
+        fs::write(&replacement, b"abcdef").unwrap();
+        fs::rename(&replacement, &content).unwrap();
+        events.clear();
+        assert_eq!(
+            inspect(VerificationMode::Promoted(&proof), &mut events),
+            InstallationHealth::Current
+        );
+        assert_eq!(events, [3, 6]);
+        fs::write(content, b"abcxyz").unwrap();
+        assert_eq!(
+            inspect(VerificationMode::Promoted(&proof), &mut Vec::new()),
+            InstallationHealth::Damaged
+        );
     }
 
     #[test]

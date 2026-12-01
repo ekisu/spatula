@@ -1,9 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,12 +16,16 @@ use crate::error::{FailureCode, LauncherError};
 use crate::operation::{CancellationToken, OperationProgress, ProgressStage};
 
 use super::health;
-use super::model::{EXCLUDED_PATHS, InstallationHealth, ManagedFile, TrustedTarget, UpdatePlan};
+use super::model::{
+    Chunk, EXCLUDED_PATHS, InstallationHealth, ManagedFile, TrustedTarget, UpdatePlan,
+};
 use super::parsing::{AuthenticatedManifest, PinnedRmanKey, decode_chunk_to_at, parse_rman};
-use super::state::InstallState;
+use super::state::{InstallState, StateFileRef};
 
 const MIN_PROMOTION_OVERHEAD: u64 = 64 * 1024 * 1024;
 const RANGE_MERGE_GAP: u64 = 1024 * 1024;
+const MIN_RETAINED_CLONE_BYTES: u64 = 16 * 1024 * 1024;
+static ZERO_BLOCK: [u8; 64 * 1024] = [0; 64 * 1024];
 pub(crate) const DEFAULT_DOWNLOAD_WORKERS: usize = 4;
 
 pub(crate) struct ReconcileResources<'a> {
@@ -36,7 +40,7 @@ pub(crate) struct ReconcileResources<'a> {
 /// verified range downloads; `materialize` staged file reconstruction;
 /// `staged_verify` the full staging tree check; `flush` the durability barrier
 /// that makes the staged tree crash-safe; `promote` the backup/promote renames;
-/// `deep_verify` the active Deep verification of the promoted tree; and
+/// `deep_verify` the active validation (with in-memory staging stamps when available); and
 /// `cleanup` the backup removal, work-set clearing, and final report.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ReconcileTimings {
@@ -87,6 +91,11 @@ struct LocalChunk {
     size: u64,
 }
 
+struct CloneSource {
+    path: PathBuf,
+    retained: Vec<bool>,
+}
+
 #[derive(Clone, Debug)]
 struct DownloadRange {
     bundle_id: u64,
@@ -100,6 +109,72 @@ struct PreparedPlan {
     update: UpdatePlan,
     local_chunks: BTreeMap<u64, LocalChunk>,
     ranges: Vec<DownloadRange>,
+    clone_sources: BTreeMap<String, CloneSource>,
+    exempt: ChunkExemptions,
+}
+
+#[derive(Clone, Copy)]
+enum ClonePlanning {
+    VerifySources,
+    DeferToStaging,
+}
+
+#[derive(Default)]
+struct ChunkExemptions {
+    zeros: ZeroChunks,
+    deferred: HashSet<u64>,
+}
+
+impl ChunkExemptions {
+    fn needs_source(&self, chunk: &Chunk) -> bool {
+        !self.zeros.contains(chunk) && !self.deferred.contains(&chunk.id)
+    }
+}
+
+#[derive(Default)]
+struct ZeroChunks(BTreeMap<u64, u64>);
+
+impl ZeroChunks {
+    fn from_manifest(manifest: &AuthenticatedManifest) -> Self {
+        static KNOWN: OnceLock<Vec<Chunk>> = OnceLock::new();
+        // Derive the same power-of-two zero IDs as RPatch, using our own hash.
+        let known = KNOWN.get_or_init(|| {
+            let mut hasher = blake3::Hasher::new();
+            let mut previous = 0;
+            (0..24)
+                .map(|power| {
+                    let size = 1 << power;
+                    let mut remaining = size - previous;
+                    while remaining > 0 {
+                        let n = remaining.min(ZERO_BLOCK.len());
+                        hasher.update(&ZERO_BLOCK[..n]);
+                        remaining -= n;
+                    }
+                    previous = size;
+                    let hash = hasher.finalize();
+                    Chunk {
+                        id: u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()),
+                        size: size as u64,
+                    }
+                })
+                .collect()
+        });
+        Self(
+            known
+                .iter()
+                .filter(|chunk| {
+                    manifest.chunks.get(&chunk.id).is_some_and(|record| {
+                        record.id == chunk.id && u64::from(record.uncompressed_size) == chunk.size
+                    })
+                })
+                .map(|chunk| (chunk.id, chunk.size))
+                .collect(),
+        )
+    }
+
+    fn contains(&self, chunk: &Chunk) -> bool {
+        self.0.get(&chunk.id) == Some(&chunk.size)
+    }
 }
 
 impl DownloadRange {
@@ -187,7 +262,15 @@ pub(crate) fn plan(
     manifest: Option<&AuthenticatedManifest>,
     cancellation: &CancellationToken,
 ) -> Result<UpdatePlan, LauncherError> {
-    plan_with_old_manifest(paths, target, manifest, None, cancellation).map(|plan| plan.update)
+    plan_with_old_manifest(
+        paths,
+        target,
+        manifest,
+        None,
+        ClonePlanning::VerifySources,
+        cancellation,
+    )
+    .map(|plan| plan.update)
 }
 
 pub(crate) fn plan_with_source(
@@ -198,8 +281,15 @@ pub(crate) fn plan_with_source(
     cancellation: &CancellationToken,
 ) -> Result<UpdatePlan, LauncherError> {
     let old_manifest = load_installed_manifest(paths, source, cancellation)?;
-    plan_with_old_manifest(paths, target, manifest, old_manifest.as_ref(), cancellation)
-        .map(|plan| plan.update)
+    plan_with_old_manifest(
+        paths,
+        target,
+        manifest,
+        old_manifest.as_ref(),
+        ClonePlanning::VerifySources,
+        cancellation,
+    )
+    .map(|plan| plan.update)
 }
 
 fn plan_with_old_manifest(
@@ -207,6 +297,7 @@ fn plan_with_old_manifest(
     target: &TrustedTarget,
     manifest: Option<&AuthenticatedManifest>,
     old_manifest: Option<&AuthenticatedManifest>,
+    clone_planning: ClonePlanning,
     cancellation: &CancellationToken,
 ) -> Result<PreparedPlan, LauncherError> {
     let old = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
@@ -285,14 +376,48 @@ fn plan_with_old_manifest(
     };
     let mut local_chunks = BTreeMap::new();
     let mut ranges = Vec::new();
+    let mut clone_sources = BTreeMap::new();
+    let mut exempt = ChunkExemptions::default();
     if let Some(manifest) = manifest {
+        exempt.zeros = ZeroChunks::from_manifest(manifest);
         let reusable = result
             .reusable
             .iter()
             .map(|path| path.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
-        local_chunks = reusable_local_chunks(paths, target, &reusable, old_manifest, cancellation)?;
-        ranges = download_ranges(manifest, target, &reusable, &local_chunks)?;
+        if cfg!(any(target_os = "linux", target_os = "macos"))
+            && let Some(old) = &old
+        {
+            for record in old.file_records() {
+                cancellation_point(cancellation)?;
+                let key = record.path().to_ascii_lowercase();
+                if !reusable.contains(&key)
+                    && let Some(file) = target_files.get(&key)
+                    && let Some(source) = clone_source(&paths.managed_root, &record, file)
+                {
+                    clone_sources.insert(file.path.clone(), source);
+                }
+            }
+        }
+        if matches!(clone_planning, ClonePlanning::DeferToStaging) && !clone_sources.is_empty() {
+            exempt.deferred = clone_only_ids(target, &reusable, &clone_sources, cancellation)?;
+            log::debug!(
+                "reconcile: deferred clone-only chunk IDs={}",
+                exempt.deferred.len()
+            );
+        }
+        if let Some(old) = &old {
+            local_chunks = reusable_local_chunks(
+                &paths.managed_root,
+                old,
+                target,
+                &reusable,
+                old_manifest,
+                &exempt,
+                cancellation,
+            )?;
+        }
+        ranges = download_ranges(manifest, target, &reusable, &local_chunks, &exempt)?;
         for range in &ranges {
             let retained = retained_range_bytes(&paths.cache_root, range)?;
             result.download_bytes = result
@@ -311,6 +436,67 @@ fn plan_with_old_manifest(
         update: result,
         local_chunks,
         ranges,
+        clone_sources,
+        exempt,
+    })
+}
+
+/// An ID can wait for staging only if every occurrence that needs materialization
+/// has a same-offset clone candidate. One shifted or new occurrence keeps the ID
+/// in the normal verified source plan, regardless of which file owns it.
+fn clone_only_ids(
+    target: &TrustedTarget,
+    reusable: &BTreeSet<String>,
+    clone_sources: &BTreeMap<String, CloneSource>,
+    cancellation: &CancellationToken,
+) -> Result<HashSet<u64>, LauncherError> {
+    let mut covered = HashMap::new();
+    for file in &target.files {
+        cancellation_point(cancellation)?;
+        if reusable.contains(&file.path.to_ascii_lowercase()) {
+            continue;
+        }
+        let source = clone_sources.get(&file.path);
+        for (index, chunk) in file.chunks.iter().enumerate() {
+            let retained = source.is_some_and(|source| source.retained[index]);
+            *covered.entry(chunk.id).or_insert(true) &= retained;
+        }
+    }
+    Ok(covered
+        .into_iter()
+        .filter_map(|(id, keep)| keep.then_some(id))
+        .collect())
+}
+
+fn clone_source(root: &Path, old: &StateFileRef<'_>, file: &ManagedFile) -> Option<CloneSource> {
+    let total = file.size();
+    if total < MIN_RETAINED_CLONE_BYTES {
+        return None;
+    }
+    let mut previous = old.chunk_ids().zip(old.chunk_sizes()?).peekable();
+    let mut old_offset = 0u64;
+    let mut offset = 0u64;
+    let mut retained_bytes = 0;
+    let mut retained = Vec::with_capacity(file.chunks.len());
+    for chunk in &file.chunks {
+        while old_offset < offset {
+            let Some((_, size)) = previous.next() else {
+                break;
+            };
+            old_offset = old_offset.checked_add(*size)?;
+        }
+        let keep = old_offset == offset && previous.peek() == Some(&(chunk.id, &chunk.size));
+        retained.push(keep);
+        if keep {
+            retained_bytes += chunk.size;
+        }
+        offset += chunk.size;
+    }
+    (retained_bytes >= MIN_RETAINED_CLONE_BYTES && retained_bytes >= total.div_ceil(2)).then(|| {
+        CloneSource {
+            path: root.join(old.path()),
+            retained,
+        }
     })
 }
 
@@ -412,29 +598,30 @@ pub(crate) fn reconcile(
         }
     }
     let old_manifest = load_installed_manifest(paths, resources.source, cancellation)?;
-    let PreparedPlan {
-        update,
-        local_chunks,
-        ranges,
-    } = plan_with_old_manifest(
+    let mut prepared = plan_with_old_manifest(
         paths,
         target,
         Some(manifest),
         old_manifest.as_ref(),
+        if current.classification == InstallationHealth::Outdated {
+            ClonePlanning::DeferToStaging
+        } else {
+            ClonePlanning::VerifySources
+        },
         cancellation,
     )?;
     log::debug!(
         "reconcile: plan additions={} replacements={} removals={} reusable={} download={} install_free={}",
-        update.additions.len(),
-        update.replacements.len(),
-        update.removals.len(),
-        update.reusable.len(),
-        update.download_bytes,
-        update.required_install_free
+        prepared.update.additions.len(),
+        prepared.update.replacements.len(),
+        prepared.update.removals.len(),
+        prepared.update.reusable.len(),
+        prepared.update.download_bytes,
+        prepared.update.required_install_free
     );
-    purge_work_set(&paths.cache_root, &ranges)?;
+    purge_work_set(&paths.cache_root, &prepared.ranges)?;
     log::debug!("reconcile: stale bundle work set purged");
-    preflight(paths, &update, resources.space)?;
+    preflight(paths, &prepared.update, resources.space)?;
     log::debug!("reconcile: preflight passed");
     cancellation_point(cancellation)?;
 
@@ -464,75 +651,136 @@ pub(crate) fn reconcile(
     let mut journal = Journal::new(staging.clone(), backup.clone(), generation.clone(), target);
     write_journal(&journal_path, &journal)?;
     let result: Result<super::model::HealthReport, LauncherError> = (|| {
-        fs::create_dir(&staging).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        if paths.managed_root.is_dir() {
-            copy_excluded(&paths.managed_root, &staging, cancellation)?;
-        }
-        let reusable = update
-            .reusable
-            .iter()
-            .map(|path| path.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>();
-        for file in target
-            .files
-            .iter()
-            .filter(|file| reusable.contains(&file.path.to_ascii_lowercase()))
-        {
-            cancellation_point(cancellation)?;
-            copy_regular(
-                &paths.managed_root.join(&file.path),
-                &staging.join(&file.path),
-            )?;
-        }
-        let required = target
-            .files
-            .iter()
-            .filter(|file| !reusable.contains(&file.path.to_ascii_lowercase()))
-            .collect::<Vec<_>>();
-        timings.plan = planning_started.elapsed();
-        let acquisition_started = Instant::now();
-        obtain_ranges(
-            &paths.cache_root,
-            &ranges,
-            resources.source,
-            cancellation,
-            progress,
-            resources.download_workers,
-        )?;
-        timings.acquisition = acquisition_started.elapsed();
-        let range_paths = range_paths_by_chunk(manifest, &ranges, &paths.cache_root)?;
-        let mut completed = 0;
-        let total = required.iter().map(|file| file.size()).sum();
-        let materialization_started = Instant::now();
-        for file in required {
-            cancellation_point(cancellation)?;
-            let started = completed;
-            materialize(
-                file,
-                manifest,
-                &range_paths,
-                &local_chunks,
-                &staging,
+        let mut plan_started = planning_started;
+        let mut materialize_watermark = 0;
+        let mut verify_watermark = 0;
+        let staged_verification = loop {
+            fs::create_dir(&staging).map_err(staging_io)?;
+            if paths.managed_root.is_dir() {
+                copy_excluded(&paths.managed_root, &staging, cancellation)?;
+            }
+            let reusable = prepared
+                .update
+                .reusable
+                .iter()
+                .map(|path| path.to_ascii_lowercase())
+                .collect::<BTreeSet<_>>();
+            for file in target
+                .files
+                .iter()
+                .filter(|file| reusable.contains(&file.path.to_ascii_lowercase()))
+            {
+                cancellation_point(cancellation)?;
+                copy_regular(
+                    &paths.managed_root.join(&file.path),
+                    &staging.join(&file.path),
+                )?;
+            }
+            let required = target
+                .files
+                .iter()
+                .filter(|file| !reusable.contains(&file.path.to_ascii_lowercase()))
+                .collect::<Vec<_>>();
+            timings.plan += plan_started.elapsed();
+            let acquisition_started = Instant::now();
+            obtain_ranges(
+                &paths.cache_root,
+                &prepared.ranges,
+                resources.source,
                 cancellation,
-                &mut |bytes| {
-                    progress(OperationProgress {
-                        stage: ProgressStage::Materialize,
-                        completed: started + bytes,
-                        total: Some(total),
-                    });
-                },
+                progress,
+                resources.download_workers,
             )?;
-            completed += file.size();
-        }
-        timings.materialize = materialization_started.elapsed();
-        let staged_verification_started = Instant::now();
-        verify_tree(&staging, target, cancellation, &mut |event| {
-            progress(OperationProgress {
-                stage: ProgressStage::Verify,
-                ..event
-            })
-        })?;
-        timings.staged_verify = staged_verification_started.elapsed();
+            timings.acquisition += acquisition_started.elapsed();
+            let range_paths = range_paths_by_chunk(manifest, &prepared.ranges, &paths.cache_root)?;
+            let sources = MaterializationSources {
+                manifest,
+                ranges: &range_paths,
+                local_chunks: &prepared.local_chunks,
+                clone_sources: &prepared.clone_sources,
+                exempt: &prepared.exempt,
+            };
+            let mut completed = 0;
+            let total = required.iter().map(|file| file.size()).sum();
+            let materialization_started = Instant::now();
+            let mut retry = false;
+            let mut unchecked_clones = BTreeMap::new();
+            for file in required {
+                cancellation_point(cancellation)?;
+                let outcome = materialize(file, &sources, &staging, cancellation, &mut |bytes| {
+                    let next = completed + bytes;
+                    if next > materialize_watermark {
+                        materialize_watermark = next;
+                        progress(OperationProgress {
+                            stage: ProgressStage::Materialize,
+                            completed: next,
+                            total: Some(total),
+                        });
+                    }
+                })?;
+                match outcome {
+                    Materialized::Ready => {}
+                    Materialized::UncheckedClone => {
+                        unchecked_clones.insert(
+                            file.path.as_str(),
+                            prepared.clone_sources[&file.path].retained.as_slice(),
+                        );
+                    }
+                    Materialized::NeedsVerifiedSources => {
+                        retry = true;
+                        break;
+                    }
+                }
+                completed += file.size();
+            }
+            timings.materialize += materialization_started.elapsed();
+            if !retry {
+                let verification_started = Instant::now();
+                let verified = verify_tree(
+                    &staging,
+                    target,
+                    &unchecked_clones,
+                    cancellation,
+                    &mut |event| {
+                        if event.completed > verify_watermark {
+                            verify_watermark = event.completed;
+                            progress(OperationProgress {
+                                stage: ProgressStage::Verify,
+                                ..event
+                            });
+                        }
+                    },
+                )?;
+                timings.staged_verify += verification_started.elapsed();
+                if let Some(verified) = verified {
+                    break verified;
+                }
+                log::info!(
+                    "reconcile: staged verification detected a mismatch in an inherited clone chunk"
+                );
+            }
+            // The clone was unavailable or its inherited bytes failed the staging
+            // gate. Before any promotion, retry once with verified sources.
+            if prepared.exempt.deferred.is_empty() {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            cancellation_point(cancellation)?;
+            log::info!(
+                "reconcile: clone could not supply a deferred chunk; replanning with verified sources"
+            );
+            plan_started = Instant::now();
+            remove_tree(&staging)?;
+            prepared = plan_with_old_manifest(
+                paths,
+                target,
+                Some(manifest),
+                old_manifest.as_ref(),
+                ClonePlanning::VerifySources,
+                cancellation,
+            )?;
+            purge_work_set(&paths.cache_root, &prepared.ranges)?;
+            preflight(paths, &prepared.update, resources.space)?;
+        };
         InstallState::for_target(target, generation.clone()).write(&staging)?;
         InstallState::load(&staging)?;
         let flushed = Instant::now();
@@ -569,12 +817,13 @@ pub(crate) fn reconcile(
         timings.promote = promotion_started.elapsed();
         journal.phase = Phase::Validate;
         write_journal(&journal_path, &journal)?;
-        let deep_verification_started = Instant::now();
+        let active_validation_started = Instant::now();
         verify_promoted(
             &paths.managed_root,
             &paths.verification_cache,
             target,
             &generation,
+            Some(&staged_verification),
             cancellation,
             &mut |event| {
                 progress(OperationProgress {
@@ -583,7 +832,7 @@ pub(crate) fn reconcile(
                 })
             },
         )?;
-        timings.deep_verify = deep_verification_started.elapsed();
+        timings.deep_verify = active_validation_started.elapsed();
         journal.phase = Phase::Commit;
         write_journal(&journal_path, &journal)?;
         journal.phase = Phase::Cleanup;
@@ -664,6 +913,7 @@ pub(crate) fn recover(
                 &paths.verification_cache,
                 target,
                 &journal.generation,
+                None,
                 cancellation,
                 progress,
             )
@@ -725,9 +975,11 @@ fn verify_promoted(
     verification_cache: &Path,
     target: &TrustedTarget,
     generation: &str,
+    staged: Option<&health::StagedVerification<'_>>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<(), LauncherError> {
+    reject_symlink(root)?;
     let state = InstallState::load(root)?;
     if state.generation() != generation
         || !state.matches_identity(target)
@@ -740,7 +992,10 @@ fn verify_promoted(
         verification_cache,
         target,
         generation,
-        health::VerificationMode::Deep,
+        staged.map_or(
+            health::VerificationMode::Deep,
+            health::VerificationMode::Promoted,
+        ),
         cancellation,
         progress,
     )?;
@@ -751,129 +1006,116 @@ fn verify_promoted(
 }
 
 fn reusable_local_chunks(
-    paths: &LauncherPaths,
+    root: &Path,
+    state: &InstallState,
     target: &TrustedTarget,
     reusable_files: &BTreeSet<String>,
     old_manifest: Option<&AuthenticatedManifest>,
+    exempt: &ChunkExemptions,
     cancellation: &CancellationToken,
 ) -> Result<BTreeMap<u64, LocalChunk>, LauncherError> {
-    if !paths.managed_root.join(super::model::STATE_FILE).is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let state = InstallState::load(&paths.managed_root)?;
-    let mut target_sizes = BTreeMap::new();
-    for chunk in target.files.iter().flat_map(|file| &file.chunks) {
-        if target_sizes
-            .insert(chunk.id, chunk.size)
-            .is_some_and(|size| size != chunk.size)
-        {
-            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+    let mut pending = HashMap::new();
+    for file in &target.files {
+        cancellation_point(cancellation)?;
+        let needed = !reusable_files.contains(&file.path.to_ascii_lowercase());
+        for chunk in &file.chunks {
+            let entry = pending.entry(chunk.id).or_insert((chunk.size, false));
+            if entry.0 != chunk.size {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            entry.1 |= needed;
         }
     }
-    let needed = target
+    pending.retain(|&id, &mut (size, needed)| needed && exempt.needs_source(&Chunk { id, size }));
+
+    // Visit sources in path/offset order without storing a candidate per occurrence.
+    // Unverified candidates stay pending so a later copy can still supply the ID.
+    let mut records = state.file_records().collect::<Vec<_>>();
+    records.sort_unstable_by(|a, b| Path::new(a.path()).cmp(Path::new(b.path())));
+    let target_files = target
         .files
         .iter()
-        .filter(|file| !reusable_files.contains(&file.path.to_ascii_lowercase()))
-        .flat_map(|file| file.chunks.iter().map(|chunk| chunk.id))
-        .collect::<BTreeSet<_>>();
-    let mut candidates = Vec::new();
-    let legacy_records = state
-        .file_records()
-        .filter(|record| record.chunk_sizes().is_none())
-        .map(|record| (record.path().to_ascii_lowercase(), record))
+        .map(|file| (file.path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
-
-    for record in state.file_records() {
-        let recorded_sizes = record.chunk_sizes();
-        let manifest_sizes = old_manifest.map(|manifest| {
-            record
-                .chunk_ids()
-                .map(|id| {
-                    manifest
-                        .chunks
-                        .get(&id)
-                        .map(|chunk| u64::from(chunk.uncompressed_size))
-                })
-                .collect::<Option<Vec<_>>>()
-        });
-        let sizes = match (recorded_sizes, manifest_sizes.flatten()) {
-            (Some(sizes), _) => sizes.to_vec(),
-            (None, Some(sizes)) => sizes,
-            (None, None) => continue,
-        };
-        let mut offset = 0u64;
-        for (id, size) in record.chunk_ids().zip(sizes) {
-            if needed.contains(&id) {
-                candidates.push((
+    let mut selected = BTreeMap::new();
+    for record in records {
+        cancellation_point(cancellation)?;
+        let path = root.join(record.path());
+        let mut input = None;
+        let mut verify = |id, offset, size| -> Result<(), LauncherError> {
+            cancellation_point(cancellation)?;
+            if pending.get(&id) != Some(&(size, true)) {
+                return Ok(());
+            }
+            if input.is_none() {
+                input = Some(open_local_file(&path)?);
+            }
+            if let Some(file) = input.as_mut().and_then(Option::as_mut)
+                && verify_open_local_chunk(file, offset, size, id, cancellation)?
+            {
+                pending.remove(&id);
+                selected.insert(
                     id,
                     LocalChunk {
-                        path: paths.managed_root.join(record.path()),
+                        path: path.clone(),
                         offset,
                         size,
                     },
-                ));
+                );
             }
-            offset = offset
-                .checked_add(size)
-                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        }
-    }
-
-    // Schema 1 did not record old chunk sizes. Only same-path, same-position
-    // chunks can be tested safely, using the target file's known boundaries.
-    for file in target
-        .files
-        .iter()
-        .filter(|file| !reusable_files.contains(&file.path.to_ascii_lowercase()))
-    {
-        let Some(record) = legacy_records.get(&file.path.to_ascii_lowercase()) else {
-            continue;
+            Ok(())
         };
-        let old_ids = record.chunk_ids().collect::<Vec<_>>();
-        let mut offset = 0u64;
-        for (index, chunk) in file.chunks.iter().enumerate() {
-            if old_ids.get(index) == Some(&chunk.id) {
-                candidates.push((
-                    chunk.id,
-                    LocalChunk {
-                        path: paths.managed_root.join(record.path()),
-                        offset,
-                        size: chunk.size,
-                    },
-                ));
+
+        if let Some(sizes) = record.chunk_sizes() {
+            let mut offset = 0u64;
+            for (id, &size) in record.chunk_ids().zip(sizes) {
+                verify(id, offset, size)?;
+                offset = offset
+                    .checked_add(size)
+                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
             }
-            offset = offset
-                .checked_add(chunk.size)
-                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        }
-    }
-
-    candidates.sort_by(|(_, left), (_, right)| {
-        left.path
-            .cmp(&right.path)
-            .then_with(|| left.offset.cmp(&right.offset))
-    });
-    let mut selected = BTreeMap::new();
-    let mut open_path = None;
-    let mut input = None;
-    for (id, source) in candidates {
-        if selected.contains_key(&id) {
-            continue;
-        }
-        cancellation_point(cancellation)?;
-        if Some(&source.size) != target_sizes.get(&id) {
-            continue;
-        }
-        if open_path.as_ref() != Some(&source.path) {
-            input = open_local_file(&source.path)?;
-            open_path = Some(source.path.clone());
-        }
-        let verified = match input.as_mut() {
-            Some(input) => verify_open_local_chunk(input, &source, id, cancellation)?,
-            None => false,
-        };
-        if verified {
-            selected.insert(id, source);
+        } else {
+            // Legacy state has no sizes. Merge the authenticated old layout and
+            // same-index hints in offset order, retaining the original precedence.
+            let ids = record.chunk_ids().collect::<Vec<_>>();
+            let mut hints = Vec::new();
+            if let Some(manifest) = old_manifest
+                && let Some(sizes) = ids
+                    .iter()
+                    .map(|id| {
+                        manifest
+                            .chunks
+                            .get(id)
+                            .map(|chunk| u64::from(chunk.uncompressed_size))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            {
+                let mut offset = 0u64;
+                for (&id, size) in ids.iter().zip(sizes) {
+                    hints.push((offset, id, size));
+                    offset = offset
+                        .checked_add(size)
+                        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                }
+            }
+            let key = record.path().to_ascii_lowercase();
+            if !reusable_files.contains(&key)
+                && let Some(file) = target_files.get(&key)
+            {
+                let mut offset = 0u64;
+                for (id, chunk) in ids.iter().zip(&file.chunks) {
+                    if *id == chunk.id {
+                        hints.push((offset, *id, chunk.size));
+                    }
+                    offset = offset
+                        .checked_add(chunk.size)
+                        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                }
+            }
+            hints.sort_by_key(|hint| hint.0);
+            for (offset, id, size) in hints {
+                verify(id, offset, size)?;
+            }
         }
     }
     Ok(selected)
@@ -946,23 +1188,23 @@ fn open_local_file(path: &Path) -> Result<Option<File>, LauncherError> {
 
 fn verify_open_local_chunk(
     file: &mut File,
-    source: &LocalChunk,
+    offset: u64,
+    size: u64,
     id: u64,
     cancellation: &CancellationToken,
 ) -> Result<bool, LauncherError> {
     let metadata = file
         .metadata()
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    if source
-        .offset
-        .checked_add(source.size)
+    if offset
+        .checked_add(size)
         .is_none_or(|end| end > metadata.len())
     {
         return Ok(false);
     }
-    file.seek(SeekFrom::Start(source.offset))
+    file.seek(SeekFrom::Start(offset))
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let Some(digest) = health::hash_chunk(file, source.size, cancellation)? else {
+    let Some(digest) = health::hash_chunk(file, size, cancellation)? else {
         return Ok(false);
     };
     Ok(u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) == id)
@@ -973,6 +1215,7 @@ fn download_ranges(
     target: &TrustedTarget,
     reusable_files: &BTreeSet<String>,
     local_chunks: &BTreeMap<u64, LocalChunk>,
+    exempt: &ChunkExemptions,
 ) -> Result<Vec<DownloadRange>, LauncherError> {
     let bundles = manifest
         .bundles
@@ -983,7 +1226,9 @@ fn download_ranges(
         .files
         .iter()
         .filter(|file| !reusable_files.contains(&file.path.to_ascii_lowercase()))
-        .flat_map(|file| file.chunks.iter().map(|chunk| chunk.id))
+        .flat_map(|file| &file.chunks)
+        .filter(|chunk| exempt.needs_source(chunk))
+        .map(|chunk| chunk.id)
         .filter(|id| !local_chunks.contains_key(id))
         .collect::<BTreeSet<_>>();
     let mut by_bundle: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
@@ -1366,15 +1611,62 @@ fn materialize_temporary(destination: &Path) -> PathBuf {
     destination.with_file_name(name)
 }
 
+struct MaterializationSources<'a> {
+    manifest: &'a AuthenticatedManifest,
+    ranges: &'a BTreeMap<u64, RangeLocation>,
+    local_chunks: &'a BTreeMap<u64, LocalChunk>,
+    clone_sources: &'a BTreeMap<String, CloneSource>,
+    exempt: &'a ChunkExemptions,
+}
+
+struct ClonedDraft<'a> {
+    retained: &'a [bool],
+    // None means retained bytes get their first hash at the uncached staging gate.
+    input: Option<BufReader<File>>,
+    offset: Option<u64>,
+}
+
+impl ClonedDraft<'_> {
+    fn can_retain(
+        &mut self,
+        index: usize,
+        offset: u64,
+        chunk: &super::model::Chunk,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, LauncherError> {
+        if !self.retained[index] {
+            return Ok(false);
+        }
+        let Some(input) = &mut self.input else {
+            return Ok(true);
+        };
+        if self.offset != Some(offset) {
+            input
+                .seek(SeekFrom::Start(offset))
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        }
+        let digest = health::hash_buffered_chunk(input, chunk.size, cancellation)?;
+        self.offset = digest.map(|_| offset + chunk.size);
+        Ok(digest.is_some_and(|hash| {
+            u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()) == chunk.id
+        }))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Materialized {
+    Ready,
+    UncheckedClone,
+    NeedsVerifiedSources,
+}
+
 fn materialize(
     file: &ManagedFile,
-    manifest: &AuthenticatedManifest,
-    ranges: &BTreeMap<u64, RangeLocation>,
-    local_chunks: &BTreeMap<u64, LocalChunk>,
+    sources: &MaterializationSources<'_>,
     staging: &Path,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
-) -> Result<(), LauncherError> {
+) -> Result<Materialized, LauncherError> {
     let destination = staging.join(&file.path);
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| {
@@ -1386,81 +1678,241 @@ fn materialize(
         })?;
     }
     let temporary = materialize_temporary(&destination);
+    let mut owns_temporary = false;
     let result = (|| {
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(|error| {
-                log::debug!(
-                    "materialize open temporary failed: path={} os_error={error}",
-                    temporary.display()
-                );
-                LauncherError::of(FailureCode::Filesystem)
-            })?;
-        let mut local_inputs = BTreeMap::new();
-        let mut done = 0u64;
-        for expected in &file.chunks {
-            if let Some(local) = local_chunks.get(&expected.id) {
-                if !local_inputs.contains_key(&local.path) {
-                    let input = open_local_file(&local.path)?
-                        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-                    local_inputs.insert(local.path.clone(), input);
-                }
-                copy_local_chunk(
-                    local,
-                    expected.id,
-                    local_inputs
-                        .get_mut(&local.path)
-                        .ok_or(LauncherError::of(FailureCode::Filesystem))?,
-                    &mut output,
-                    cancellation,
-                    &mut |bytes| progress(done + bytes),
-                )?;
-            } else {
-                let chunk = manifest
-                    .chunks
-                    .get(&expected.id)
-                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-                let range = ranges
-                    .get(&expected.id)
-                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-                if let Err(error) = decode_chunk_to_at(
-                    &range.path,
-                    range.base_offset,
-                    chunk,
-                    &mut output,
-                    cancellation,
-                    &mut |bytes| progress(done + bytes),
-                ) {
-                    log::debug!(
-                        "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
-                        chunk.bundle_id,
-                        chunk.id,
-                        range.base_offset,
-                        error.code()
-                    );
-                    if matches!(error.classification(), FailureCode::UntrustedRelease) {
-                        fs::remove_file(&range.path)
-                            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-                    }
-                    return Err(error);
-                }
-            }
-            done += expected.size;
-        }
-        fs::rename(&temporary, &destination).map_err(|error| {
+        let defer_readback = !sources.exempt.deferred.is_empty();
+        let mut draft = None;
+        let mut output = if let Some(source) = sources.clone_sources.get(&file.path)
+            && let Some(output) = try_clone_staging_file(&source.path, &temporary)?
+        {
+            owns_temporary = true;
+            output.set_len(file.size()).map_err(staging_io)?;
+            // Verified reconstruction opens an independent readback cursor; the
+            // optimistic attempt leaves the first hash to the staging gate.
+            draft = Some(ClonedDraft {
+                retained: &source.retained,
+                input: if defer_readback {
+                    None
+                } else {
+                    Some(BufReader::with_capacity(
+                        health::SEQUENTIAL_BUFFER,
+                        File::open(&temporary).map_err(staging_io)?,
+                    ))
+                },
+                offset: Some(0),
+            });
+            output
+        } else {
+            let output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(staging_io)?;
+            owns_temporary = true;
+            output
+        };
+        let Some(retained) =
+            write_materialized_chunks(file, sources, &mut output, draft, cancellation, progress)?
+        else {
+            return Ok(Materialized::NeedsVerifiedSources);
+        };
+        let unchecked = defer_readback && retained > 0;
+        if retained > 0 {
+            let status = if unchecked { "unchecked" } else { "verified" };
             log::debug!(
-                "materialize rename failed: path={} os_error={error}",
-                destination.display()
+                "materialize: retained {retained} {status} cloned bytes in {}",
+                file.path
             );
-            LauncherError::of(FailureCode::Filesystem)
+        }
+        drop(output);
+        fs::rename(&temporary, &destination).map_err(staging_io)?;
+        Ok(if unchecked {
+            Materialized::UncheckedClone
+        } else {
+            Materialized::Ready
         })
     })();
-    if result.is_err() {
+    if !matches!(
+        &result,
+        Ok(Materialized::Ready | Materialized::UncheckedClone)
+    ) && owns_temporary
+    {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+fn write_materialized_chunks(
+    file: &ManagedFile,
+    sources: &MaterializationSources<'_>,
+    output: &mut File,
+    mut draft: Option<ClonedDraft<'_>>,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Option<u64>, LauncherError> {
+    let mut local_inputs = BTreeMap::new();
+    let mut done = 0u64;
+    let mut output_offset = 0u64;
+    let mut retained_bytes = 0u64;
+    for (index, expected) in file.chunks.iter().enumerate() {
+        cancellation_point(cancellation)?;
+        if let Some(draft) = &mut draft
+            && draft.can_retain(index, done, expected, cancellation)?
+        {
+            retained_bytes += expected.size;
+            done += expected.size;
+            progress(done);
+            continue;
+        }
+        if output_offset != done {
+            output.seek(SeekFrom::Start(done)).map_err(staging_io)?;
+        }
+        if sources.exempt.zeros.contains(expected) {
+            let mut written = 0;
+            while written < expected.size {
+                cancellation_point(cancellation)?;
+                let n = (expected.size - written).min(ZERO_BLOCK.len() as u64) as usize;
+                output.write_all(&ZERO_BLOCK[..n]).map_err(staging_io)?;
+                written += n as u64;
+                progress(done + written);
+            }
+        } else if let Some(local) = sources.local_chunks.get(&expected.id) {
+            if !local_inputs.contains_key(&local.path) {
+                let input = open_local_file(&local.path)?
+                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                local_inputs.insert(local.path.clone(), input);
+            }
+            copy_local_chunk(
+                local,
+                expected.id,
+                local_inputs
+                    .get_mut(&local.path)
+                    .ok_or(LauncherError::of(FailureCode::Filesystem))?,
+                output,
+                cancellation,
+                &mut |bytes| progress(done + bytes),
+            )?;
+        } else {
+            let chunk = sources
+                .manifest
+                .chunks
+                .get(&expected.id)
+                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+            let range = match sources.ranges.get(&expected.id) {
+                Some(range) => range,
+                None if sources.exempt.deferred.contains(&expected.id) => return Ok(None),
+                None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
+            };
+            if let Err(error) = decode_chunk_to_at(
+                &range.path,
+                range.base_offset,
+                chunk,
+                output,
+                cancellation,
+                &mut |bytes| progress(done + bytes),
+            ) {
+                log::debug!(
+                    "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
+                    chunk.bundle_id,
+                    chunk.id,
+                    range.base_offset,
+                    error.code()
+                );
+                if matches!(error.classification(), FailureCode::UntrustedRelease) {
+                    fs::remove_file(&range.path).map_err(staging_io)?;
+                }
+                return Err(error);
+            }
+        }
+        done += expected.size;
+        output_offset = done;
+    }
+    Ok(Some(retained_bytes))
+}
+
+fn staging_io(error: io::Error) -> LauncherError {
+    LauncherError::of(FailureCode::Filesystem).caused_by(error)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn try_clone_staging_file(source: &Path, temporary: &Path) -> Result<Option<File>, LauncherError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let input = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)
+    {
+        Ok(input) => input,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(LauncherError::of(FailureCode::UnsafePath));
+        }
+        // Cloning is optional, and the original reconstruction may use other sources.
+        Err(_) => return Ok(None),
+    };
+    if !input.metadata().map_err(staging_io)?.is_file() {
+        return Err(LauncherError::of(FailureCode::UnsafePath));
+    }
+    clone_into_staging(&input, temporary)
+}
+
+#[cfg(target_os = "linux")]
+fn clone_into_staging(input: &File, temporary: &Path) -> Result<Option<File>, LauncherError> {
+    use std::os::fd::AsRawFd;
+
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)
+        .map_err(staging_io)?;
+    // SAFETY: both file descriptors are open; FICLONE clones only the source data.
+    if unsafe { libc::ioctl(output.as_raw_fd(), FICLONE, input.as_raw_fd()) } == 0 {
+        return Ok(Some(output));
+    }
+    drop(output);
+    fs::remove_file(temporary).map_err(staging_io)?;
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn clone_into_staging(input: &File, temporary: &Path) -> Result<Option<File>, LauncherError> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let name = CString::new(temporary.as_os_str().as_bytes())
+        .map_err(|_| LauncherError::of(FailureCode::UnsafePath))?;
+    // SAFETY: input is open and name is NUL-terminated. fclonefileat never overwrites
+    // an existing destination and does not create a file on failure.
+    if unsafe { libc::fclonefileat(input.as_raw_fd(), libc::AT_FDCWD, name.as_ptr(), 0) } != 0 {
+        return Ok(None);
+    }
+    let output = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(temporary);
+    if let Ok(output) = output {
+        let independent = input.metadata().and_then(|source| {
+            output
+                .metadata()
+                .map(|draft| draft.is_file() && draft.nlink() == 1 && draft.ino() != source.ino())
+        });
+        if matches!(independent, Ok(true)) {
+            return Ok(Some(output));
+        }
+    }
+    fs::remove_file(temporary).map_err(staging_io)?;
+    Ok(None)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn try_clone_staging_file(
+    _source: &Path,
+    _temporary: &Path,
+) -> Result<Option<File>, LauncherError> {
+    Ok(None)
 }
 
 fn copy_local_chunk(
@@ -1511,17 +1963,37 @@ fn copy_local_chunk(
     Ok(())
 }
 
-fn verify_tree(
+fn verify_tree<'a>(
     root: &Path,
-    target: &TrustedTarget,
+    target: &'a TrustedTarget,
+    unchecked_clones: &BTreeMap<&str, &[bool]>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
-) -> Result<(), LauncherError> {
-    let report = health::inspect_tree(root, target, cancellation, progress)?;
-    if report.classification != InstallationHealth::Current {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+) -> Result<Option<health::StagedVerification<'a>>, LauncherError> {
+    let mut clone_mismatches = 0;
+    let (report, proof) =
+        health::inspect_staging(root, target, cancellation, progress, &mut |path, index| {
+            if unchecked_clones
+                .get(path)
+                .and_then(|retained| retained.get(index))
+                == Some(&true)
+            {
+                clone_mismatches += 1;
+            }
+        })?;
+    if proof.is_some() {
+        return Ok(proof);
     }
-    Ok(())
+    // Retry only a digest mismatch in bytes actually inherited from cloning.
+    // Missing/extra files, metadata drift and unrelated bad files fail closed.
+    if clone_mismatches > 0
+        && clone_mismatches == report.damaged.len()
+        && report.missing.is_empty()
+        && report.obsolete.is_empty()
+    {
+        return Ok(None);
+    }
+    Err(LauncherError::of(FailureCode::UntrustedRelease))
 }
 
 fn verify_file(
@@ -1537,9 +2009,12 @@ fn verify_file(
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Ok(false);
     }
-    let mut input = File::open(path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+    let mut input = BufReader::with_capacity(
+        health::SEQUENTIAL_BUFFER,
+        File::open(path).map_err(staging_io)?,
+    );
     for chunk in &expected.chunks {
-        let digest = match health::hash_chunk(&mut input, chunk.size, cancellation)? {
+        let digest = match health::hash_buffered_chunk(&mut input, chunk.size, cancellation)? {
             Some(digest) => digest,
             None => return Ok(false),
         };
@@ -1573,22 +2048,15 @@ fn copy_regular_data(
     destination: &Path,
     metadata: &fs::Metadata,
 ) -> Result<(), LauncherError> {
-    use std::os::fd::AsRawFd;
-
-    const FICLONE: libc::c_ulong = 0x4004_9409;
     let input = File::open(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let cloned = unsafe { libc::ioctl(output.as_raw_fd(), FICLONE, input.as_raw_fd()) } == 0;
-    if cloned && fs::set_permissions(destination, metadata.permissions()).is_ok() {
-        return Ok(());
+    if let Some(output) = clone_into_staging(&input, destination)? {
+        if fs::set_permissions(destination, metadata.permissions()).is_ok() {
+            return Ok(());
+        }
+        drop(output);
+        fs::remove_file(destination).map_err(staging_io)?;
     }
-    drop(output);
-    fs::remove_file(destination).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    fs::copy(source, destination).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+    fs::copy(source, destination).map_err(staging_io)?;
     Ok(())
 }
 
@@ -2132,7 +2600,14 @@ mod tests {
         cache: &Path,
         payload: &[u8],
     ) -> (Vec<DownloadRange>, BTreeMap<u64, RangeLocation>) {
-        let ranges = download_ranges(manifest, target, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let ranges = download_ranges(
+            manifest,
+            target,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &ChunkExemptions::default(),
+        )
+        .unwrap();
         write_ranges(cache, &ranges, payload);
         let paths = range_paths_by_chunk(manifest, &ranges, cache).unwrap();
         (ranges, paths)
@@ -2143,15 +2618,19 @@ mod tests {
         let (manifest, target, content_a, content_b, payload, temporary) = scenario();
         let cache = temporary.path().join("cache");
         let (_, range_paths) = range_paths(&manifest, &target, &cache, &payload);
-        let local = BTreeMap::new();
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &range_paths,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &BTreeMap::new(),
+            exempt: &ChunkExemptions::default(),
+        };
         let staging = temporary.path().join("staging");
         for file in &target.files {
             let mut steps = Vec::new();
             materialize(
                 file,
-                &manifest,
-                &range_paths,
-                &local,
+                &sources,
                 &staging,
                 &CancellationToken::new(),
                 &mut |bytes| steps.push(bytes),
@@ -2181,7 +2660,13 @@ mod tests {
         let (manifest, target, _, _, payload, temporary) = scenario();
         let cache = temporary.path().join("cache");
         let (_, range_paths) = range_paths(&manifest, &target, &cache, &payload);
-        let local = BTreeMap::new();
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &range_paths,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &BTreeMap::new(),
+            exempt: &ChunkExemptions::default(),
+        };
         let missing = ManagedFile::new(
             "missing.bin",
             vec![Chunk {
@@ -2191,9 +2676,7 @@ mod tests {
         );
         let result = materialize(
             &missing,
-            &manifest,
-            &range_paths,
-            &local,
+            &sources,
             temporary.path(),
             &CancellationToken::new(),
             &mut |_| {},
@@ -2254,14 +2737,18 @@ mod tests {
         payload.extend_from_slice(&compressed_b);
         let cache = temporary.path().join("cache");
         let (_, range_paths) = range_paths(&manifest, &target, &cache, &payload);
-        let local = BTreeMap::new();
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &range_paths,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &BTreeMap::new(),
+            exempt: &ChunkExemptions::default(),
+        };
         let staging = temporary.path().join("staging");
         for file in &target.files {
             materialize(
                 file,
-                &manifest,
-                &range_paths,
-                &local,
+                &sources,
                 &staging,
                 &CancellationToken::new(),
                 &mut |_| {},
@@ -2276,5 +2763,327 @@ mod tests {
             fs::read(staging.join("TFT/Content/Paks/pakchunk1-WindowsClient.ucas")).unwrap(),
             content_b
         );
+    }
+
+    #[test]
+    fn clone_hint_requires_identical_offsets_and_a_majority_of_the_file() {
+        let (_, mut target, _, _, _, temporary) = scenario();
+        let large = Chunk {
+            id: 10,
+            size: MIN_RETAINED_CLONE_BYTES,
+        };
+        let small = Chunk { id: 20, size: 10 };
+        target.files = vec![ManagedFile::new("known.bin", vec![small, large, small])];
+        let state = InstallState::for_target(&target, "1".repeat(32));
+        let old = state.file_records().next().unwrap();
+        let changed = Chunk { id: 30, ..small };
+        let same_position = ManagedFile::new("known.bin", vec![changed, large, changed]);
+        let hint = clone_source(temporary.path(), &old, &same_position).unwrap();
+        assert_eq!(hint.path, temporary.path().join("known.bin"));
+        assert_eq!(hint.retained, [false, true, false]);
+        let shifted = ManagedFile::new("known.bin", vec![large, small]);
+        assert!(clone_source(temporary.path(), &old, &shifted).is_none());
+        let mostly_new = ManagedFile::new(
+            "known.bin",
+            vec![
+                small,
+                large,
+                Chunk {
+                    id: 40,
+                    size: large.size * 2,
+                },
+            ],
+        );
+        assert!(clone_source(temporary.path(), &old, &mostly_new).is_none());
+    }
+
+    #[test]
+    fn clone_only_index_excludes_ids_needed_at_other_offsets() {
+        let (_, mut target, _, _, _, temporary) = scenario();
+        let chunk = |id| Chunk { id, size: 8 };
+        target.files = vec![
+            ManagedFile::new("a.bin", vec![chunk(1), chunk(2), chunk(3)]),
+            ManagedFile::new("b.bin", vec![chunk(1), chunk(2), chunk(4)]),
+            ManagedFile::new("c.bin", vec![chunk(1), chunk(3)]),
+        ];
+        let clone = |path: &str, retained| {
+            (
+                path.to_string(),
+                CloneSource {
+                    path: temporary.path().join(path),
+                    retained,
+                },
+            )
+        };
+        let clones = BTreeMap::from([
+            clone("a.bin", vec![true, true, true]),
+            clone("b.bin", vec![true, false, true]),
+        ]);
+        let reusable = BTreeSet::from(["c.bin".into()]);
+        assert_eq!(
+            clone_only_ids(&target, &reusable, &clones, &CancellationToken::new()).unwrap(),
+            HashSet::from([1, 3, 4])
+        );
+        assert_eq!(
+            clone_only_ids(
+                &target,
+                &BTreeSet::new(),
+                &clones,
+                &CancellationToken::new()
+            )
+            .unwrap(),
+            HashSet::from([4])
+        );
+    }
+
+    #[test]
+    fn unavailable_deferred_clone_does_not_publish_an_incomplete_file() {
+        let (manifest, target, _, _, _, temporary) = scenario();
+        let file = &target.files[0];
+        let clone_sources = BTreeMap::from([(
+            file.path.clone(),
+            CloneSource {
+                path: temporary.path().join("missing.bin"),
+                retained: vec![true],
+            },
+        )]);
+        let exempt = ChunkExemptions {
+            deferred: HashSet::from([file.chunks[0].id]),
+            ..Default::default()
+        };
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &BTreeMap::new(),
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &clone_sources,
+            exempt: &exempt,
+        };
+        let staging = temporary.path().join("staging");
+        assert_eq!(
+            materialize(
+                file,
+                &sources,
+                &staging,
+                &CancellationToken::new(),
+                &mut |_| {}
+            )
+            .unwrap(),
+            Materialized::NeedsVerifiedSources
+        );
+        assert!(fs::read_dir(staging).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn cloned_draft_hashes_retained_bytes_and_repairs_corrupt_candidates() {
+        let (manifest, target, a, b, payload, temporary) = scenario();
+        let cache = temporary.path().join("cache");
+        let (_, ranges) = range_paths(&manifest, &target, &cache, &payload);
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &ranges,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &BTreeMap::new(),
+            exempt: &ChunkExemptions::default(),
+        };
+        let chunk_a = target.files[0].chunks[0];
+        let chunk_b = target.files[2].chunks[0];
+        let expected = ManagedFile::new("draft.bin", vec![chunk_a, chunk_b, chunk_b, chunk_a]);
+        let prior = [a.clone(), vec![0; 2 * b.len()], a.clone()].concat();
+        let path = temporary.path().join("draft.bin");
+        fs::write(&path, prior).unwrap();
+        let mut output = OpenOptions::new().write(true).open(&path).unwrap();
+        let draft = ClonedDraft {
+            retained: &[true, true, false, true],
+            input: Some(BufReader::new(File::open(&path).unwrap())),
+            offset: Some(0),
+        };
+        let mut steps = Vec::new();
+        let retained = write_materialized_chunks(
+            &expected,
+            &sources,
+            &mut output,
+            Some(draft),
+            &CancellationToken::new(),
+            &mut |bytes| steps.push(bytes),
+        )
+        .unwrap();
+        assert_eq!(retained, Some(2 * chunk_a.size));
+        assert_eq!(steps.last(), Some(&expected.size()));
+        assert!(steps.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            fs::read(path).unwrap(),
+            [a.clone(), b.clone(), b, a].concat()
+        );
+    }
+
+    #[test]
+    fn staging_gate_retries_only_corrupt_inherited_bytes() {
+        let (manifest, target, a, b, payload, temporary) = scenario();
+        let cache = temporary.path().join("cache");
+        let (_, ranges) = range_paths(&manifest, &target, &cache, &payload);
+        let staging = temporary.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("one.bin"), &a).unwrap();
+        fs::write(staging.join("two.bin"), &b).unwrap();
+        let three = staging.join("three.bin");
+        let actual = [b.clone(), a.clone()].concat();
+        let mut corrupted = actual.clone();
+        corrupted[0] ^= 1;
+        fs::write(&three, &corrupted).unwrap();
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &ranges,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &BTreeMap::new(),
+            exempt: &ChunkExemptions::default(),
+        };
+        let retained = [true, false];
+        let draft = ClonedDraft {
+            retained: &retained,
+            input: None,
+            offset: Some(0),
+        };
+        let mut output = OpenOptions::new().write(true).open(&three).unwrap();
+        let token = CancellationToken::new();
+        assert_eq!(
+            write_materialized_chunks(
+                &target.files[1],
+                &sources,
+                &mut output,
+                Some(draft),
+                &token,
+                &mut |_| {}
+            )
+            .unwrap(),
+            Some(b.len() as u64)
+        );
+        drop(output);
+        assert_eq!(fs::read(&three).unwrap(), corrupted);
+
+        let unchecked = BTreeMap::from([("three.bin", retained.as_slice())]);
+        assert!(
+            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {})
+                .unwrap()
+                .is_none()
+        );
+        fs::write(staging.join("extra.bin"), b"unexpected").unwrap();
+        assert_eq!(
+            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            Some(LauncherError::of(FailureCode::UntrustedRelease))
+        );
+        fs::remove_file(staging.join("extra.bin")).unwrap();
+        fs::write(staging.join("one.bin"), vec![0; a.len()]).unwrap();
+        assert_eq!(
+            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            Some(LauncherError::of(FailureCode::UntrustedRelease))
+        );
+        fs::write(staging.join("one.bin"), &a).unwrap();
+
+        let mut rewritten_bad = actual.clone();
+        rewritten_bad[b.len()] ^= 1;
+        fs::write(&three, rewritten_bad).unwrap();
+        assert_eq!(
+            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            Some(LauncherError::of(FailureCode::UntrustedRelease))
+        );
+        fs::write(three, actual).unwrap();
+        assert!(
+            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {})
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn unavailable_clone_source_falls_back_to_reconstruction() {
+        let (manifest, target, a, _, payload, temporary) = scenario();
+        let cache = temporary.path().join("cache");
+        let (_, ranges) = range_paths(&manifest, &target, &cache, &payload);
+        let file = &target.files[0];
+        let clone_sources = BTreeMap::from([(
+            file.path.clone(),
+            CloneSource {
+                path: temporary.path().join("missing.bin"),
+                retained: vec![true],
+            },
+        )]);
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &ranges,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &clone_sources,
+            exempt: &ChunkExemptions::default(),
+        };
+        let staging = temporary.path().join("staging");
+        materialize(
+            file,
+            &sources,
+            &staging,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(staging.join(&file.path)).unwrap(), a);
+    }
+
+    #[test]
+    fn builtin_zero_requires_matching_manifest_id_and_size() {
+        let (mut manifest, _, _, _, _, _) = scenario();
+        let (record, _) = encoded_chunk(&[0; 1024], 4, 0);
+        let target = Chunk {
+            id: record.id,
+            size: 1024,
+        };
+        assert!(!ZeroChunks::from_manifest(&manifest).contains(&target));
+        manifest.chunks.insert(
+            record.id,
+            RmanChunk {
+                uncompressed_size: 2048,
+                ..record
+            },
+        );
+        assert!(!ZeroChunks::from_manifest(&manifest).contains(&target));
+        manifest.chunks.insert(record.id, record);
+        assert!(ZeroChunks::from_manifest(&manifest).contains(&target));
+        assert!(!ZeroChunks::from_manifest(&manifest).contains(&Chunk {
+            size: 2048,
+            ..target
+        }));
+    }
+
+    #[test]
+    fn replacement_keeps_the_active_source_intact_when_the_target_shrinks() {
+        let (manifest, target, a, b, payload, temporary) = scenario();
+        let cache = temporary.path().join("cache");
+        let (_, ranges) = range_paths(&manifest, &target, &cache, &payload);
+        let file = &target.files[0];
+        let prior = [a.clone(), b].concat();
+        let old = temporary.path().join("active.bin");
+        fs::write(&old, &prior).unwrap();
+        let clone_sources = BTreeMap::from([(
+            file.path.clone(),
+            CloneSource {
+                path: old.clone(),
+                retained: vec![true],
+            },
+        )]);
+        let sources = MaterializationSources {
+            manifest: &manifest,
+            ranges: &ranges,
+            local_chunks: &BTreeMap::new(),
+            clone_sources: &clone_sources,
+            exempt: &ChunkExemptions::default(),
+        };
+        let staging = temporary.path().join("staging");
+        materialize(
+            file,
+            &sources,
+            &staging,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(staging.join(&file.path)).unwrap(), a);
+        assert_eq!(fs::read(old).unwrap(), prior);
     }
 }

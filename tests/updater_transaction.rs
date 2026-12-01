@@ -820,6 +820,196 @@ fn corrupt_installed_chunk_is_downloaded_instead_of_reused() {
 }
 
 #[test]
+fn bad_first_local_occurrence_does_not_hide_a_good_later_copy() {
+    let temporary = TempDir::new().unwrap();
+    let shared = b"reused chunk";
+    let (old, old_bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![
+            ("TFT/a.bin", vec![(shared, 7)]),
+            ("TFT/b.bin", vec![(shared, 7)]),
+        ],
+    );
+    reconcile(
+        &old,
+        &TrackingSource {
+            bundles: old_bundles,
+            calls: Mutex::new(Vec::new()),
+        },
+        &Space(u64::MAX),
+    )
+    .unwrap();
+    fs::write(temporary.path().join("managed/TFT/a.bin"), [0; 12]).unwrap();
+    let new = b"new!";
+    let (target, bundles) = release_fixture(
+        &temporary,
+        0x11,
+        "rls-2.0.0.0",
+        vec![("TFT/result.bin", vec![(shared, 7), (new, 9)])],
+    );
+    let source = TrackingSource {
+        bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    reconcile(&target, &source, &Space(u64::MAX)).unwrap();
+    assert_eq!(
+        source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.0)
+            .collect::<Vec<_>>(),
+        [9]
+    );
+    assert_eq!(
+        fs::read(temporary.path().join("managed/TFT/result.bin")).unwrap(),
+        [shared.as_slice(), new].concat()
+    );
+}
+
+#[test]
+fn damaged_deferred_clone_falls_back_to_verified_reconstruction() {
+    let temporary = TempDir::new().unwrap();
+    let stable = vec![0xA1; 16 * 1024 * 1024];
+    let relative = "TFT/content.bin";
+    let (old, bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![(relative, vec![(&stable, 7), (b"old", 8)])],
+    );
+    reconcile(
+        &old,
+        &TrackingSource {
+            bundles,
+            calls: Mutex::new(Vec::new()),
+        },
+        &Space(u64::MAX),
+    )
+    .unwrap();
+    let active = temporary.path().join("managed").join(relative);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&active)
+        .unwrap()
+        .write_all(&[0xB2])
+        .unwrap();
+
+    let (target, bundles) = release_fixture(
+        &temporary,
+        0x11,
+        "rls-2.0.0.0",
+        vec![(relative, vec![(&stable, 7), (b"new", 9)])],
+    );
+    let preview = target.plan(&CancellationToken::new()).unwrap();
+    assert_eq!(
+        preview.download_bytes,
+        (bundles[&7].len() + bundles[&9].len() - 2 * 36) as u64
+    );
+    let source = TrackingSource {
+        bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    let failed = CorruptFallback {
+        source: &source,
+        active: &active,
+    };
+    assert_eq!(
+        reconcile(&target, &failed, &Space(u64::MAX))
+            .unwrap_err()
+            .classification(),
+        FailureCode::RetryableNetwork
+    );
+    let old_after_failure = fs::read(&active).unwrap();
+    assert_eq!(old_after_failure[0], 0xB2);
+    assert!(old_after_failure.ends_with(b"old"));
+    assert!(
+        !temporary
+            .path()
+            .join(".managed.tft-launcher-transaction.json")
+            .exists()
+    );
+
+    reconcile(&target, &source, &Space(u64::MAX)).unwrap();
+    assert_eq!(
+        fs::read(active).unwrap(),
+        [stable.as_slice(), b"new"].concat()
+    );
+    assert!(source.calls.lock().unwrap().iter().any(|call| call.0 == 7));
+}
+
+struct CorruptFallback<'a> {
+    source: &'a TrackingSource,
+    active: &'a Path,
+}
+
+impl ContentSource for CorruptFallback<'_> {
+    fn read_bundle_range(
+        &self,
+        bundle_id: u64,
+        start: u64,
+        end: u64,
+        sink: &mut dyn Write,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<RangeResponse, LauncherError> {
+        if bundle_id == 7 {
+            let bytes = fs::read(self.active).unwrap();
+            assert_eq!(bytes[0], 0xB2);
+            assert!(bytes.ends_with(b"old"));
+            return Err(LauncherError::of(FailureCode::RetryableNetwork));
+        }
+        self.source
+            .read_bundle_range(bundle_id, start, end, sink, cancellation, progress)
+    }
+}
+
+#[test]
+fn generated_zero_chunks_avoid_bundle_and_repair_a_damaged_file() {
+    let temporary = TempDir::new().unwrap();
+    let zeros = [0u8; 1024];
+    let content = b"nonzero middle";
+    let (target, bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![(
+            "TFT/content.bin",
+            vec![(&zeros, 7), (content, 9), (&zeros, 7)],
+        )],
+    );
+    let source = TrackingSource {
+        bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    let expected = [zeros.as_slice(), content, &zeros].concat();
+    let path = temporary.path().join("managed/TFT/content.bin");
+    reconcile(&target, &source, &Space(u64::MAX)).unwrap();
+    assert_eq!(
+        source
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.0)
+            .collect::<Vec<_>>(),
+        [9]
+    );
+    assert_eq!(fs::read(&path).unwrap(), expected);
+    source.calls.lock().unwrap().clear();
+    let mut damaged = expected.clone();
+    damaged[0] = 1;
+    damaged[expected.len() - 1] = 1;
+    fs::write(&path, damaged).unwrap();
+    reconcile(&target, &source, &Space(u64::MAX)).unwrap();
+    assert!(source.calls.lock().unwrap().is_empty());
+    assert_eq!(fs::read(path).unwrap(), expected);
+}
+
+#[test]
 fn range_downloads_use_more_than_one_and_at_most_four_workers() {
     let temporary = TempDir::new().unwrap();
     let contents = (0..6)
@@ -1036,6 +1226,73 @@ fn validate_phase_recovery_restores_last_known_good() {
         InstallationHealth::Current
     );
     assert_eq!(fs::read(root.join("TFT/content.bin")).unwrap(), content);
+}
+
+#[test]
+fn promoted_stamp_drift_rolls_back_even_if_size_and_mtime_are_restored() {
+    let temporary = TempDir::new().unwrap();
+    let path = "TFT/content.bin";
+    let (old, old_bundles) = release_fixture(
+        &temporary,
+        0x10,
+        "rls-1.0.0.0",
+        vec![(path, vec![(b"old", 7)])],
+    );
+    reconcile(
+        &old,
+        &TrackingSource {
+            bundles: old_bundles,
+            calls: Mutex::new(Vec::new()),
+        },
+        &Space(u64::MAX),
+    )
+    .unwrap();
+    let (target, bundles) = release_fixture(
+        &temporary,
+        0x11,
+        "rls-2.0.0.0",
+        vec![(path, vec![(b"new", 9)])],
+    );
+    let source = TrackingSource {
+        bundles,
+        calls: Mutex::new(Vec::new()),
+    };
+    let active = temporary.path().join("managed").join(path);
+    let mut modified = false;
+    let result = target.reconcile_with_space(
+        &source,
+        &Space(u64::MAX),
+        &CancellationToken::new(),
+        &mut |event| {
+            if event.stage == ProgressStage::Commit
+                && event.completed == 3
+                && event.total == Some(5)
+            {
+                assert_eq!(fs::read(&active).unwrap(), b"new");
+                let file = fs::OpenOptions::new().write(true).open(&active).unwrap();
+                let mtime = file.metadata().unwrap().modified().unwrap();
+                (&file).write_all(b"bad").unwrap();
+                // Unix ctime cannot be restored along with mtime.
+                file.set_times(fs::FileTimes::new().set_modified(mtime))
+                    .unwrap();
+                assert_eq!(file.metadata().unwrap().modified().unwrap(), mtime);
+                modified = true;
+            }
+        },
+        None,
+    );
+    assert!(modified);
+    assert_eq!(
+        result,
+        Err(LauncherError::of(FailureCode::UnresolvedTransaction))
+    );
+    assert_eq!(fs::read(active).unwrap(), b"old");
+    assert!(
+        !temporary
+            .path()
+            .join(".managed.tft-launcher-transaction.json")
+            .exists()
+    );
 }
 
 #[test]

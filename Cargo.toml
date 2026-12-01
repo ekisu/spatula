@@ -40,9 +40,11 @@ zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "=0.18.2"
-libc = "0.2"
 tiny_http = "0.12"
 x11-dl = "=2.21.0"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tiny_http = "0.12"
