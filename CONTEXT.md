@@ -7,9 +7,10 @@ what the pieces are called, what they mean, and which invariants a change must
 not break. Read this file first, then use `AGENTS.md` for commands, environment,
 and operational safety rules.
 
-The authoritative screen/design reference is the Penpot file `Spatula`; the
-authoritative code-architecture map is `docs/STRUCTURE.md`; the updater
-mechanics are in `docs/updater-internals.md`.
+The authoritative screen/design reference is the Doop canvas `Spatula`
+(`pxD9AG-fZH`); state and interaction contracts live in `docs/behavior.md`;
+updater mechanics are in `docs/updater-internals.md`; Linux Wine runtime and
+launch boundaries are in `docs/runtime-and-launch.md`.
 
 ## Product in one paragraph
 
@@ -187,6 +188,13 @@ authorizes and launches, `launch` requires an already-current install,
 `clear-sign-in-data` deletes the login profile and account presentation record.
 `run` and `launch` retry once
 on authorization rejection.
+
+## Module boundaries
+
+Spatula is a single Cargo crate (modular monolith). Dependency direction is
+one-way: `main` wires `app` and `platform`; `app` calls `operation` and never
+owns domain/IO/secret state; `operation` composes `updater`, `auth`, `client`,
+`runtime`, and `config`, which never call each other or depend on `app`/egui.
 
 ## Invariants a change must preserve
 

@@ -11,14 +11,6 @@
       "environment": {
         "EGUI_MCP_LOG": "egui_mcp=info,warn"
       }
-    },
-    "likec4": {
-      "type": "local",
-      "command": ["npx", "-y", "@likec4/mcp"],
-      "enabled": true,
-      "environment": {
-        "LIKEC4_WORKSPACE": "./docs/likec4"
-      }
     }
   }
 }

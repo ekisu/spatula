@@ -7,7 +7,7 @@ original installation or including authentication, Wine preparation, or client
 startup. Use this scenario to evaluate updater changes independently of Play.
 
 Implementation: [`tests/live_update_benchmark.rs`](../../tests/live_update_benchmark.rs).
-Full measurement history: [`OPTIMIZATIONS.md`](../../OPTIMIZATIONS.md#real-pbe-update-comparison).
+Full measurement history: [`optimizations.md`](optimizations.md#real-pbe-update-comparison).
 
 ## Run
 

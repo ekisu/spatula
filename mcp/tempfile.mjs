@@ -79,8 +79,8 @@ const TOOLS = [
     name: 'extract_latest_attachment',
     description:
       'Find the most recent image attachment stored in the opencode session database and write it to a file ' +
-      'under the temp base dir, returning the absolute path. Tool calls that produce images (e.g. the Penpot ' +
-      'MCP export_shape, or egui screenshots) persist them as base64 data URLs in the tool part attachment ' +
+      'under the temp base dir, returning the absolute path. Tool calls that produce images (e.g. egui ' +
+      'screenshots) persist them as base64 data URLs in the tool part attachment ' +
       'state, so this recovers the image produced by a previous call after the call has settled. ' +
       'The scan is ordered by part creation time, newest first.',
     inputSchema: {

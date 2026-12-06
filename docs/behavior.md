@@ -3,10 +3,10 @@
 ## Status
 
 This document records current launcher behavior and the remaining product gates.
-Penpot file `Spatula` (file ID `6f06cb60-262a-804c-8008-6b0ab3f27209`) is
-authoritative for presentation. This document is authoritative for interaction,
-state ownership, and privacy behavior. The trusted updater mechanics remain
-authoritative in `docs/updater-internals.md`.
+Doop canvas `Spatula` (canvas ID `pxD9AG-fZH`) is authoritative for
+presentation. This document is authoritative for interaction, state ownership,
+and privacy behavior. The trusted updater mechanics remain authoritative in
+`docs/updater-internals.md`.
 
 Persisted configuration, storage onboarding, local and authenticated install
 inspection, transactional reconciliation, embedded authorization, display-only

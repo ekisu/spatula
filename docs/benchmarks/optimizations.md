@@ -102,7 +102,7 @@ before the next one.
 
 ### Real PBE Update Comparison
 
-The standalone [iteration scenario](docs/benchmarks/real-pbe-update.md) records the
+The standalone [iteration scenario](real-pbe-update.md) records the
 exact local command, expected release identities, validation gates, and baseline.
 
 `tests/live_update_benchmark.rs` performs an explicitly opted-in old-to-current
@@ -144,7 +144,7 @@ accepted inventories match, including across the resumed command.
 
 At that point the largest local stages were serial materialization and the two
 verification gates. Prior parallel-materialization experiments regressed on this
-host's spinning disk. In the later [MacBook/APFS comparison](docs/benchmarks/real-pbe-update.md#follow-up-validate-promoted-files-against-their-staging-stamps),
+host's spinning disk. In the later [MacBook/APFS comparison](real-pbe-update.md#follow-up-validate-promoted-files-against-their-staging-stamps),
 using in-memory staging stamps reduced median active validation from 16.82 s
 to 0.22 s while retaining the full staging check and both gates.
 

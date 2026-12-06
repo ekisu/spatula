@@ -1,14 +1,15 @@
 ---
 name: egui Layout
-description: Build maintainable responsive native egui interfaces with egui_taffy. Use for rows, columns, grids, sizing, wrapping, overlays, cards, modal internals, breakpoints, and visual layout debugging, whether or not Penpot is involved.
+description: Build maintainable responsive native egui interfaces with egui_taffy. Use for rows, columns, grids, sizing, wrapping, overlays, cards, modal internals, breakpoints, and visual layout debugging.
 metadata:
   opencode/slash: "true"
 ---
 
 # egui Layout
 
-Use this skill for general layout work in Spatula. It is independent of Penpot;
-when a task uses the authoritative design file, load `penpot-egui` as well.
+Use this skill for general layout work in Spatula. When matching or updating
+the authoritative design, inspect the `Spatula` canvas (`pxD9AG-fZH`) via the
+Doop MCP as well.
 
 ## Layout ownership
 

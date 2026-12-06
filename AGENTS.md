@@ -39,9 +39,8 @@ Handoff does not assert authorization, frontend or game readiness.
 
 ## Linux Test Environment
 
-- Start with `docs/linux-wine-launch-findings.md` for the exact prefix recipe,
-  live launch evidence, authentication result, and unresolved graphics
-  questions.
+- Start with `docs/runtime-and-launch.md` for the Wine prefix recipe, launch
+  environment, compatibility boundaries, and supervision rules.
 - Host-specific Wine binaries, prefixes, and display settings belong in the
   ignored `AGENTS.local.md`, when present.
 - Graphics-matched clean-prefix experiments use Wine 11.4 Staging with the
@@ -117,19 +116,18 @@ Handoff does not assert authorization, frontend or game readiness.
   demonstrated need.
 - Keep offline tests independent of Riot services and accounts. Make live tests
   explicit, opt-in, interruptible, and honest about what was observed.
-- Preserve the visual language defined in the hosted Penpot file `Spatula`
-  (file ID `6f06cb60-262a-804c-8008-6b0ab3f27209`). Its `Screens` page is the
-  authoritative screen reference and its `Design System` page owns reusable
-  colors, typography, components, and tokens. Use the configured Penpot MCP to
-  inspect and update it; do not add exported HTML prototypes or duplicate static
-  design specifications to the repository. Keep MCP authentication in user-level
+- Preserve the visual language defined in the hosted Doop canvas `Spatula`
+  (canvas ID `pxD9AG-fZH`). Use the configured Doop MCP to inspect and update
+  it; do not add exported HTML prototypes or duplicate static design
+  specifications to the repository. Keep MCP authentication in user-level
   configuration or the environment; never commit its token.
-- Keep Penpot and the native egui implementation synchronized when changing the
-  interface. Product, security, and operation-state behavior documented in this
-  repository remains authoritative where it constrains a visual design.
+- Keep the Doop canvas and the native egui implementation synchronized when
+  changing the interface. Product, security, and operation-state behavior
+  documented in this repository remains authoritative where it constrains a
+  visual design.
 - The launcher targets desktop window sizes and does not maintain a separate
   narrow layout. Verify design changes at the `1100x720` default and `700x640`
-  minimum sizes represented in Penpot and implemented by the native window.
+  minimum sizes represented in Doop and implemented by the native window.
 
 ## Commands
 
@@ -212,8 +210,8 @@ clean install with the default `3 PBE + 1 Wine` worker budget. Setting
 `SPATULA_BENCH_WORKERS=2` instead compares the `2 PBE + 1 Wine` budget; without
 it the harness alternates both budgets across repetitions. It directly uses the
 acquisition and prefix-readiness boundaries, then stops: it cannot authenticate
-or launch TFTClient. `OPTIMIZATIONS.md` documents its measurements, inventory
-checks, limitations, and interpretation.
+or launch TFTClient. `docs/benchmarks/optimizations.md` documents its
+measurements, inventory checks, limitations, and interpretation.
 
 Run it only with explicit live authorization and an existing absolute scratch
 parent with enough free space. Each trial uses an atomically created child root,
@@ -233,35 +231,6 @@ This release-mode command is an intentional exception to the normal development
 wrappers. Compilation is outside the timer. Treat `RetryableNetwork` and release
 identity drift as invalid samples, not performance results; do not loop retries
 without explicit authorization.
-
-## LikeC4 Diagram Review
-
-The architecture and use-case diagrams live in `docs/likec4/` (the LikeC4
-project referenced by `opencode.json`). Review them with a live crit session:
-
-- Serve the project first: run `npx likec4 serve --port 6174` from
-  `docs/likec4/` in the background and keep its log. There is no global
-  `likec4` binary; use `npx likec4` (pinned via the workspace, requires
-  >= 1.53.0). Validate every edit with `npx likec4 validate --json --no-layout
-  --file <edited-file> ... docs/likec4`.
-- Attach crit to the running app with `crit live http://localhost:6174/` (run it
-  in the background too). It detects the Vite dev server and proxies HMR, then
-  prints the daemon URL (`http://localhost:<port>/live`) that opens in the
-  browser. For a static artifact instead of a dev server, use
-  `crit preview <file.html>`. `crit live` and `crit preview` also block for the
-  duration of the review, so give them the same infinite timeout (24 hours, e.g.
-  a 86400-second timeout) as the session command below.
-- The crit session command blocks until the reviewer approves or closes the
-  review: `crit --session <session-id>`. It is interactive, so ALWAYS give it
-  an effective infinite timeout (24 hours, e.g. a 86400-second timeout). A short
-  timeout kills the session mid-review and returns no result; with a long
-  timeout it waits and prints the final verdict (e.g. `approved: true`).
-- After a review round, unresolved comments are in `crit comments --json` and in
-  `~/.crit/reviews/<session-id>/review.json`. Reply with
-  `crit comment --reply-to <comment-id> --author 'OpenCode' '<explanation>'`.
-  The live session may re-ID comments, so read the review file (or
-  `crit comments --json`) to resolve ids before replying; `crit status` shows
-  the current session, daemon, port, and review file path.
 
 ## Reference Priorities
 

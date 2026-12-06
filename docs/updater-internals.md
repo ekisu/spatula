@@ -3,9 +3,8 @@
 This document explains how the patcher/updater actually works: release
 discovery, RMAN/RBUN parsing and verification, the verification cache, health
 classification, and the transactional reconcile that stages and promotes client
-generations. It complements the module responsibilities in `STRUCTURE.md`;
-`STRUCTURE.md` says *what* the updater owns, this document says *how* each piece
-enforces it.
+generations. It complements the high-level glossary and invariants in
+`CONTEXT.md`.
 
 The code lives in `src/updater/` (parsing, transaction, verification cache,
 health, state, model, and path validation) plus `src/services.rs` for the
@@ -426,7 +425,7 @@ every write, inspect, cache, and extraction boundary.
 - **`select_target` panic on dangling chunk ids**: see the gap noted above.
 - **Signed old-to-new transition**: downgrade refusal is implemented; a retained
   *signed* transition artifact is not (still an open live-validation
-  requirement per `STRUCTURE.md`).
+  requirement).
 - Keep network boundaries narrow (`ContentSource`, `SpaceProbe`,
   `PublicMetadataSource`) so offline tests can replace them; the Ureq-based
   implementations live in `services.rs`.

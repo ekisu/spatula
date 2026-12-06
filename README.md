@@ -87,8 +87,8 @@ reconfirmed once per desktop process before mutating its installation.
 
 - **Linux (primary focus):** The app runs through the eframe/egui windowed
   renderer on Linux today. Linux client compatibility (Wine prefix, DXVK/VKD3D,
-  browser authorization) is documented in
-  `docs/linux-wine-launch-findings.md`. The managed runtime core supports
+  Client Config proxy, and handoff) is documented in
+  `docs/runtime-and-launch.md`. The managed runtime core supports
   bounded artifact download, SHA-256 verification, safe staged `tar.gz`
   extraction, strict runtime state, and managed Wine path validation. An
   external Wine binary remains a development-only override. Product runtime
@@ -156,15 +156,14 @@ post-frontend automation.
 
 ## Documentation
 
-- `CONTEXT.md` - domain vocabulary, glossary, and invariants.
-- `docs/STRUCTURE.md` - implemented boundaries and remaining live validation.
-- Penpot file [`Spatula`](https://design.penpot.app/), ID
-  `6f06cb60-262a-804c-8008-6b0ab3f27209` - authoritative screens and design
-  system, accessed through the configured Penpot MCP.
-- `docs/LAUNCHER_BEHAVIOR_PLAN.md` - launcher state and interaction semantics.
+- `CONTEXT.md` - domain vocabulary, module boundaries, data layout, and invariants.
+- Doop canvas [`Spatula`](https://doop.design/), ID `pxD9AG-fZH` -
+  authoritative screens and design guidelines, accessed through the configured
+  Doop MCP.
+- `docs/behavior.md` - launcher state ownership and interaction semantics.
 - `docs/updater-internals.md` - updater/patcher mechanics and trust chain.
-- `docs/linux-wine-launch-findings.md` - Linux launch evidence and prefix recipe.
-- `docs/webview-auth-findings.md` - embedded callback-interception evidence.
+- `docs/runtime-and-launch.md` - Linux Wine runtime recipe, compatibility boundaries, and supervision.
+- `docs/benchmarks/optimizations.md` and `docs/benchmarks/real-pbe-update.md` - performance measurements and benchmark scenarios.
 Multiple launcher instances may use separate `SPATULA_DATA_ROOT` directories
 while reusing one managed installation parent with `SPATULA_INSTALL_ROOT`.
 Keep each instance's authentication profile, client state, Wine prefix, and
