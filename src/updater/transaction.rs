@@ -385,6 +385,7 @@ fn plan_with_old_manifest(
             .iter()
             .map(|path| path.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
+        let mut reflink_supported = None;
         if cfg!(any(target_os = "linux", target_os = "macos"))
             && let Some(old) = &old
         {
@@ -395,6 +396,15 @@ fn plan_with_old_manifest(
                     && let Some(file) = target_files.get(&key)
                     && let Some(source) = clone_source(&paths.managed_root, &record, file)
                 {
+                    let supported = *reflink_supported.get_or_insert_with(|| {
+                        paths
+                            .managed_root
+                            .parent()
+                            .is_some_and(|parent| probe_reflink_support(parent, &source.path))
+                    });
+                    if !supported {
+                        break;
+                    }
                     clone_sources.insert(file.path.clone(), source);
                 }
             }
@@ -661,8 +671,14 @@ pub(crate) fn reconcile(
         let mut verify_watermark = 0;
         let staged_verification = loop {
             fs::create_dir(&staging).map_err(staging_io)?;
+            let mut try_reflink = true;
             if paths.managed_root.is_dir() {
-                copy_excluded(&paths.managed_root, &staging, cancellation)?;
+                copy_excluded(
+                    &paths.managed_root,
+                    &staging,
+                    &mut try_reflink,
+                    cancellation,
+                )?;
             }
             let reusable = prepared
                 .update
@@ -679,6 +695,7 @@ pub(crate) fn reconcile(
                 copy_regular(
                     &paths.managed_root.join(&file.path),
                     &staging.join(&file.path),
+                    &mut try_reflink,
                 )?;
             }
             let required = target
@@ -1925,6 +1942,24 @@ fn try_clone_staging_file(
     Ok(None)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn probe_reflink_support(parent: &Path, source: &Path) -> bool {
+    let Ok(token) = generation() else {
+        return false;
+    };
+    let probe = parent.join(format!(".spatula-reflink-probe-{token}"));
+    let supported = matches!(try_clone_staging_file(source, &probe), Ok(Some(_)));
+    if supported {
+        let _ = fs::remove_file(&probe);
+    }
+    supported
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn probe_reflink_support(_parent: &Path, _source: &Path) -> bool {
+    false
+}
+
 fn copy_local_chunk(
     source: &LocalChunk,
     expected_id: u64,
@@ -2039,7 +2074,11 @@ fn verify_file(
         == 0)
 }
 
-fn copy_regular(source: &Path, destination: &Path) -> Result<(), LauncherError> {
+fn copy_regular(
+    source: &Path,
+    destination: &Path,
+    try_reflink: &mut bool,
+) -> Result<(), LauncherError> {
     let metadata =
         fs::symlink_metadata(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -2048,7 +2087,7 @@ fn copy_regular(source: &Path, destination: &Path) -> Result<(), LauncherError> 
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     }
-    copy_regular_data(source, destination, &metadata)?;
+    copy_regular_data(source, destination, &metadata, try_reflink)?;
     Ok(())
 }
 
@@ -2057,14 +2096,19 @@ fn copy_regular_data(
     source: &Path,
     destination: &Path,
     metadata: &fs::Metadata,
+    try_reflink: &mut bool,
 ) -> Result<(), LauncherError> {
-    let input = File::open(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    if let Some(output) = clone_into_staging(&input, destination)? {
-        if fs::set_permissions(destination, metadata.permissions()).is_ok() {
-            return Ok(());
+    if *try_reflink {
+        let input = File::open(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if let Some(output) = clone_into_staging(&input, destination)? {
+            if fs::set_permissions(destination, metadata.permissions()).is_ok() {
+                return Ok(());
+            }
+            drop(output);
+            fs::remove_file(destination).map_err(staging_io)?;
+        } else {
+            *try_reflink = false;
         }
-        drop(output);
-        fs::remove_file(destination).map_err(staging_io)?;
     }
     fs::copy(source, destination).map_err(staging_io)?;
     Ok(())
@@ -2075,6 +2119,7 @@ fn copy_regular_data(
     source: &Path,
     destination: &Path,
     _metadata: &fs::Metadata,
+    _try_reflink: &mut bool,
 ) -> Result<(), LauncherError> {
     fs::copy(source, destination).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     Ok(())
@@ -2083,12 +2128,13 @@ fn copy_regular_data(
 fn copy_excluded(
     source: &Path,
     staging: &Path,
+    try_reflink: &mut bool,
     cancellation: &CancellationToken,
 ) -> Result<(), LauncherError> {
     for relative in EXCLUDED_PATHS {
         let path = source.join(relative);
         if path.exists() {
-            copy_directory(&path, &staging.join(relative), cancellation)?;
+            copy_directory(&path, &staging.join(relative), try_reflink, cancellation)?;
         }
     }
     Ok(())
@@ -2097,6 +2143,7 @@ fn copy_excluded(
 fn copy_directory(
     source: &Path,
     destination: &Path,
+    try_reflink: &mut bool,
     cancellation: &CancellationToken,
 ) -> Result<(), LauncherError> {
     cancellation_point(cancellation)?;
@@ -2117,10 +2164,15 @@ fn copy_directory(
             copy_directory(
                 &entry.path(),
                 &destination.join(entry.file_name()),
+                try_reflink,
                 cancellation,
             )?;
         } else if metadata.is_file() {
-            copy_regular(&entry.path(), &destination.join(entry.file_name()))?;
+            copy_regular(
+                &entry.path(),
+                &destination.join(entry.file_name()),
+                try_reflink,
+            )?;
         } else {
             return Err(LauncherError::of(FailureCode::UnsafePath));
         }
