@@ -514,3 +514,126 @@ fn validate_bundle_file_rejects_trailing_invalid_compressed_bytes() {
     let path = write_bundle(&temporary, "trailing.bundle", &bytes);
     assert!(validate(&path, &bundle).is_err());
 }
+
+#[test]
+fn manifest_cache_reuses_authenticated_blob_recovers_from_tampering_and_prunes_stale() {
+    let temporary = tempfile::TempDir::new().unwrap();
+    let cache_dir = temporary.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let stale_path = cache_dir.join("0000000000000001.manifest");
+    std::fs::write(&stale_path, b"old manifest").unwrap();
+
+    let config = json!({
+        "keystone.products.teamfighttactics.patchlines.pbe": {
+            "locale_data": {"available_locales": ["en_US"], "default_locale": "en_US"},
+            "platforms": {"win": {"configurations": [{
+                "id": "global",
+                "required_artifacts": [{"type": "patchsieve", "product": "teamfighttactics", "version_set": "pbe-global", "parameters": {}}],
+                "patch_artifacts": [{"id": "teamfighttactics", "tags": []}],
+                "excluded_paths": ["Engine/Saved", "TFT/.sentry-native", "TFT/Saved"],
+                "dependencies": []
+            }]}}
+        }
+    });
+    let (manifest, _, _) = synthetic_rman([2, 1]);
+    let manifest_url = "https://teamfighttactics.secure.dyn.riotcdn.net/channels/public/releases/123456789ABCDEF0.manifest";
+    let releases = json!({"releases": [{"id": "123456789ABCDEF0", "version": "test", "download": {"url": manifest_url}}]});
+    let config_resp = MetadataResponse {
+        final_url: "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.teamfighttactics.patchlines".to_string(),
+        bytes: serde_json::to_vec(&config).unwrap(),
+    };
+    let sieve_resp = MetadataResponse {
+        final_url: "https://sieve.services.riotcdn.net/api/v1/products/teamfighttactics/version-sets/pbe-global?q%5Bpublished%5D=true".to_string(),
+        bytes: serde_json::to_vec(&releases).unwrap(),
+    };
+    let manifest_resp = MetadataResponse {
+        final_url: manifest_url.to_string(),
+        bytes: manifest.clone(),
+    };
+
+    // 1. Cold miss downloads manifest, caches it, and prunes stale manifest file.
+    let cold_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+        manifest_resp.clone(),
+    ])));
+    let (_, _, cold_parsed) = ReleaseInspector::new(&cold_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    let cached_path = cache_dir.join("123456789ABCDEF0.manifest");
+    assert!(cached_path.is_file());
+    assert!(!stale_path.exists());
+
+    // 2. Warm hit skips manifest HTTP download (only config + sieve queued) while still authenticating.
+    let warm_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+    ])));
+    let (_, _, warm_parsed) = ReleaseInspector::new(&warm_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(warm_parsed.sha256, cold_parsed.sha256);
+
+    // 3. Tampered signature in cached file fails closed, deletes bad file, and fetches fresh from network.
+    let mut tampered = manifest;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    std::fs::write(&cached_path, &tampered).unwrap();
+    let recover_source = Responses(Mutex::new(VecDeque::from([
+        config_resp,
+        sieve_resp,
+        manifest_resp,
+    ])));
+    let (_, _, recovered) = ReleaseInspector::new(&recover_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(recovered.sha256, cold_parsed.sha256);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_cache_refuses_symlinked_manifest_file() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::TempDir::new().unwrap();
+    let cache_dir = temporary.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let target = temporary.path().join("elsewhere.manifest");
+    let (manifest, _, _) = synthetic_rman([2, 1]);
+    std::fs::write(&target, &manifest).unwrap();
+    symlink(&target, cache_dir.join("123456789ABCDEF0.manifest")).unwrap();
+
+    let config = json!({
+        "keystone.products.teamfighttactics.patchlines.pbe": {
+            "locale_data": {"available_locales": ["en_US"], "default_locale": "en_US"},
+            "platforms": {"win": {"configurations": [{
+                "id": "global",
+                "required_artifacts": [{"type": "patchsieve", "product": "teamfighttactics", "version_set": "pbe-global", "parameters": {}}],
+                "patch_artifacts": [{"id": "teamfighttactics", "tags": []}],
+                "excluded_paths": ["Engine/Saved", "TFT/.sentry-native", "TFT/Saved"],
+                "dependencies": []
+            }]}}
+        }
+    });
+    let manifest_url = "https://teamfighttactics.secure.dyn.riotcdn.net/channels/public/releases/123456789ABCDEF0.manifest";
+    let releases = json!({"releases": [{"id": "123456789ABCDEF0", "version": "test", "download": {"url": manifest_url}}]});
+    let source = Responses(Mutex::new(VecDeque::from([
+        MetadataResponse {
+            final_url: "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.teamfighttactics.patchlines".to_string(),
+            bytes: serde_json::to_vec(&config).unwrap(),
+        },
+        MetadataResponse {
+            final_url: "https://sieve.services.riotcdn.net/api/v1/products/teamfighttactics/version-sets/pbe-global?q%5Bpublished%5D=true".to_string(),
+            bytes: serde_json::to_vec(&releases).unwrap(),
+        },
+    ])));
+
+    let err = ReleaseInspector::new(&source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(err.classification(), FailureCode::UnsafePath);
+}

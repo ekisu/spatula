@@ -122,6 +122,7 @@ pub struct ReleaseInspector<'a> {
     source: &'a dyn PublicMetadataSource,
     authenticator: &'a dyn ManifestAuthenticator,
     track: ReleaseTrack,
+    manifest_cache_dir: Option<&'a Path>,
 }
 
 impl<'a> ReleaseInspector<'a> {
@@ -133,6 +134,7 @@ impl<'a> ReleaseInspector<'a> {
             source,
             authenticator,
             track: ReleaseTrack::pbe(),
+            manifest_cache_dir: None,
         }
     }
 
@@ -145,7 +147,13 @@ impl<'a> ReleaseInspector<'a> {
             source,
             authenticator,
             track,
+            manifest_cache_dir: None,
         }
+    }
+
+    pub fn with_manifest_cache(mut self, cache_dir: &'a Path) -> Self {
+        self.manifest_cache_dir = Some(cache_dir);
+        self
     }
 
     pub fn inspect(
@@ -191,6 +199,14 @@ impl<'a> ReleaseInspector<'a> {
         let release = resolve_release(&releases)?;
         resolved += 1;
         step(resolved);
+        if let Some(cache_dir) = self.manifest_cache_dir
+            && let Some(manifest) =
+                try_load_cached_manifest(cache_dir, release.manifest_id, self.authenticator)?
+        {
+            resolved += 1;
+            step(resolved);
+            return Ok((release, policy, manifest));
+        }
         let raw = self.source.get(
             &release.manifest_url,
             MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28,
@@ -205,10 +221,138 @@ impl<'a> ReleaseInspector<'a> {
         if manifest.id != release.manifest_id {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
+        if let Some(cache_dir) = self.manifest_cache_dir
+            && let Err(error) = store_cached_manifest(cache_dir, release.manifest_id, &raw.bytes)
+        {
+            log::warn!("manifest cache write failed: {}", error.code());
+        }
         resolved += 1;
         step(resolved);
         Ok((release, policy, manifest))
     }
+}
+
+const MAX_MANIFEST_RAW_BYTES: usize = MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28;
+static MANIFEST_CACHE_TMP_COUNTER: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn manifest_cache_filename(manifest_id: u64) -> String {
+    format!("{manifest_id:016X}.manifest")
+}
+
+fn check_manifest_cache_dir(cache_dir: &Path) -> Result<bool, LauncherError> {
+    match std::fs::symlink_metadata(cache_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Err(LauncherError::of(FailureCode::UnsafePath))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Ok(false),
+    }
+}
+
+fn try_load_cached_manifest(
+    cache_dir: &Path,
+    manifest_id: u64,
+    authenticator: &dyn ManifestAuthenticator,
+) -> Result<Option<AuthenticatedManifest>, LauncherError> {
+    if !check_manifest_cache_dir(cache_dir)? {
+        return Ok(None);
+    }
+    let path = cache_dir.join(manifest_cache_filename(manifest_id));
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Ok(None),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(LauncherError::of(FailureCode::UnsafePath));
+    }
+    if metadata.len() as usize > MAX_MANIFEST_RAW_BYTES {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Ok(None);
+    };
+    if bytes.len() > MAX_MANIFEST_RAW_BYTES {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    match parse_rman(&bytes, authenticator) {
+        Ok(manifest) if manifest.id == manifest_id => Ok(Some(manifest)),
+        _ => {
+            let _ = std::fs::remove_file(&path);
+            Ok(None)
+        }
+    }
+}
+
+fn store_cached_manifest(
+    cache_dir: &Path,
+    manifest_id: u64,
+    raw_bytes: &[u8],
+) -> Result<(), LauncherError> {
+    if !check_manifest_cache_dir(cache_dir)? {
+        std::fs::create_dir_all(cache_dir)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if !check_manifest_cache_dir(cache_dir)? {
+            return Err(LauncherError::of(FailureCode::UnsafePath));
+        }
+    }
+    let target_name = manifest_cache_filename(manifest_id);
+    let target_path = cache_dir.join(&target_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(LauncherError::of(FailureCode::UnsafePath));
+    }
+    let counter = MANIFEST_CACHE_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = cache_dir.join(format!(
+        ".{target_name}.{}.{counter}.tmp",
+        std::process::id()
+    ));
+    let write_result = (|| -> Result<(), LauncherError> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        file.write_all(raw_bytes)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        file.flush()
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        drop(file);
+        if std::fs::rename(&tmp_path, &target_path).is_err() {
+            let _ = std::fs::remove_file(&target_path);
+            std::fs::rename(&tmp_path, &target_path)
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return write_result;
+    }
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str != target_name
+                && name_str.ends_with(".manifest")
+                && name_str.len() == 16 + ".manifest".len()
+                && name_str[..16].bytes().all(|byte| byte.is_ascii_hexdigit())
+                && entry
+                    .file_type()
+                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 impl PinnedRmanKey {

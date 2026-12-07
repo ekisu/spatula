@@ -401,7 +401,8 @@ impl TargetResolver for AuthenticatedReleaseResolver {
             }
         };
         let inspector =
-            ReleaseInspector::for_track(self.metadata_source.as_ref(), authenticator, self.track);
+            ReleaseInspector::for_track(self.metadata_source.as_ref(), authenticator, self.track)
+                .with_manifest_cache(&self.paths.cache_root);
         let (release, policy, manifest) = inspector.inspect(cancellation, progress)?;
         validate_release_locale(&self.locale, &policy.available_locales)?;
         if cancellation.is_cancelled() {
