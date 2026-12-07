@@ -1,4 +1,5 @@
 mod model;
+pub mod startup;
 mod state;
 mod theme;
 mod tray;

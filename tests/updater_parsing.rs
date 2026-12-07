@@ -514,3 +514,321 @@ fn validate_bundle_file_rejects_trailing_invalid_compressed_bytes() {
     let path = write_bundle(&temporary, "trailing.bundle", &bytes);
     assert!(validate(&path, &bundle).is_err());
 }
+
+#[test]
+fn manifest_cache_reuses_authenticated_blob_recovers_from_tampering_and_prunes_stale() {
+    let temporary = tempfile::TempDir::new().unwrap();
+    let cache_dir = temporary.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let stale_path = cache_dir.join("0000000000000001.manifest");
+    std::fs::write(&stale_path, b"old manifest").unwrap();
+
+    let config = json!({
+        "keystone.products.teamfighttactics.patchlines.pbe": {
+            "locale_data": {"available_locales": ["en_US"], "default_locale": "en_US"},
+            "platforms": {"win": {"configurations": [{
+                "id": "global",
+                "required_artifacts": [{"type": "patchsieve", "product": "teamfighttactics", "version_set": "pbe-global", "parameters": {}}],
+                "patch_artifacts": [{"id": "teamfighttactics", "tags": []}],
+                "excluded_paths": ["Engine/Saved", "TFT/.sentry-native", "TFT/Saved"],
+                "dependencies": []
+            }]}}
+        }
+    });
+    let (manifest, _, _) = synthetic_rman([2, 1]);
+    let manifest_url = "https://teamfighttactics.secure.dyn.riotcdn.net/channels/public/releases/123456789ABCDEF0.manifest";
+    let releases = json!({"releases": [{"id": "123456789ABCDEF0", "version": "test", "download": {"url": manifest_url}}]});
+    let config_resp = MetadataResponse {
+        final_url: "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.teamfighttactics.patchlines".to_string(),
+        bytes: serde_json::to_vec(&config).unwrap(),
+    };
+    let sieve_resp = MetadataResponse {
+        final_url: "https://sieve.services.riotcdn.net/api/v1/products/teamfighttactics/version-sets/pbe-global?q%5Bpublished%5D=true".to_string(),
+        bytes: serde_json::to_vec(&releases).unwrap(),
+    };
+    let manifest_resp = MetadataResponse {
+        final_url: manifest_url.to_string(),
+        bytes: manifest.clone(),
+    };
+
+    // 1. Cold miss downloads manifest, caches it, and prunes stale manifest file.
+    let cold_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+        manifest_resp.clone(),
+    ])));
+    let (_, _, cold_parsed) = ReleaseInspector::new(&cold_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    let cached_path = cache_dir.join("123456789ABCDEF0.manifest");
+    assert!(cached_path.is_file());
+    assert!(!stale_path.exists());
+
+    // 2. Warm hit skips manifest HTTP download (only config + sieve queued) while still authenticating.
+    let warm_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+    ])));
+    let (_, _, warm_parsed) = ReleaseInspector::new(&warm_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(warm_parsed.sha256, cold_parsed.sha256);
+
+    // 3. Tampered signature in cached file fails closed, deletes bad file, and fetches fresh from network.
+    let mut tampered = manifest;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xFF;
+    std::fs::write(&cached_path, &tampered).unwrap();
+    let recover_source = Responses(Mutex::new(VecDeque::from([
+        config_resp,
+        sieve_resp,
+        manifest_resp,
+    ])));
+    let (_, _, recovered) = ReleaseInspector::new(&recover_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(recovered.sha256, cold_parsed.sha256);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_cache_refuses_symlinked_manifest_file() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::TempDir::new().unwrap();
+    let cache_dir = temporary.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let target = temporary.path().join("elsewhere.manifest");
+    let (manifest, _, _) = synthetic_rman([2, 1]);
+    std::fs::write(&target, &manifest).unwrap();
+    symlink(&target, cache_dir.join("123456789ABCDEF0.manifest")).unwrap();
+
+    let config = json!({
+        "keystone.products.teamfighttactics.patchlines.pbe": {
+            "locale_data": {"available_locales": ["en_US"], "default_locale": "en_US"},
+            "platforms": {"win": {"configurations": [{
+                "id": "global",
+                "required_artifacts": [{"type": "patchsieve", "product": "teamfighttactics", "version_set": "pbe-global", "parameters": {}}],
+                "patch_artifacts": [{"id": "teamfighttactics", "tags": []}],
+                "excluded_paths": ["Engine/Saved", "TFT/.sentry-native", "TFT/Saved"],
+                "dependencies": []
+            }]}}
+        }
+    });
+    let manifest_url = "https://teamfighttactics.secure.dyn.riotcdn.net/channels/public/releases/123456789ABCDEF0.manifest";
+    let releases = json!({"releases": [{"id": "123456789ABCDEF0", "version": "test", "download": {"url": manifest_url}}]});
+    let source = Responses(Mutex::new(VecDeque::from([
+        MetadataResponse {
+            final_url: "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.teamfighttactics.patchlines".to_string(),
+            bytes: serde_json::to_vec(&config).unwrap(),
+        },
+        MetadataResponse {
+            final_url: "https://sieve.services.riotcdn.net/api/v1/products/teamfighttactics/version-sets/pbe-global?q%5Bpublished%5D=true".to_string(),
+            bytes: serde_json::to_vec(&releases).unwrap(),
+        },
+    ])));
+
+    let err = ReleaseInspector::new(&source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(err.classification(), FailureCode::UnsafePath);
+}
+
+#[test]
+fn inspect_target_matches_full_parse_and_rejects_untrusted_inputs() {
+    let content_a = b"selected common";
+    let content_b = b"selected locale";
+    let content_c = b"unselected locale";
+    let chunk_a = u64::from_le_bytes(blake3::hash(content_a).as_bytes()[..8].try_into().unwrap());
+    let chunk_b = u64::from_le_bytes(blake3::hash(content_b).as_bytes()[..8].try_into().unwrap());
+    let chunk_c = u64::from_le_bytes(blake3::hash(content_c).as_bytes()[..8].try_into().unwrap());
+    let comp_a = zstd::encode_all(&content_a[..], 1).unwrap();
+    let comp_b = zstd::encode_all(&content_b[..], 1).unwrap();
+    let comp_c = zstd::encode_all(&content_c[..], 1).unwrap();
+
+    let mut fixture = FlatFixture::new();
+    let (bundles, bundle_slots) = fixture.table(1);
+    fixture.root(0, bundles);
+    let bundle = fixture.object(&[4, 12], 16);
+    fixture.point(bundle_slots[0], bundle);
+    fixture.u64(bundle + 4, 0xb0);
+    let (chunks, chunk_slots) = fixture.table(3);
+    fixture.point(bundle + 12, chunks);
+    for (idx, (id, comp, raw)) in [
+        (chunk_a, comp_a.len(), content_a.len()),
+        (chunk_b, comp_b.len(), content_b.len()),
+        (chunk_c, comp_c.len(), content_c.len()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chunk = fixture.object(&[4, 12, 16], 20);
+        fixture.point(chunk_slots[idx], chunk);
+        fixture.u64(chunk + 4, id);
+        fixture.u32(chunk + 12, comp as u32);
+        fixture.u32(chunk + 16, raw as u32);
+    }
+
+    // Flags: 1 -> en_US, 2 -> pt_BR, 3 -> shared
+    let (flags, flag_slots) = fixture.table(3);
+    fixture.root(1, flags);
+    for (idx, (flag_id, label)) in [(1u8, "en_US"), (2u8, "pt_BR"), (3u8, "shared")]
+        .into_iter()
+        .enumerate()
+    {
+        let flag = fixture.object(&[4, 8], 12);
+        fixture.point(flag_slots[idx], flag);
+        fixture.data[flag + 7] = flag_id;
+        let s = fixture.string(label);
+        fixture.point(flag + 8, s);
+    }
+
+    // Directories: id 10 = "TFT", id 20 = "Paks" (parent 10)
+    let (dirs, dir_slots) = fixture.table(2);
+    fixture.root(3, dirs);
+    let dir1 = fixture.object(&[4, 0, 12], 16);
+    fixture.point(dir_slots[0], dir1);
+    fixture.u64(dir1 + 4, 10);
+    let d1_name = fixture.string("TFT");
+    fixture.point(dir1 + 12, d1_name);
+    let dir2 = fixture.object(&[4, 12, 20], 24);
+    fixture.point(dir_slots[1], dir2);
+    fixture.u64(dir2 + 4, 20);
+    fixture.u64(dir2 + 12, 10);
+    let d2_name = fixture.string("Paks");
+    fixture.point(dir2 + 20, d2_name);
+
+    // Files: 0 = TFT/Paks/common.pak (mask 0), 1 = TFT/Paks/en.pak (mask 1|4), 2 = TFT/Paks/pt.pak (mask 2)
+    let (files, file_slots) = fixture.table(3);
+    fixture.root(2, files);
+    for (idx, (name_str, mask, c_id, len)) in [
+        ("common.pak", 0u64, chunk_a, content_a.len()),
+        ("en.pak", 1u64 | 4u64, chunk_b, content_b.len()),
+        ("pt.pak", 2u64, chunk_c, content_c.len()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let file = fixture.object(&[4, 12, 20, 24, 28, 0, 0, 36, 0, 0, 0, 0, 0], 40);
+        fixture.point(file_slots[idx], file);
+        fixture.u64(file + 4, idx as u64 + 1);
+        fixture.u64(file + 12, 20);
+        fixture.u32(file + 20, len as u32);
+        let s = fixture.string(name_str);
+        fixture.point(file + 24, s);
+        fixture.u64(file + 28, mask);
+        let ids = fixture.vector_u64(&[c_id]);
+        fixture.point(file + 36, ids);
+    }
+
+    for index in 4..6 {
+        let (table, _) = fixture.table(0);
+        fixture.root(index, table);
+    }
+
+    let encoded = zstd::encode_all(&fixture.data[..], 1).unwrap();
+    let mut manifest = Vec::new();
+    manifest.extend(b"RMAN");
+    manifest.extend([2u8, 1u8]);
+    manifest.extend((1u16 << 9).to_le_bytes());
+    manifest.extend(28u32.to_le_bytes());
+    manifest.extend((encoded.len() as u32).to_le_bytes());
+    manifest.extend(0x123456789abcdef0_u64.to_le_bytes());
+    manifest.extend((fixture.data.len() as u32).to_le_bytes());
+    manifest.extend(encoded);
+    manifest.extend([0x5a; 256]);
+
+    let temporary = tempfile::TempDir::new().unwrap();
+    let cache_dir = temporary.path().join("cache");
+    let config = json!({
+        "keystone.products.teamfighttactics.patchlines.pbe": {
+            "locale_data": {"available_locales": ["en_US", "pt_BR"], "default_locale": "en_US"},
+            "platforms": {"win": {"configurations": [{
+                "id": "global",
+                "required_artifacts": [{"type": "patchsieve", "product": "teamfighttactics", "version_set": "pbe-global", "parameters": {}}],
+                "patch_artifacts": [{"id": "teamfighttactics", "tags": ["shared"]}],
+                "excluded_paths": ["Engine/Saved", "TFT/.sentry-native", "TFT/Saved"],
+                "dependencies": []
+            }]}}
+        }
+    });
+    let manifest_url = "https://teamfighttactics.secure.dyn.riotcdn.net/channels/public/releases/123456789ABCDEF0.manifest";
+    let releases = json!({"releases": [{"id": "123456789ABCDEF0", "version": "test", "download": {"url": manifest_url}}]});
+    let config_resp = MetadataResponse {
+        final_url: "https://clientconfig.rpg.riotgames.com/api/v1/config/public?namespace=keystone.products.teamfighttactics.patchlines".to_string(),
+        bytes: serde_json::to_vec(&config).unwrap(),
+    };
+    let sieve_resp = MetadataResponse {
+        final_url: "https://sieve.services.riotcdn.net/api/v1/products/teamfighttactics/version-sets/pbe-global?q%5Bpublished%5D=true".to_string(),
+        bytes: serde_json::to_vec(&releases).unwrap(),
+    };
+    let manifest_resp = MetadataResponse {
+        final_url: manifest_url.to_string(),
+        bytes: manifest.clone(),
+    };
+
+    let full_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+        manifest_resp.clone(),
+    ])));
+    let (release_a, policy_a, parsed_manifest) = ReleaseInspector::new(&full_source, &Accept)
+        .inspect(&CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    let expected_target =
+        select_target(&release_a, &parsed_manifest, "en_US", &policy_a.components).unwrap();
+    assert_eq!(expected_target.files.len(), 2);
+
+    // Cold single-pass inspect_target
+    let target_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+        manifest_resp.clone(),
+    ])));
+    let (release_b, policy_b, target_b, raw_b) = ReleaseInspector::new(&target_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect_target("en_US", &CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(release_b, release_a);
+    assert_eq!(policy_b, policy_a);
+    assert_eq!(target_b, expected_target);
+    assert_eq!(raw_b, manifest);
+
+    // Warm cached single-pass inspect_target (no manifest HTTP response queued)
+    let warm_source = Responses(Mutex::new(VecDeque::from([
+        config_resp.clone(),
+        sieve_resp.clone(),
+    ])));
+    let (_, _, target_warm, _) = ReleaseInspector::new(&warm_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect_target("en_US", &CancellationToken::new(), &mut |_| {})
+        .unwrap();
+    assert_eq!(target_warm, expected_target);
+
+    // Tampered signature rejected fail-closed
+    let mut bad_sig = manifest.clone();
+    let last = bad_sig.len() - 1;
+    bad_sig[last] ^= 0xFF;
+    let err = spatula::updater::parse_rman_for_target(
+        &bad_sig,
+        &Accept,
+        spatula::channel::ReleaseTrack::pbe(),
+        &release_a,
+        "en_US",
+        &policy_a.components,
+    )
+    .unwrap_err();
+    assert_eq!(err.classification(), FailureCode::UntrustedRelease);
+
+    // Unlisted locale rejected
+    let bad_locale_source = Responses(Mutex::new(VecDeque::from([config_resp, sieve_resp])));
+    let err = ReleaseInspector::new(&bad_locale_source, &Accept)
+        .with_manifest_cache(&cache_dir)
+        .inspect_target("ja_JP", &CancellationToken::new(), &mut |_| {})
+        .unwrap_err();
+    assert_eq!(err.classification(), FailureCode::UntrustedRelease);
+}

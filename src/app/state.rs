@@ -21,15 +21,16 @@ use crate::operation::{
 use crate::services::{
     build_account_operation_service, build_account_setup_service, client_log_directory,
     has_game_window_opened_in_log, has_saved_session, is_managed_game_running,
-    is_managed_game_window_visible, probe_account, probe_account_silent,
-    release_track_from_observation, runtime_config_from_environment, stop_managed_game,
+    is_managed_game_window_visible, runtime_config_from_environment, stop_managed_game,
 };
 use crate::updater::{
     HealthReport, InstallationHealth, LocalInstallInspection, LocalInstallStatus,
-    inspect_local_install_for,
 };
 
 use super::model::AppModel;
+use super::startup::{
+    ProductionStartupBackend, SilentStartupOutcome, StartupReady, run_account_startup,
+};
 use super::tray::TrayController;
 
 /// Approximate required disk space displayed on the install prompt (~6.5 GB).
@@ -382,21 +383,35 @@ impl LauncherState {
 
     fn on_account_setup_finished(
         &mut self,
-        result: AccountSetupResult,
+        result: SilentStartupOutcome,
         interactive: bool,
         tx: &mut Tx,
     ) {
         match result {
-            AccountSetupResult::Ready(config, service) => {
+            SilentStartupOutcome::Ready(StartupReady {
+                config,
+                operation: service,
+                inspect_operation_id,
+            }) => {
                 let track = config.preferences.release_track();
                 let already_running = is_managed_game_running(&config, track);
                 self.runtime_generation = self.runtime_generation.wrapping_add(1);
                 let generation = self.runtime_generation;
                 let mut snapshot = self.subscribe_operation(&service, generation);
-                if let Ok(op_id) = service.request(OperationRequest::Inspect) {
-                    snapshot.operation_id = Some(op_id);
-                    snapshot.request = Some(OperationRequest::Inspect);
-                    snapshot.phase = OperationPhase::ResolvingTarget;
+                let inspect_already_completed =
+                    snapshot.phase == OperationPhase::Completed && snapshot.health.is_some();
+                if !inspect_already_completed {
+                    if let Some(op_id) = inspect_operation_id {
+                        if snapshot.operation_id != Some(op_id) {
+                            snapshot.operation_id = Some(op_id);
+                            snapshot.request = Some(OperationRequest::Inspect);
+                            snapshot.phase = OperationPhase::ResolvingTarget;
+                        }
+                    } else if let Ok(op_id) = service.request(OperationRequest::Inspect) {
+                        snapshot.operation_id = Some(op_id);
+                        snapshot.request = Some(OperationRequest::Inspect);
+                        snapshot.phase = OperationPhase::ResolvingTarget;
+                    }
                 }
                 self.bootstrap = BootstrapState::Ready(Box::new(AppRuntime {
                     config: config.clone(),
@@ -411,14 +426,14 @@ impl LauncherState {
                 }
                 tx.instant();
             }
-            AccountSetupResult::RegionMismatch(notice) => {
+            SilentStartupOutcome::RegionMismatch(notice) => {
                 self.account_setup = AccountSetup::SignedOut { error: None };
                 self.active_modal = ActiveModal::RegionMismatch(notice);
             }
-            AccountSetupResult::Cancelled => {
+            SilentStartupOutcome::Cancelled => {
                 self.account_setup = AccountSetup::SignedOut { error: None };
             }
-            AccountSetupResult::Failed(message) => {
+            SilentStartupOutcome::Failed(message) => {
                 // Silent resume failure quietly shows Signed Out without scaring the user with an error banner.
                 self.account_setup = AccountSetup::SignedOut {
                     error: interactive.then_some(message),
@@ -1253,13 +1268,6 @@ enum BootstrapOutcome {
     ExplicitError(LauncherError),
 }
 
-enum AccountSetupResult {
-    Ready(RuntimeConfig, OperationService),
-    RegionMismatch(RegionNotice),
-    Cancelled,
-    Failed(String),
-}
-
 fn run_bootstrap() -> BootstrapOutcome {
     if std::env::var_os("SPATULA_CONFIGURATION_SOURCE").is_some() {
         return match runtime_config_from_environment()
@@ -1363,87 +1371,9 @@ fn setup_account_with_mode(
     config: RuntimeConfig,
     cancellation: &CancellationToken,
     interactive: bool,
-) -> AccountSetupResult {
-    let observed = if interactive {
-        probe_account(&config, cancellation)
-    } else {
-        probe_account_silent(&config, cancellation)
-    };
-    if cancellation.is_cancelled() {
-        return AccountSetupResult::Cancelled;
-    }
-    let (identity, observation) = match observed {
-        Ok(value) => value,
-        Err(error) => {
-            log::debug!(
-                "account probe (interactive={interactive}) failed: {}",
-                error.code()
-            );
-            return AccountSetupResult::Failed(
-                "Could not confirm your Riot account. Try again or switch accounts.".to_owned(),
-            );
-        }
-    };
-    let Ok(track) = release_track_from_observation(&observation) else {
-        return AccountSetupResult::Failed(
-            "Could not determine whether this Riot account uses PBE or Live.".to_owned(),
-        );
-    };
-    if let Some(notice) = live_region_mismatch(track, config.preferences.live_region()) {
-        let root = config.launcher_paths_for(TftChannel::Live).managed_root;
-        match inspect_local_install_for(&root, ReleaseTrack::live(notice.installed)) {
-            Ok(local) if local.status == LocalInstallStatus::Absent => {}
-            Ok(_) if config.source == ConfigurationSource::Environment => {
-                return AccountSetupResult::Failed(
-                    "This Live region needs another install location. Check the environment configuration."
-                        .to_owned(),
-                );
-            }
-            Ok(_) => return AccountSetupResult::RegionMismatch(notice),
-            Err(failure) => {
-                return AccountSetupResult::Failed(BootstrapFailure::Runtime(failure).message());
-            }
-        }
-    }
-    match prepare_account_runtime(config, track, identity) {
-        Ok((config, service)) => AccountSetupResult::Ready(config, service),
-        Err(failure) => AccountSetupResult::Failed(failure.message()),
-    }
-}
-
-fn live_region_mismatch(
-    track: ReleaseTrack,
-    installed: Option<LiveRegion>,
-) -> Option<RegionNotice> {
-    let account = track.live_region()?;
-    let installed = installed?;
-    (account != installed).then_some(RegionNotice { account, installed })
-}
-
-fn prepare_account_runtime(
-    current: RuntimeConfig,
-    track: ReleaseTrack,
-    identity: AccountIdentity,
-) -> Result<(RuntimeConfig, OperationService), BootstrapFailure> {
-    let preferences = current
-        .preferences
-        .clone()
-        .with_selection(
-            track.channel(),
-            track.live_region().or(current.preferences.live_region()),
-        )
-        .map_err(BootstrapFailure::Preferences)?;
-    let config = RuntimeConfig::new(current.source, preferences.clone(), current.capabilities)
-        .map_err(BootstrapFailure::Preferences)?;
-    let operation = build_account_operation_service(&config, track, identity)
-        .map_err(BootstrapFailure::Runtime)?;
-    if config.source == ConfigurationSource::PersistedPreferences {
-        FilePreferencesStore::production()
-            .map_err(BootstrapFailure::Preferences)?
-            .save(&preferences)
-            .map_err(BootstrapFailure::Preferences)?;
-    }
-    Ok((config, operation))
+) -> SilentStartupOutcome {
+    let backend = ProductionStartupBackend { interactive };
+    run_account_startup(config, &backend, cancellation, interactive)
 }
 
 fn pixels_from_decoded(art: &DecodedArtwork) -> Pixels {
@@ -1562,6 +1492,7 @@ pub fn is_starting_model(m: &AppModel) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::startup::live_region_mismatch;
     use super::*;
 
     #[test]

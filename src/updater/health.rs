@@ -111,60 +111,146 @@ pub(crate) fn inspect(
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<HealthReport, LauncherError> {
+    inspect_with_local(
+        root,
+        verification_cache,
+        target,
+        mode,
+        cancellation,
+        progress,
+    )
+    .map(|(report, _)| report)
+}
+
+pub(crate) fn inspect_with_local(
+    root: &Path,
+    verification_cache: &Path,
+    target: &TrustedTarget,
+    mode: VerificationMode<'_>,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<(HealthReport, super::model::LocalInstallInspection), LauncherError> {
+    use super::model::{LocalInstallInspection, LocalInstallStatus};
+
     if cancellation.is_cancelled() {
         return Err(LauncherError::of(FailureCode::Cancelled));
     }
+    let target_track = ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
+        .expect("trusted target has a validated release track");
     if super::transaction::has_journal(root)? {
-        let target_track =
-            ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
-                .expect("trusted target has a validated release track");
         if super::transaction::journal_release_track(root)
             .is_ok_and(|track| track.is_some_and(|track| track != target_track))
         {
-            return Ok(HealthReport::classified(InstallationHealth::Foreign));
+            return Ok((
+                HealthReport::classified(InstallationHealth::Foreign),
+                LocalInstallInspection {
+                    status: LocalInstallStatus::Foreign,
+                    installed_release_version: None,
+                },
+            ));
         }
-        if root.join(STATE_FILE).is_file()
-            && InstallState::load(root).is_ok_and(|state| !state.matches_track(target_track))
+        let loaded_state = if root.join(STATE_FILE).is_file() {
+            InstallState::load(root).ok()
+        } else {
+            None
+        };
+        if loaded_state
+            .as_ref()
+            .is_some_and(|state| !state.matches_track(target_track))
         {
-            return Ok(HealthReport::classified(InstallationHealth::Foreign));
+            return Ok((
+                HealthReport::classified(InstallationHealth::Foreign),
+                LocalInstallInspection {
+                    status: LocalInstallStatus::Foreign,
+                    installed_release_version: None,
+                },
+            ));
         }
-        return Ok(HealthReport::classified(InstallationHealth::Interrupted));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Interrupted),
+            LocalInstallInspection {
+                status: LocalInstallStatus::Interrupted,
+                installed_release_version: loaded_state
+                    .map(|state| state.release_version().to_owned()),
+            },
+        ));
     }
     if !root.exists() {
-        return Ok(HealthReport::classified(InstallationHealth::Absent));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Absent),
+            LocalInstallInspection {
+                status: LocalInstallStatus::Absent,
+                installed_release_version: None,
+            },
+        ));
     }
     if !root.is_dir() {
-        return Ok(HealthReport::classified(InstallationHealth::Foreign));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Foreign),
+            LocalInstallInspection {
+                status: LocalInstallStatus::Foreign,
+                installed_release_version: None,
+            },
+        ));
     }
     if is_empty(root)? {
-        return Ok(HealthReport::classified(InstallationHealth::Absent));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Absent),
+            LocalInstallInspection {
+                status: LocalInstallStatus::Absent,
+                installed_release_version: None,
+            },
+        ));
     }
     if !root.join(STATE_FILE).is_file() {
-        return Ok(HealthReport::classified(InstallationHealth::Foreign));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Foreign),
+            LocalInstallInspection {
+                status: LocalInstallStatus::Foreign,
+                installed_release_version: None,
+            },
+        ));
     }
 
     let state = match InstallState::load(root) {
         Ok(state) => state,
         Err(failure) if failure.classification() == FailureCode::UntrustedRelease => {
-            return Ok(HealthReport::classified(InstallationHealth::Foreign));
+            return Ok((
+                HealthReport::classified(InstallationHealth::Foreign),
+                LocalInstallInspection {
+                    status: LocalInstallStatus::Foreign,
+                    installed_release_version: None,
+                },
+            ));
         }
         Err(error) => return Err(error),
     };
-    let target_track = ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
-        .expect("trusted target has a validated release track");
     if !state.matches_track(target_track) {
-        return Ok(HealthReport::classified(InstallationHealth::Foreign));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Foreign),
+            LocalInstallInspection {
+                status: LocalInstallStatus::Foreign,
+                installed_release_version: None,
+            },
+        ));
     }
+    let local = LocalInstallInspection {
+        status: LocalInstallStatus::Owned,
+        installed_release_version: Some(state.release_version().to_owned()),
+    };
     if !state.matches_identity(target) {
-        return Ok(HealthReport::classified(InstallationHealth::Outdated));
+        return Ok((
+            HealthReport::classified(InstallationHealth::Outdated),
+            local,
+        ));
     }
     if !state.matches_selection(target) {
         let mut report = HealthReport::classified(InstallationHealth::Damaged);
         report.damaged.push(STATE_FILE.to_string());
-        return Ok(report);
+        return Ok((report, local));
     }
 
-    inspect_tree_cached(
+    let report = inspect_tree_cached(
         root,
         verification_cache,
         target,
@@ -172,7 +258,8 @@ pub(crate) fn inspect(
         mode,
         cancellation,
         progress,
-    )
+    )?;
+    Ok((report, local))
 }
 
 pub(crate) fn inspect_staging<'a>(

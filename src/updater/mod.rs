@@ -32,8 +32,8 @@ pub use model::{
 pub use parsing::{
     Artifact, AuthenticatedManifest, Bundle, ManifestAuthenticator, ManifestFile, MetadataResponse,
     PinnedRmanKey, PublicMetadataSource, PublicPolicy, Release, ReleaseInspector, RmanChunk,
-    decode_chunk, parse_rman, resolve_artifact, resolve_artifact_for, resolve_release,
-    select_target, select_target_for, sieve_url, sieve_url_for, validate_bundle,
+    decode_chunk, parse_rman, parse_rman_for_target, resolve_artifact, resolve_artifact_for,
+    resolve_release, select_target, select_target_for, sieve_url, sieve_url_for, validate_bundle,
     validate_bundle_file,
 };
 pub use paths::validate_managed_paths;
@@ -69,7 +69,7 @@ pub fn inspect_local_install_for(
     };
 
     let loaded_state = if root.join(model::STATE_FILE).is_file() {
-        match state::InstallState::load(root) {
+        match state::InstallState::load_summary(root) {
             Ok(state) => Some(state),
             Err(failure)
                 if matches!(
@@ -156,12 +156,43 @@ impl Updater {
         })
     }
 
+    pub(crate) fn from_validated_target(paths: LauncherPaths, target: TrustedTarget) -> Self {
+        Self {
+            paths,
+            target: Arc::new(target),
+            manifest: None,
+        }
+    }
+
+    pub(crate) fn with_manifest(&self, manifest: Arc<AuthenticatedManifest>) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            target: Arc::clone(&self.target),
+            manifest: Some(manifest),
+        }
+    }
+
     pub fn inspect(
         &self,
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError> {
         health::inspect(
+            &self.paths.managed_root,
+            &self.paths.verification_cache,
+            &self.target,
+            health::VerificationMode::Quick,
+            cancellation,
+            progress,
+        )
+    }
+
+    pub fn inspect_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, LocalInstallInspection), LauncherError> {
+        health::inspect_with_local(
             &self.paths.managed_root,
             &self.paths.verification_cache,
             &self.target,
@@ -188,6 +219,21 @@ impl Updater {
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError> {
         health::inspect(
+            &self.paths.managed_root,
+            &self.paths.verification_cache,
+            &self.target,
+            health::VerificationMode::Deep,
+            cancellation,
+            progress,
+        )
+    }
+
+    pub fn verify_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, LocalInstallInspection), LauncherError> {
+        health::inspect_with_local(
             &self.paths.managed_root,
             &self.paths.verification_cache,
             &self.target,
