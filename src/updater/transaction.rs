@@ -3259,23 +3259,88 @@ fn copy_directory(
     Ok(())
 }
 
-fn sync_tree(root: &Path) -> Result<(), LauncherError> {
+fn collect_sync_entries(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<(), LauncherError> {
     for entry in fs::read_dir(root).map_err(|_| LauncherError::of(FailureCode::Filesystem))? {
         let entry = entry.map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        let metadata = fs::symlink_metadata(entry.path())
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        if metadata.is_dir() {
-            sync_tree(&entry.path())?;
-        } else if metadata.is_file() {
-            #[cfg(windows)]
-            let file = OpenOptions::new().write(true).open(entry.path());
-            #[cfg(not(windows))]
-            let file = File::open(entry.path());
-            file.and_then(|file| file.sync_all())
-                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if file_type.is_dir() {
+            collect_sync_entries(&path, files, dirs)?;
+        } else if file_type.is_file() {
+            files.push(path);
         }
     }
-    sync_directory(root)
+    dirs.push(root.to_path_buf());
+    Ok(())
+}
+
+fn sync_one_file(path: &Path) -> Result<(), LauncherError> {
+    #[cfg(windows)]
+    let file = OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    let file = File::open(path);
+    file.and_then(|file| file.sync_all())
+        .map_err(|_| LauncherError::of(FailureCode::Filesystem))
+}
+
+fn sync_tree(root: &Path) -> Result<(), LauncherError> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    collect_sync_entries(root, &mut files, &mut dirs)?;
+
+    // Concurrent fsync lets journaling filesystems (e.g. ext4 jbd2) batch multiple file
+    // commits instead of stalling on one serial journal barrier per file.
+    let worker_count = files.len().min(8);
+    if worker_count <= 1 {
+        for path in &files {
+            sync_one_file(path)?;
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_error: Mutex<Option<LauncherError>> = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let files = &files;
+                let next = &next;
+                let failed = &failed;
+                let first_error = &first_error;
+                scope.spawn(move || {
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = files.get(idx) else {
+                            break;
+                        };
+                        if let Err(err) = sync_one_file(path) {
+                            failed.store(true, Ordering::Release);
+                            let mut guard = first_error.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_error.into_inner().unwrap() {
+            return Err(err);
+        }
+    }
+
+    for dir in &dirs {
+        sync_directory(dir)?;
+    }
+    Ok(())
 }
 
 fn tree_bytes(root: &Path) -> Result<u64, LauncherError> {
