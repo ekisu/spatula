@@ -40,11 +40,121 @@ struct Selectors {
 #[serde(deny_unknown_fields)]
 struct StateFile {
     path: String,
-    chunks: Vec<String>,
+    #[serde(
+        serialize_with = "serialize_hex_u64_vec",
+        deserialize_with = "deserialize_hex_u64_vec"
+    )]
+    chunks: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chunk_sizes: Option<Vec<u64>>,
     flags: Vec<String>,
     link: Option<String>,
+}
+
+const HEX_LUT: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        table[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        table[b'a' as usize + j] = (10 + j) as u8;
+        table[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    table
+};
+
+#[inline]
+fn parse_hex16(s: &str) -> Option<u64> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 16 {
+        return None;
+    }
+    let mut acc = 0u64;
+    let mut bad = 0u8;
+    for &b in bytes {
+        let n = HEX_LUT[b as usize];
+        bad |= n;
+        acc = (acc << 4) | u64::from(n & 0x0F);
+    }
+    if bad & 0xF0 != 0 { None } else { Some(acc) }
+}
+
+fn serialize_hex_u64_vec<S>(chunks: &[u64], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    let mut seq = serializer.serialize_seq(Some(chunks.len()))?;
+    let mut buf = [0u8; 16];
+    for &id in chunks {
+        for (i, slot) in buf.iter_mut().enumerate() {
+            let shift = (15 - i) * 4;
+            *slot = HEX_UPPER[((id >> shift) & 0xF) as usize];
+        }
+        let text = std::str::from_utf8(&buf).expect("ASCII hex");
+        seq.serialize_element(text)?;
+    }
+    seq.end()
+}
+
+fn deserialize_hex_u64_vec<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct HexU64(u64);
+
+    impl<'de> serde::Deserialize<'de> for HexU64 {
+        fn deserialize<D2>(deserializer: D2) -> Result<Self, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            struct HexVisitor;
+            impl serde::de::Visitor<'_> for HexVisitor {
+                type Value = HexU64;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a 16-character hexadecimal chunk ID")
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    parse_hex16(v)
+                        .map(HexU64)
+                        .ok_or_else(|| E::custom("invalid 16-character hex chunk ID"))
+                }
+            }
+            deserializer.deserialize_str(HexVisitor)
+        }
+    }
+
+    struct VecVisitor;
+    impl<'de> serde::de::Visitor<'de> for VecVisitor {
+        type Value = Vec<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence of 16-character hexadecimal chunk IDs")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(HexU64(id)) = seq.next_element()? {
+                out.push(id);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(VecVisitor)
 }
 
 pub(crate) struct StateFileRef<'a> {
@@ -90,11 +200,7 @@ impl InstallState {
                 .iter()
                 .map(|file| StateFile {
                     path: file.path.clone(),
-                    chunks: file
-                        .chunks
-                        .iter()
-                        .map(|chunk| format!("{:016X}", chunk.id))
-                        .collect(),
+                    chunks: file.chunks.iter().map(|chunk| chunk.id).collect(),
                     chunk_sizes: Some(file.chunks.iter().map(|chunk| chunk.size).collect()),
                     flags: file.flags.iter().cloned().collect(),
                     link: None,
@@ -150,16 +256,9 @@ impl InstallState {
     }
 
     pub(crate) fn files(&self) -> impl Iterator<Item = (&str, Vec<u64>, &Vec<String>)> {
-        self.managed_files.iter().map(|file| {
-            (
-                file.path.as_str(),
-                file.chunks
-                    .iter()
-                    .map(|value| u64::from_str_radix(value, 16).expect("validated chunk ID"))
-                    .collect(),
-                &file.flags,
-            )
-        })
+        self.managed_files
+            .iter()
+            .map(|file| (file.path.as_str(), file.chunks.clone(), &file.flags))
     }
 
     fn validate(&self) -> Result<(), LauncherError> {
@@ -183,7 +282,6 @@ impl InstallState {
             || !is_lower_hex(&self.generation, 32)
             || self.managed_files.iter().any(|file| {
                 file.chunks.is_empty()
-                    || file.chunks.iter().any(|chunk| !is_hex(chunk, 16))
                     || match (&file.chunk_sizes, self.schema) {
                         (None, 1) => false,
                         (Some(sizes), 2 | 3) => sizes.len() != file.chunks.len(),
@@ -248,7 +346,7 @@ impl StateFile {
                 .chunks
                 .iter()
                 .zip(&target.chunks)
-                .all(|(id, chunk)| u64::from_str_radix(id, 16) == Ok(chunk.id))
+                .all(|(&id, chunk)| id == chunk.id)
             && self.chunk_sizes.as_ref().is_none_or(|sizes| {
                 sizes
                     .iter()
@@ -265,10 +363,7 @@ impl StateFileRef<'_> {
     }
 
     pub(crate) fn chunk_ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.file
-            .chunks
-            .iter()
-            .map(|value| u64::from_str_radix(value, 16).expect("validated chunk ID"))
+        self.file.chunks.iter().copied()
     }
 
     pub(crate) fn chunk_sizes(&self) -> Option<&[u64]> {
