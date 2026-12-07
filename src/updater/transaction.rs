@@ -89,6 +89,7 @@ struct LocalChunk {
     path: PathBuf,
     offset: u64,
     size: u64,
+    optimistic_stamp: Option<Arc<[u8]>>,
 }
 
 struct CloneSource {
@@ -111,6 +112,8 @@ struct PreparedPlan {
     ranges: Vec<DownloadRange>,
     clone_sources: BTreeMap<String, CloneSource>,
     exempt: ChunkExemptions,
+    deferred_reusables: HashSet<String>,
+    has_optimistic_sources: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -333,11 +336,24 @@ fn plan_with_old_manifest(
         .map(|file| (file.path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
     let mut result = UpdatePlan::default();
+    let mut deferred_reusables = HashSet::new();
     for (key, file) in &target_files {
         let expected_chunks = file.chunks.iter().map(|chunk| chunk.id).collect::<Vec<_>>();
-        let reusable = old_files.get(key).is_some_and(|(_, chunks, flags)| {
+        let metadata_matches = old_files.get(key).is_some_and(|(_, chunks, flags)| {
             chunks == &expected_chunks && flags.iter().eq(file.flags.iter())
-        }) && verify_file(&paths.managed_root.join(&file.path), file, cancellation)?;
+        });
+        let reusable = if !metadata_matches {
+            false
+        } else if matches!(clone_planning, ClonePlanning::DeferToStaging) {
+            if file_matches_expected_size(&paths.managed_root.join(&file.path), file.size())? {
+                deferred_reusables.insert(file.path.clone());
+                true
+            } else {
+                false
+            }
+        } else {
+            verify_file(&paths.managed_root.join(&file.path), file, cancellation)?
+        };
         if reusable {
             result.reusable.push(file.path.clone());
         } else if old_files.contains_key(key) {
@@ -424,6 +440,7 @@ fn plan_with_old_manifest(
                 &reusable,
                 old_manifest,
                 &exempt,
+                clone_planning,
                 cancellation,
             )?;
         }
@@ -442,12 +459,19 @@ fn plan_with_old_manifest(
         .checked_add(overhead)
         .ok_or(LauncherError::of(FailureCode::InsufficientSpace))?;
     result.required_cache_free = result.download_bytes;
+    let has_optimistic_sources = !exempt.deferred.is_empty()
+        || !deferred_reusables.is_empty()
+        || local_chunks
+            .values()
+            .any(|chunk| chunk.optimistic_stamp.is_some());
     Ok(PreparedPlan {
         update: result,
         local_chunks,
         ranges,
         clone_sources,
         exempt,
+        deferred_reusables,
+        has_optimistic_sources,
     })
 }
 
@@ -765,6 +789,7 @@ pub(crate) fn reconcile(
                     &staging,
                     target,
                     &unchecked_clones,
+                    &prepared.deferred_reusables,
                     cancellation,
                     &mut |event| {
                         if event.completed > verify_watermark {
@@ -781,17 +806,17 @@ pub(crate) fn reconcile(
                     break verified;
                 }
                 log::info!(
-                    "reconcile: staged verification detected a mismatch in an inherited clone chunk"
+                    "reconcile: staged verification detected a mismatch in a deferred local source"
                 );
             }
-            // The clone was unavailable or its inherited bytes failed the staging
-            // gate. Before any promotion, retry once with verified sources.
-            if prepared.exempt.deferred.is_empty() {
+            // A deferred clone, reusable file, or optimistic local chunk could not be
+            // verified. Before any promotion, retry once with eagerly verified sources.
+            if !prepared.has_optimistic_sources {
                 return Err(LauncherError::of(FailureCode::UntrustedRelease));
             }
             cancellation_point(cancellation)?;
             log::info!(
-                "reconcile: clone could not supply a deferred chunk; replanning with verified sources"
+                "reconcile: deferred source mismatch; replanning with verified sources"
             );
             plan_started = Instant::now();
             remove_tree(&staging)?;
@@ -1042,6 +1067,7 @@ fn reusable_local_chunks(
     reusable_files: &BTreeSet<String>,
     old_manifest: Option<&AuthenticatedManifest>,
     exempt: &ChunkExemptions,
+    clone_planning: ClonePlanning,
     cancellation: &CancellationToken,
 ) -> Result<BTreeMap<u64, LocalChunk>, LauncherError> {
     let mut pending = HashMap::new();
@@ -1057,6 +1083,9 @@ fn reusable_local_chunks(
         }
     }
     pending.retain(|&id, &mut (size, needed)| needed && exempt.needs_source(&Chunk { id, size }));
+    if pending.is_empty() {
+        return Ok(BTreeMap::new());
+    }
 
     // Visit sources in path/offset order without storing a candidate per occurrence.
     // Unverified candidates stay pending so a later copy can still supply the ID.
@@ -1067,39 +1096,79 @@ fn reusable_local_chunks(
         .iter()
         .map(|file| (file.path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
+    let defer_local = matches!(clone_planning, ClonePlanning::DeferToStaging);
     let mut selected = BTreeMap::new();
     for record in records {
+        if pending.is_empty() {
+            break;
+        }
         cancellation_point(cancellation)?;
         let path = root.join(record.path());
-        let mut input = None;
-        let mut verify = |id, offset, size| -> Result<(), LauncherError> {
-            cancellation_point(cancellation)?;
-            if pending.get(&id) != Some(&(size, true)) {
-                return Ok(());
-            }
-            if input.is_none() {
-                input = Some(open_local_file(&path)?);
-            }
-            if let Some(file) = input.as_mut().and_then(Option::as_mut)
-                && verify_open_local_chunk(file, offset, size, id, cancellation)?
-            {
-                pending.remove(&id);
-                selected.insert(
-                    id,
-                    LocalChunk {
-                        path: path.clone(),
-                        offset,
-                        size,
-                    },
-                );
-            }
-            Ok(())
-        };
 
         if let Some(sizes) = record.chunk_sizes() {
+            if defer_local {
+                let mut file_info: Option<Option<(u64, Arc<[u8]>)>> = None;
+                let mut offset = 0u64;
+                for (id, &size) in record.chunk_ids().zip(sizes) {
+                    cancellation_point(cancellation)?;
+                    if pending.get(&id) == Some(&(size, true)) {
+                        if file_info.is_none() {
+                            file_info = Some(match open_local_file(&path)? {
+                                Some(file) => {
+                                    let len = file
+                                        .metadata()
+                                        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+                                        .len();
+                                    let stamp = Arc::<[u8]>::from(health::file_stamp(&file)?);
+                                    Some((len, stamp))
+                                }
+                                None => None,
+                            });
+                        }
+                        if let Some((len, stamp)) = file_info.as_ref().and_then(Option::as_ref)
+                            && offset.checked_add(size).is_some_and(|end| end <= *len)
+                        {
+                            pending.remove(&id);
+                            selected.insert(
+                                id,
+                                LocalChunk {
+                                    path: path.clone(),
+                                    offset,
+                                    size,
+                                    optimistic_stamp: Some(Arc::clone(stamp)),
+                                },
+                            );
+                        }
+                    }
+                    offset = offset
+                        .checked_add(size)
+                        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                }
+                continue;
+            }
+            let mut input: Option<Option<BufferedLocalFile>> = None;
             let mut offset = 0u64;
             for (id, &size) in record.chunk_ids().zip(sizes) {
-                verify(id, offset, size)?;
+                cancellation_point(cancellation)?;
+                if pending.get(&id) == Some(&(size, true)) {
+                    if input.is_none() {
+                        input = Some(open_buffered_local_file(&path)?);
+                    }
+                    if let Some(file) = input.as_mut().and_then(Option::as_mut)
+                        && file.verify_chunk(offset, size, id, cancellation)?
+                    {
+                        pending.remove(&id);
+                        selected.insert(
+                            id,
+                            LocalChunk {
+                                path: path.clone(),
+                                offset,
+                                size,
+                                optimistic_stamp: None,
+                            },
+                        );
+                    }
+                }
                 offset = offset
                     .checked_add(size)
                     .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
@@ -1143,12 +1212,95 @@ fn reusable_local_chunks(
                 }
             }
             hints.sort_by_key(|hint| hint.0);
+            let mut input: Option<Option<BufferedLocalFile>> = None;
             for (offset, id, size) in hints {
-                verify(id, offset, size)?;
+                cancellation_point(cancellation)?;
+                if pending.get(&id) != Some(&(size, true)) {
+                    continue;
+                }
+                if input.is_none() {
+                    input = Some(open_buffered_local_file(&path)?);
+                }
+                if let Some(file) = input.as_mut().and_then(Option::as_mut)
+                    && file.verify_chunk(offset, size, id, cancellation)?
+                {
+                    pending.remove(&id);
+                    selected.insert(
+                        id,
+                        LocalChunk {
+                            path: path.clone(),
+                            offset,
+                            size,
+                            optimistic_stamp: None,
+                        },
+                    );
+                }
             }
         }
     }
     Ok(selected)
+}
+
+struct BufferedLocalFile {
+    reader: BufReader<File>,
+    len: u64,
+    pos: u64,
+}
+
+impl BufferedLocalFile {
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.pos == offset {
+            return Ok(());
+        }
+        if offset > self.pos {
+            let skip = offset - self.pos;
+            let buffered = self.reader.buffer().len() as u64;
+            if skip <= buffered {
+                self.reader.consume(skip as usize);
+                self.pos = offset;
+                return Ok(());
+            }
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
+    }
+
+    fn verify_chunk(
+        &mut self,
+        offset: u64,
+        size: u64,
+        id: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, LauncherError> {
+        if offset.checked_add(size).is_none_or(|end| end > self.len) {
+            return Ok(false);
+        }
+        self.seek_to(offset)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        let Some(digest) = health::hash_buffered_chunk(&mut self.reader, size, cancellation)?
+        else {
+            self.pos = self.len;
+            return Ok(false);
+        };
+        self.pos += size;
+        Ok(u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) == id)
+    }
+}
+
+fn open_buffered_local_file(path: &Path) -> Result<Option<BufferedLocalFile>, LauncherError> {
+    let Some(file) = open_local_file(path)? else {
+        return Ok(None);
+    };
+    let len = file
+        .metadata()
+        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+        .len();
+    Ok(Some(BufferedLocalFile {
+        reader: BufReader::with_capacity(health::SEQUENTIAL_BUFFER, file),
+        len,
+        pos: 0,
+    }))
 }
 
 fn load_installed_manifest(
@@ -1214,30 +1366,6 @@ fn open_local_file(path: &Path) -> Result<Option<File>, LauncherError> {
     File::open(path)
         .map(Some)
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))
-}
-
-fn verify_open_local_chunk(
-    file: &mut File,
-    offset: u64,
-    size: u64,
-    id: u64,
-    cancellation: &CancellationToken,
-) -> Result<bool, LauncherError> {
-    let metadata = file
-        .metadata()
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    if offset
-        .checked_add(size)
-        .is_none_or(|end| end > metadata.len())
-    {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let Some(digest) = health::hash_chunk(file, size, cancellation)? else {
-        return Ok(false);
-    };
-    Ok(u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) == id)
 }
 
 fn download_ranges(
@@ -1901,14 +2029,16 @@ fn write_materialized_chunks(
             }
         } else if let Some(local) = sources.local_chunks.get(&expected.id) {
             let input = ctx.open_local(&local.path)?;
-            copy_local_chunk(
+            if !copy_local_chunk(
                 local,
                 expected.id,
                 input,
                 output,
                 cancellation,
                 &mut |bytes| progress(done + bytes),
-            )?;
+            )? {
+                return Ok(None);
+            }
         } else {
             let chunk = sources
                 .manifest
@@ -2051,6 +2181,21 @@ fn probe_reflink_support(_parent: &Path, _source: &Path) -> bool {
     false
 }
 
+fn handle_local_chunk_mismatch(
+    source: &LocalChunk,
+    input: &LocalInput,
+) -> Result<bool, LauncherError> {
+    if let Some(expected_stamp) = &source.optimistic_stamp {
+        let current_stamp = health::file_stamp(input.reader.get_ref())?;
+        if current_stamp.as_slice() == expected_stamp.as_ref() {
+            // Pre-existing corruption (file unchanged since planning): fall back once
+            // to verified planning so a later copy or CDN download supplies the chunk.
+            return Ok(false);
+        }
+    }
+    Err(LauncherError::of(FailureCode::UntrustedRelease))
+}
+
 fn copy_local_chunk(
     source: &LocalChunk,
     expected_id: u64,
@@ -2058,13 +2203,13 @@ fn copy_local_chunk(
     sink: &mut impl Write,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
-) -> Result<(), LauncherError> {
+) -> Result<bool, LauncherError> {
     if source
         .offset
         .checked_add(source.size)
         .is_none_or(|end| end > input.len)
     {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        return handle_local_chunk_mismatch(source, input);
     }
     input
         .seek_to(source.offset)
@@ -2079,7 +2224,7 @@ fn copy_local_chunk(
             .fill_buf()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         if available.is_empty() {
-            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            return handle_local_chunk_mismatch(source, input);
         }
         if available.len() as u64 >= remaining {
             let take = remaining as usize;
@@ -2088,14 +2233,14 @@ fn copy_local_chunk(
             if u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) != expected_id {
                 input.reader.consume(take);
                 input.pos += remaining;
-                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+                return handle_local_chunk_mismatch(source, input);
             }
             sink.write_all(slice)
                 .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
             input.reader.consume(take);
             input.pos += remaining;
             progress(source.size);
-            return Ok(());
+            return Ok(true);
         }
     }
     let mut hasher = blake3::Hasher::new();
@@ -2106,7 +2251,7 @@ fn copy_local_chunk(
             .fill_buf()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         if available.is_empty() {
-            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            return handle_local_chunk_mismatch(source, input);
         }
         let take = usize::try_from(remaining.min(available.len() as u64)).unwrap();
         let slice = &available[..take];
@@ -2121,42 +2266,53 @@ fn copy_local_chunk(
     }
     let digest = hasher.finalize();
     if u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) != expected_id {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        return handle_local_chunk_mismatch(source, input);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn verify_tree<'a>(
     root: &Path,
     target: &'a TrustedTarget,
     unchecked_clones: &BTreeMap<&str, &[bool]>,
+    deferred_reusables: &HashSet<String>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<Option<health::StagedVerification<'a>>, LauncherError> {
-    let mut clone_mismatches = 0;
+    let mut deferred_mismatches = 0;
     let (report, proof) =
         health::inspect_staging(root, target, cancellation, progress, &mut |path, index| {
             if unchecked_clones
                 .get(path)
                 .and_then(|retained| retained.get(index))
                 == Some(&true)
+                || deferred_reusables.contains(path)
             {
-                clone_mismatches += 1;
+                deferred_mismatches += 1;
             }
         })?;
     if proof.is_some() {
         return Ok(proof);
     }
-    // Retry only a digest mismatch in bytes actually inherited from cloning.
+    // Retry only a digest mismatch in bytes inherited from cloning or a deferred reusable file.
     // Missing/extra files, metadata drift and unrelated bad files fail closed.
-    if clone_mismatches > 0
-        && clone_mismatches == report.damaged.len()
+    if deferred_mismatches > 0
+        && deferred_mismatches == report.damaged.len()
         && report.missing.is_empty()
         && report.obsolete.is_empty()
     {
         return Ok(None);
     }
     Err(LauncherError::of(FailureCode::UntrustedRelease))
+}
+
+fn file_matches_expected_size(path: &Path, expected_size: u64) -> Result<bool, LauncherError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(LauncherError::of(FailureCode::Filesystem)),
+    };
+    Ok(metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == expected_size)
 }
 
 fn verify_file(
@@ -2169,7 +2325,8 @@ fn verify_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(LauncherError::of(FailureCode::Filesystem)),
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != expected.size()
+    {
         return Ok(false);
     }
     let mut input = BufReader::with_capacity(
@@ -3155,20 +3312,44 @@ mod tests {
         assert_eq!(fs::read(&three).unwrap(), corrupted);
 
         let unchecked = BTreeMap::from([("three.bin", retained.as_slice())]);
+        let no_reusables = HashSet::new();
         assert!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {})
-                .unwrap()
-                .is_none()
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .unwrap()
+            .is_none()
         );
         fs::write(staging.join("extra.bin"), b"unexpected").unwrap();
         assert_eq!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .err(),
             Some(LauncherError::of(FailureCode::UntrustedRelease))
         );
         fs::remove_file(staging.join("extra.bin")).unwrap();
         fs::write(staging.join("one.bin"), vec![0; a.len()]).unwrap();
         assert_eq!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .err(),
             Some(LauncherError::of(FailureCode::UntrustedRelease))
         );
         fs::write(staging.join("one.bin"), &a).unwrap();
@@ -3177,14 +3358,29 @@ mod tests {
         rewritten_bad[b.len()] ^= 1;
         fs::write(&three, rewritten_bad).unwrap();
         assert_eq!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .err(),
             Some(LauncherError::of(FailureCode::UntrustedRelease))
         );
         fs::write(three, actual).unwrap();
         assert!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {})
-                .unwrap()
-                .is_some()
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .unwrap()
+            .is_some()
         );
     }
 

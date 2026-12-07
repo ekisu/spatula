@@ -43,36 +43,13 @@ fn promotion_stamp_supported(metadata: &fs::Metadata) -> bool {
     }
 }
 
-const HASH_BUFFER: usize = 64 * 1024;
 pub(crate) const SEQUENTIAL_BUFFER: usize = 256 * 1024;
 
-pub(crate) fn hash_chunk(
-    reader: &mut impl Read,
-    len: u64,
-    cancellation: &CancellationToken,
-) -> Result<Option<blake3::Hash>, LauncherError> {
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; HASH_BUFFER];
-    let mut remaining = len;
-    while remaining > 0 {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
-        let want = remaining.min(HASH_BUFFER as u64) as usize;
-        let mut filled = 0;
-        while filled < want {
-            let n = reader
-                .read(&mut buffer[filled..want])
-                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-            if n == 0 {
-                return Ok(None);
-            }
-            filled += n;
-        }
-        hasher.update(&buffer[..want]);
-        remaining -= want as u64;
-    }
-    Ok(Some(hasher.finalize()))
+pub(crate) fn file_stamp(file: &fs::File) -> Result<Vec<u8>, LauncherError> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+    metadata_stamp(file, &metadata)
 }
 
 /// Hash directly from the read-ahead buffer. Only consume this chunk's bytes,
@@ -82,7 +59,29 @@ pub(crate) fn hash_buffered_chunk(
     mut remaining: u64,
     cancellation: &CancellationToken,
 ) -> Result<Option<blake3::Hash>, LauncherError> {
+    if remaining == 0 {
+        return Ok(Some(blake3::hash(&[])));
+    }
+    if cancellation.is_cancelled() {
+        return Err(LauncherError::of(FailureCode::Cancelled));
+    }
+    let available = reader
+        .fill_buf()
+        .map_err(|error| LauncherError::of(FailureCode::Filesystem).caused_by(error))?;
+    if available.is_empty() {
+        return Ok(None);
+    }
+    if available.len() as u64 >= remaining {
+        let take = remaining as usize;
+        let hash = blake3::hash(&available[..take]);
+        reader.consume(take);
+        return Ok(Some(hash));
+    }
     let mut hasher = blake3::Hasher::new();
+    let take = available.len();
+    hasher.update(available);
+    reader.consume(take);
+    remaining -= take as u64;
     while remaining > 0 {
         if cancellation.is_cancelled() {
             return Err(LauncherError::of(FailureCode::Cancelled));
