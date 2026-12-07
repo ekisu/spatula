@@ -30,6 +30,40 @@ impl SpaceProbe for UnlimitedSpace {
     }
 }
 
+use std::sync::Mutex;
+
+struct BandwidthPacer {
+    bytes_per_sec: f64,
+    next_slot: Mutex<Instant>,
+}
+
+impl BandwidthPacer {
+    fn new(mbps: f64) -> Self {
+        Self {
+            bytes_per_sec: mbps * 125_000.0,
+            next_slot: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn reset(&self) {
+        *self.next_slot.lock().unwrap() = Instant::now();
+    }
+
+    fn pace(&self, bytes: usize) {
+        let dur = Duration::from_secs_f64(bytes as f64 / self.bytes_per_sec);
+        let target = {
+            let mut slot = self.next_slot.lock().unwrap();
+            let now = Instant::now();
+            let t = (*slot).max(now) + dur;
+            *slot = t;
+            t
+        };
+        if let Some(wait) = target.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    }
+}
+
 /// Caching ContentSource backed by Riot's real CDN (`UreqSource`).
 /// First run fetches authentic RBUN byte ranges from `teamfighttactics.secure.dyn.riotcdn.net`
 /// and stores them under `cache_dir`; subsequent runs replay the exact real Riot bytes
@@ -37,6 +71,7 @@ impl SpaceProbe for UnlimitedSpace {
 struct CachingRiotSource {
     cache_dir: PathBuf,
     live: Option<UreqSource>,
+    pacer: Option<BandwidthPacer>,
     bytes_served: AtomicU64,
     ranges_served: AtomicU64,
     cache_hits: AtomicU64,
@@ -44,12 +79,14 @@ struct CachingRiotSource {
 }
 
 impl CachingRiotSource {
-    fn new(cache_dir: PathBuf, allow_live: bool) -> Self {
+    fn new(cache_dir: PathBuf, allow_live: bool, dl_mbps: f64) -> Self {
         fs::create_dir_all(&cache_dir).unwrap();
         let live = allow_live.then(|| UreqSource::new(HttpTimeouts::default()).unwrap());
+        let pacer = (dl_mbps > 0.0).then(|| BandwidthPacer::new(dl_mbps));
         Self {
             cache_dir,
             live,
+            pacer,
             bytes_served: AtomicU64::new(0),
             ranges_served: AtomicU64::new(0),
             cache_hits: AtomicU64::new(0),
@@ -62,6 +99,9 @@ impl CachingRiotSource {
         self.ranges_served.store(0, Ordering::Relaxed);
         self.cache_hits.store(0, Ordering::Relaxed);
         self.cache_misses.store(0, Ordering::Relaxed);
+        if let Some(pacer) = &self.pacer {
+            pacer.reset();
+        }
     }
 
     fn stats(&self) -> (u64, u64, u64, u64) {
@@ -108,11 +148,17 @@ impl ContentSource for CachingRiotSource {
                 File::open(&data_path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
             let mut buf = vec![0u8; 64 * 1024];
             loop {
+                if cancellation.is_cancelled() {
+                    return Err(LauncherError::of(FailureCode::Cancelled));
+                }
                 let n = f
                     .read(&mut buf)
                     .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
                 if n == 0 {
                     break;
+                }
+                if let Some(pacer) = &self.pacer {
+                    pacer.pace(n);
                 }
                 sink.write_all(&buf[..n])
                     .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
@@ -268,11 +314,15 @@ fn real_riot_pbe_benchmark() {
         .unwrap_or(5);
     let filter = std::env::var("SPATULA_BENCH_SCENARIO").unwrap_or_else(|_| "all".to_string());
     let allow_live = std::env::var("SPATULA_ALLOW_LIVE_CDN").as_deref() != Ok("0");
+    let dl_mbps = std::env::var("SPATULA_BENCH_DL_MBPS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0);
     let run_it = |name: &str| filter == "all" || filter.split(',').any(|s| s == name);
 
     fs::create_dir_all(&data_dir).unwrap();
     let cache_dir = data_dir.join("riot-range-cache");
-    let source = CachingRiotSource::new(cache_dir, allow_live);
+    let source = CachingRiotSource::new(cache_dir, allow_live, dl_mbps);
 
     // 25,000 real chunks from `pakchunk1-WindowsClient.ucas` + all 166 other real PBE files.
     let ucas_slice = Some(25_000usize);
@@ -642,6 +692,6 @@ fn real_riot_pbe_benchmark() {
     }
 
     println!(
-        "REAL_BENCH_SUMMARY filter={filter} samples={samples} primary_daily_ms={primary:.2} total_suite_ms={sum:.2}"
+        "REAL_BENCH_SUMMARY filter={filter} samples={samples} dl_mbps={dl_mbps:.0} primary_daily_ms={primary:.2} total_suite_ms={sum:.2}"
     );
 }

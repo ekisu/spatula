@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -740,40 +740,24 @@ pub(crate) fn reconcile(
                 }
             }
             timings.plan += plan_started.elapsed();
-            let acquisition_started = Instant::now();
-            acquire_and_stage_reusables(
+            let mut unchecked_clones = BTreeMap::new();
+            let (pass, acq_elapsed, mat_elapsed) = stage_pipeline(
                 paths,
+                manifest,
                 &staging,
                 &reusable_files,
-                prepared.reflink_supported.unwrap_or(true),
-                &prepared.ranges,
+                &required,
+                &prepared,
                 resources.source,
                 &range_store,
                 cancellation,
+                &mut materialize_watermark,
                 progress,
                 resources.download_workers,
             )?;
-            timings.acquisition += acquisition_started.elapsed();
-            let range_index =
-                RangeIndex::new(&prepared.ranges, &paths.cache_root, Some(&range_store));
-            let sources = MaterializationSources {
-                manifest,
-                ranges: &range_index,
-                local_chunks: &prepared.local_chunks,
-                clone_sources: &prepared.clone_sources,
-                exempt: &prepared.exempt,
-            };
-            let materialization_started = Instant::now();
-            let mut unchecked_clones = BTreeMap::new();
-            let retry = match materialize_files(
-                &required,
-                &sources,
-                Some(&range_store),
-                &staging,
-                cancellation,
-                &mut materialize_watermark,
-                progress,
-            )? {
+            timings.acquisition += acq_elapsed;
+            timings.materialize += mat_elapsed;
+            let retry = match pass {
                 MaterializePass::Ready(clones) => {
                     for path in clones {
                         unchecked_clones
@@ -783,7 +767,6 @@ pub(crate) fn reconcile(
                 }
                 MaterializePass::NeedsVerifiedSources => true,
             };
-            timings.materialize += materialization_started.elapsed();
             if !retry {
                 let verification_started = Instant::now();
                 let verified = verify_tree(
@@ -1482,14 +1465,14 @@ fn retained_range_bytes(cache: &Path, range: &DownloadRange) -> Result<u64, Laun
 
 struct ProgressWriter<'a, W: Write> {
     inner: &'a mut W,
-    progress: mpsc::Sender<DownloadMessage>,
+    progress: mpsc::Sender<PipelineMsg>,
     pending: u64,
 }
 
 impl<W: Write> ProgressWriter<'_, W> {
     fn emit_pending(&mut self) {
         if self.pending > 0 {
-            let _ = self.progress.send(DownloadMessage::Bytes(self.pending));
+            let _ = self.progress.send(PipelineMsg::DlBytes(self.pending));
             self.pending = 0;
         }
     }
@@ -1518,9 +1501,13 @@ impl<W: Write> Drop for ProgressWriter<'_, W> {
     }
 }
 
-enum DownloadMessage {
-    Bytes(u64),
-    Done(Result<(), LauncherError>),
+enum PipelineMsg {
+    DlBytes(u64),
+    DlDone(Result<(), LauncherError>),
+    MatBytes(u64),
+    UncheckedClone(usize),
+    NeedsRetry,
+    StageDone(Result<(), LauncherError>),
 }
 
 fn memory_range_budget() -> u64 {
@@ -1649,176 +1636,841 @@ impl RangeStore {
     }
 }
 
+enum StageJob<'a> {
+    Excluded,
+    CopyReusable(&'a ManagedFile),
+    MaterializeFile {
+        req_idx: usize,
+        file: &'a ManagedFile,
+    },
+    GiantBatch {
+        giant_idx: usize,
+        batch_idx: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum RangeWaiter {
+    Normal(usize),
+    Giant { giant_idx: usize, batch_idx: usize },
+}
+
+struct GiantWriter {
+    output: Option<BufWriter<File>>,
+    next_write: usize,
+    completed: BTreeMap<usize, Vec<u8>>,
+    free_bufs: Vec<Vec<u8>>,
+}
+
+struct GiantFileState<'a> {
+    file: &'a ManagedFile,
+    batches: Vec<std::ops::Range<usize>>,
+    destination: PathBuf,
+    temporary: PathBuf,
+    writer: Mutex<GiantWriter>,
+    renamed: AtomicBool,
+}
+
+impl GiantFileState<'_> {
+    fn take_buf(&self) -> Vec<u8> {
+        let mut guard = self.writer.lock().unwrap();
+        let mut buf = guard.free_bufs.pop().unwrap_or_else(|| {
+            Vec::with_capacity(MATERIALIZE_BATCH_TARGET_BYTES as usize + 1024 * 1024)
+        });
+        buf.clear();
+        buf
+    }
+
+    fn submit_batch(
+        &self,
+        batch_idx: usize,
+        buf: Vec<u8>,
+        max_free: usize,
+    ) -> Result<(u64, usize, usize), LauncherError> {
+        let mut guard = self.writer.lock().unwrap();
+        guard.completed.insert(batch_idx, buf);
+        let mut written_bytes = 0u64;
+        let mut written_batches = 0usize;
+        loop {
+            let next_idx = guard.next_write;
+            let Some(mut next_buf) = guard.completed.remove(&next_idx) else {
+                break;
+            };
+            let output = guard
+                .output
+                .as_mut()
+                .ok_or_else(|| LauncherError::of(FailureCode::Filesystem))?;
+            output.write_all(&next_buf).map_err(staging_io)?;
+            written_bytes += next_buf.len() as u64;
+            written_batches += 1;
+            guard.next_write += 1;
+            if guard.free_bufs.len() < max_free {
+                next_buf.clear();
+                guard.free_bufs.push(next_buf);
+            }
+        }
+        let next_write = guard.next_write;
+        if next_write == self.batches.len() {
+            if let Some(mut output) = guard.output.take() {
+                output.flush().map_err(staging_io)?;
+            }
+            guard.free_bufs.clear();
+            fs::rename(&self.temporary, &self.destination).map_err(staging_io)?;
+            self.renamed.store(true, Ordering::Release);
+        }
+        Ok((written_bytes, written_batches, next_write))
+    }
+
+    fn cleanup_if_incomplete(&self) {
+        if !self.renamed.load(Ordering::Acquire) {
+            let mut guard = self.writer.lock().unwrap();
+            let _ = guard.output.take();
+            guard.completed.clear();
+            guard.free_bufs.clear();
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+impl Drop for GiantFileState<'_> {
+    fn drop(&mut self) {
+        self.cleanup_if_incomplete();
+    }
+}
+
+struct GiantQueueEntry {
+    batch_deps: Vec<usize>,
+    dispatched: Vec<bool>,
+    next_write: usize,
+    window_end: usize,
+}
+
+struct StageQueueState<'a> {
+    materialize_ready: VecDeque<StageJob<'a>>,
+    copy_ready: VecDeque<StageJob<'a>>,
+    pending_deps: Vec<usize>,
+    pending_jobs: Vec<Option<StageJob<'a>>>,
+    giants: Vec<GiantQueueEntry>,
+    remaining_giant_batches: usize,
+    waiters: Vec<Vec<RangeWaiter>>,
+    dl_done: bool,
+    stop: bool,
+}
+
+struct StageQueue<'a> {
+    state: Mutex<StageQueueState<'a>>,
+    ready: Condvar,
+}
+
+impl<'a> StageQueue<'a> {
+    fn unlock_range(&self, range_id: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.stop {
+            return;
+        }
+        let waiters = std::mem::take(&mut state.waiters[range_id]);
+        let mut unlocked_any = false;
+        for waiter in waiters {
+            match waiter {
+                RangeWaiter::Normal(task_id) => {
+                    if state.pending_deps[task_id] > 0 {
+                        state.pending_deps[task_id] -= 1;
+                        if state.pending_deps[task_id] == 0
+                            && let Some(job) = state.pending_jobs[task_id].take()
+                        {
+                            state.materialize_ready.push_back(job);
+                            unlocked_any = true;
+                        }
+                    }
+                }
+                RangeWaiter::Giant {
+                    giant_idx,
+                    batch_idx,
+                } => {
+                    let entry = &mut state.giants[giant_idx];
+                    if entry.batch_deps[batch_idx] > 0 {
+                        entry.batch_deps[batch_idx] -= 1;
+                        if entry.batch_deps[batch_idx] == 0
+                            && batch_idx < entry.window_end
+                            && !entry.dispatched[batch_idx]
+                        {
+                            entry.dispatched[batch_idx] = true;
+                            let is_head = batch_idx == entry.next_write;
+                            let job = StageJob::GiantBatch {
+                                giant_idx,
+                                batch_idx,
+                            };
+                            if is_head {
+                                state.materialize_ready.push_front(job);
+                            } else {
+                                state.materialize_ready.push_back(job);
+                            }
+                            unlocked_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if unlocked_any {
+            self.ready.notify_all();
+        }
+    }
+
+    fn advance_giant_window(
+        &self,
+        giant_idx: usize,
+        written_batches: usize,
+        new_next_write: usize,
+        window_size: usize,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state.stop {
+            return;
+        }
+        state.remaining_giant_batches = state
+            .remaining_giant_batches
+            .saturating_sub(written_batches);
+        let mut notify = state.dl_done && state.remaining_giant_batches == 0;
+        let (old_end, new_end) = {
+            let entry = &mut state.giants[giant_idx];
+            entry.next_write = new_next_write;
+            let old_end = entry.window_end;
+            let new_end = new_next_write
+                .saturating_add(window_size)
+                .min(entry.batch_deps.len());
+            entry.window_end = new_end;
+            (old_end, new_end)
+        };
+        for batch_idx in old_end..new_end {
+            let ready = {
+                let entry = &mut state.giants[giant_idx];
+                if entry.batch_deps[batch_idx] == 0 && !entry.dispatched[batch_idx] {
+                    entry.dispatched[batch_idx] = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if ready {
+                let job = StageJob::GiantBatch {
+                    giant_idx,
+                    batch_idx,
+                };
+                if batch_idx == new_next_write {
+                    state.materialize_ready.push_front(job);
+                } else {
+                    state.materialize_ready.push_back(job);
+                }
+                notify = true;
+            }
+        }
+        if notify {
+            self.ready.notify_all();
+        }
+    }
+
+    fn mark_downloads_done(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.dl_done = true;
+        self.ready.notify_all();
+    }
+
+    fn signal_stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stop = true;
+        self.ready.notify_all();
+    }
+
+    fn pop_next(&self) -> Option<StageJob<'a>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.stop {
+                return None;
+            }
+            if let Some(job) = state.materialize_ready.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = state.copy_ready.pop_front() {
+                return Some(job);
+            }
+            if state.dl_done && state.remaining_giant_batches == 0 {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+}
+
+fn collect_chunk_range_deps(
+    chunks: &[Chunk],
+    manifest: &AuthenticatedManifest,
+    range_index: &RangeIndex,
+    local_chunks: &BTreeMap<u64, LocalChunk>,
+    exempt: &ChunkExemptions,
+) -> Result<Vec<usize>, LauncherError> {
+    let mut deps = Vec::new();
+    for expected in chunks {
+        if exempt.zeros.contains(expected) || local_chunks.contains_key(&expected.id) {
+            continue;
+        }
+        let Some(chunk) = manifest.chunks.get(&expected.id) else {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        };
+        if let Some(range_id) = range_index.lookup_id(chunk)? {
+            deps.push(range_id);
+        }
+    }
+    deps.sort_unstable();
+    deps.dedup();
+    Ok(deps)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn acquire_and_stage_reusables(
+fn stage_pipeline<'a>(
     paths: &LauncherPaths,
+    manifest: &AuthenticatedManifest,
     staging: &Path,
-    reusable_files: &[&ManagedFile],
-    initial_try_reflink: bool,
-    ranges: &[DownloadRange],
+    reusable_files: &[&'a ManagedFile],
+    required: &[&'a ManagedFile],
+    prepared: &PreparedPlan,
     source: &dyn ContentSource,
     range_store: &RangeStore,
     cancellation: &CancellationToken,
+    materialize_watermark: &mut u64,
     progress: &mut dyn FnMut(OperationProgress),
     download_workers: usize,
-) -> Result<(), LauncherError> {
+) -> Result<(MaterializePass<'a>, Duration, Duration), LauncherError> {
     let cache = &paths.cache_root;
+    let ranges = &prepared.ranges;
     fs::create_dir_all(cache).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let total = ranges.iter().map(DownloadRange::len).sum::<u64>();
-    let mut completed = ranges.iter().try_fold(0u64, |total, range| {
+
+    let dl_total = ranges.iter().map(DownloadRange::len).sum::<u64>();
+    let mut dl_completed = ranges.iter().try_fold(0u64, |acc, range| {
         let retained = if range_store.contains(&range.path(cache)) {
             range.len()
         } else {
             retained_range_bytes(cache, range)?
         };
-        total
-            .checked_add(retained)
+        acc.checked_add(retained)
             .ok_or(LauncherError::of(FailureCode::InsufficientSpace))
     })?;
-    if total > 0 {
+    if dl_total > 0 {
         progress(OperationProgress {
             stage: ProgressStage::Download,
-            completed,
-            total: Some(total),
+            completed: dl_completed,
+            total: Some(dl_total),
         });
     }
 
-    // Pre-create unique parent directories for reusable files before spawning copy workers.
+    // Pre-create all unique staging parent directories once on the main thread.
     let mut parents = HashSet::new();
-    for file in reusable_files {
+    for file in reusable_files.iter().chain(required.iter()) {
         cancellation_point(cancellation)?;
         if let Some(parent) = staging.join(&file.path).parent()
             && parents.insert(parent.to_path_buf())
         {
-            fs::create_dir_all(parent).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            fs::create_dir_all(parent).map_err(staging_io)?;
         }
     }
 
+    let range_index = RangeIndex::pending(ranges, cache);
+    let sources = MaterializationSources {
+        manifest,
+        ranges: &range_index,
+        local_chunks: &prepared.local_chunks,
+        clone_sources: &prepared.clone_sources,
+        exempt: &prepared.exempt,
+    };
+
+    let mut copy_ready = VecDeque::new();
+    let has_excluded = paths.managed_root.is_dir();
+    if has_excluded {
+        copy_ready.push_back(StageJob::Excluded);
+    }
     let mut sorted_reusables = reusable_files.to_vec();
     sorted_reusables.sort_unstable_by_key(|file| std::cmp::Reverse(file.size()));
-
-    let queue = Arc::new(Mutex::new(VecDeque::from(ranges.to_vec())));
-    let failed = Arc::new(AtomicBool::new(false));
-    let try_reflink = AtomicBool::new(initial_try_reflink);
-    let next_reusable = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-    let dl_workers = download_workers.min(ranges.len());
-    let has_excluded = paths.managed_root.is_dir();
-    let copy_workers = if sorted_reusables.is_empty() {
-        usize::from(has_excluded)
-    } else {
-        materialize_worker_count().min(sorted_reusables.len())
-    };
-    let total_workers = dl_workers + copy_workers;
-    if total_workers == 0 {
-        return Ok(());
+    for file in sorted_reusables {
+        copy_ready.push_back(StageJob::CopyReusable(file));
     }
 
-    thread::scope(|scope| {
+    let stage_worker_budget = materialize_worker_count();
+    let giant_window = (stage_worker_budget * 2).max(2);
+
+    let mut materialize_ready = VecDeque::new();
+    let mut pending_deps: Vec<usize> = Vec::new();
+    let mut pending_jobs: Vec<Option<StageJob<'a>>> = Vec::new();
+    let mut waiters: Vec<Vec<RangeWaiter>> = vec![Vec::new(); ranges.len()];
+    let mut giant_files: Vec<GiantFileState<'a>> = Vec::new();
+    let mut giant_queues: Vec<GiantQueueEntry> = Vec::new();
+    let mut remaining_giant_batches = 0usize;
+
+    // Track per-file/batch dependency lists so we can prioritize download order for early unlocking.
+    let mut normal_dep_order: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut giant_dep_order: Vec<Vec<usize>> = Vec::new();
+
+    let mut normal_entries: Vec<(usize, &'a ManagedFile)> = Vec::new();
+    for (req_idx, &file) in required.iter().enumerate() {
+        cancellation_point(cancellation)?;
+        if stage_worker_budget > 1
+            && file.size() >= GIANT_MATERIALIZE_BYTES
+            && file.chunks.len() >= GIANT_MATERIALIZE_CHUNKS
+            && !prepared.clone_sources.contains_key(&file.path)
+        {
+            let destination = staging.join(&file.path);
+            let temporary = materialize_temporary(&destination);
+            let output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(staging_io)?;
+            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < file.chunks.len() {
+                let mut bytes = 0u64;
+                let mut end = start;
+                while end < file.chunks.len()
+                    && (end == start || bytes < MATERIALIZE_BATCH_TARGET_BYTES)
+                {
+                    bytes += file.chunks[end].size;
+                    end += 1;
+                }
+                batches.push(start..end);
+                start = end;
+            }
+            let giant_idx = giant_files.len();
+            let batch_count = batches.len();
+            remaining_giant_batches += batch_count;
+            let mut batch_deps = Vec::with_capacity(batch_count);
+            let mut dispatched = vec![false; batch_count];
+            let initial_window = giant_window.min(batch_count);
+            for (batch_idx, chunk_range) in batches.iter().enumerate() {
+                let deps = collect_chunk_range_deps(
+                    &file.chunks[chunk_range.clone()],
+                    manifest,
+                    &range_index,
+                    &prepared.local_chunks,
+                    &prepared.exempt,
+                )?;
+                batch_deps.push(deps.len());
+                if deps.is_empty() {
+                    if batch_idx < initial_window {
+                        dispatched[batch_idx] = true;
+                        materialize_ready.push_back(StageJob::GiantBatch {
+                            giant_idx,
+                            batch_idx,
+                        });
+                    }
+                } else {
+                    for &rid in &deps {
+                        waiters[rid].push(RangeWaiter::Giant {
+                            giant_idx,
+                            batch_idx,
+                        });
+                    }
+                    giant_dep_order.push(deps);
+                }
+            }
+            giant_files.push(GiantFileState {
+                file,
+                batches,
+                destination,
+                temporary,
+                writer: Mutex::new(GiantWriter {
+                    output: Some(BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, output)),
+                    next_write: 0,
+                    completed: BTreeMap::new(),
+                    free_bufs: Vec::new(),
+                }),
+                renamed: AtomicBool::new(false),
+            });
+            giant_queues.push(GiantQueueEntry {
+                batch_deps,
+                dispatched,
+                next_write: 0,
+                window_end: initial_window,
+            });
+        } else {
+            normal_entries.push((req_idx, file));
+        }
+    }
+
+    // LPT order for normal files so large independent files start early.
+    normal_entries.sort_unstable_by_key(|(_, file)| std::cmp::Reverse(file.size()));
+    for (req_idx, file) in normal_entries {
+        let deps = collect_chunk_range_deps(
+            &file.chunks,
+            manifest,
+            &range_index,
+            &prepared.local_chunks,
+            &prepared.exempt,
+        )?;
+        let job = StageJob::MaterializeFile { req_idx, file };
+        if deps.is_empty() {
+            materialize_ready.push_back(job);
+        } else {
+            let task_id = pending_deps.len();
+            pending_deps.push(deps.len());
+            pending_jobs.push(Some(job));
+            for &rid in &deps {
+                waiters[rid].push(RangeWaiter::Normal(task_id));
+            }
+            normal_dep_order.push((deps.len(), deps));
+        }
+    }
+
+    // Build download queue ordered to unlock files with fewest range deps first,
+    // followed by giant-file batches in sequential offset order.
+    normal_dep_order.sort_unstable_by_key(|(count, _)| *count);
+    let mut queued = vec![false; ranges.len()];
+    let mut dl_order = VecDeque::with_capacity(ranges.len());
+    for (_, deps) in normal_dep_order {
+        for rid in deps {
+            if !queued[rid] {
+                queued[rid] = true;
+                dl_order.push_back(rid);
+            }
+        }
+    }
+    for deps in giant_dep_order {
+        for rid in deps {
+            if !queued[rid] {
+                queued[rid] = true;
+                dl_order.push_back(rid);
+            }
+        }
+    }
+    for (rid, was_queued) in queued.into_iter().enumerate() {
+        if !was_queued {
+            dl_order.push_back(rid);
+        }
+    }
+
+    let dl_workers = download_workers.min(ranges.len());
+    let has_stage_work = !materialize_ready.is_empty()
+        || !copy_ready.is_empty()
+        || !pending_jobs.is_empty()
+        || remaining_giant_batches > 0;
+    let stage_workers = if has_stage_work {
+        stage_worker_budget
+    } else {
+        0
+    };
+    if dl_workers == 0 && stage_workers == 0 {
+        return Ok((
+            MaterializePass::Ready(Vec::new()),
+            Duration::ZERO,
+            Duration::ZERO,
+        ));
+    }
+
+    let mat_total: u64 = required.iter().map(|file| file.size()).sum();
+    let stage_queue = StageQueue {
+        state: Mutex::new(StageQueueState {
+            materialize_ready,
+            copy_ready,
+            pending_deps,
+            pending_jobs,
+            giants: giant_queues,
+            remaining_giant_batches,
+            waiters,
+            dl_done: dl_workers == 0,
+            stop: false,
+        }),
+        ready: Condvar::new(),
+    };
+    let dl_queue = Mutex::new(dl_order);
+    let dl_remaining_workers = AtomicUsize::new(dl_workers);
+    let stop = AtomicBool::new(false);
+    let try_reflink = AtomicBool::new(prepared.reflink_supported.unwrap_or(true));
+    let (tx, rx) = mpsc::channel::<PipelineMsg>();
+
+    let started = Instant::now();
+    let mut dl_finished_at: Option<Instant> = (dl_workers == 0).then_some(started);
+    let mut downloads_complete = dl_workers == 0;
+    let mut mat_completed = 0u64;
+    let mut unchecked_clones: Vec<&'a str> = Vec::new();
+    let mut retry = false;
+
+    let run_result: Result<(), LauncherError> = thread::scope(|scope| {
         for _ in 0..dl_workers {
-            let queue = Arc::clone(&queue);
-            let failed = Arc::clone(&failed);
-            let sender = sender.clone();
+            let tx = tx.clone();
+            let dl_queue = &dl_queue;
+            let dl_remaining_workers = &dl_remaining_workers;
+            let range_index = &range_index;
+            let stage_queue = &stage_queue;
+            let stop = &stop;
             scope.spawn(move || {
                 let result = loop {
-                    if failed.load(Ordering::Acquire) {
+                    if stop.load(Ordering::Acquire) {
                         break Ok(());
                     }
-                    let range = match queue.lock() {
-                        Ok(mut queue) => queue.pop_front(),
+                    let range_id = match dl_queue.lock() {
+                        Ok(mut q) => q.pop_front(),
                         Err(_) => break Err(LauncherError::of(FailureCode::Filesystem)),
                     };
-                    let Some(range) = range else { break Ok(()) };
+                    let Some(range_id) = range_id else {
+                        break Ok(());
+                    };
+                    let range = &ranges[range_id];
                     if let Err(error) =
-                        obtain_range(cache, &range, source, range_store, cancellation, &sender)
+                        obtain_range(cache, range, source, range_store, cancellation, &tx)
                     {
-                        failed.store(true, Ordering::Release);
+                        stop.store(true, Ordering::Release);
+                        stage_queue.signal_stop();
                         break Err(error);
                     }
+                    let bytes = range_store.get(&range_index.entry(range_id).path);
+                    range_index.mark_ready(range_id, bytes);
+                    stage_queue.unlock_range(range_id);
                 };
-                let _ = sender.send(DownloadMessage::Done(result));
+                if dl_remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    stage_queue.mark_downloads_done();
+                }
+                let _ = tx.send(PipelineMsg::DlDone(result));
             });
         }
-        for copy_idx in 0..copy_workers {
-            let failed = Arc::clone(&failed);
-            let sender = sender.clone();
-            let sorted_reusables = &sorted_reusables;
-            let next_reusable = &next_reusable;
+
+        for _ in 0..stage_workers {
+            let tx = tx.clone();
+            let stage_queue = &stage_queue;
+            let sources = &sources;
+            let giant_files = &giant_files;
+            let stop = &stop;
             let try_reflink = &try_reflink;
             scope.spawn(move || {
-                let result = (|| -> Result<(), LauncherError> {
-                    if copy_idx == 0 && has_excluded {
-                        if failed.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        let mut local_reflink = try_reflink.load(Ordering::Relaxed);
-                        let res = copy_excluded(
-                            &paths.managed_root,
-                            staging,
-                            &mut local_reflink,
-                            cancellation,
-                        );
-                        if !local_reflink {
-                            try_reflink.store(false, Ordering::Relaxed);
-                        }
-                        res?;
-                    }
-                    loop {
-                        if failed.load(Ordering::Acquire) {
+                let outcome = (|| -> Result<(), LauncherError> {
+                    let mut ctx = MaterializeContext::new()?;
+                    while let Some(job) = stage_queue.pop_next() {
+                        if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
                         cancellation_point(cancellation)?;
-                        let idx = next_reusable.fetch_add(1, Ordering::Relaxed);
-                        let Some(&file) = sorted_reusables.get(idx) else {
-                            return Ok(());
-                        };
-                        let mut local_reflink = try_reflink.load(Ordering::Relaxed);
-                        let res = copy_regular(
-                            &paths.managed_root.join(&file.path),
-                            &staging.join(&file.path),
-                            &mut local_reflink,
-                        );
-                        if !local_reflink {
-                            try_reflink.store(false, Ordering::Relaxed);
+                        match job {
+                            StageJob::Excluded => {
+                                let mut local_reflink = try_reflink.load(Ordering::Relaxed);
+                                let res = copy_excluded(
+                                    &paths.managed_root,
+                                    staging,
+                                    &mut local_reflink,
+                                    cancellation,
+                                );
+                                if !local_reflink {
+                                    try_reflink.store(false, Ordering::Relaxed);
+                                }
+                                res?;
+                            }
+                            StageJob::CopyReusable(file) => {
+                                let mut local_reflink = try_reflink.load(Ordering::Relaxed);
+                                let res = copy_regular(
+                                    &paths.managed_root.join(&file.path),
+                                    &staging.join(&file.path),
+                                    &mut local_reflink,
+                                );
+                                if !local_reflink {
+                                    try_reflink.store(false, Ordering::Relaxed);
+                                }
+                                res?;
+                            }
+                            StageJob::MaterializeFile { req_idx, file } => {
+                                let mut last = 0u64;
+                                let mut pending = 0u64;
+                                let materialized = materialize_with_store(
+                                    file,
+                                    sources,
+                                    Some(range_store),
+                                    &mut ctx,
+                                    staging,
+                                    cancellation,
+                                    &mut |bytes| {
+                                        let delta = bytes.saturating_sub(last);
+                                        last = bytes;
+                                        pending += delta;
+                                        if pending >= PROGRESS_COALESCE_BYTES {
+                                            let _ = tx.send(PipelineMsg::MatBytes(pending));
+                                            pending = 0;
+                                        }
+                                    },
+                                )?;
+                                let tail = file.size().saturating_sub(last);
+                                pending += tail;
+                                if pending > 0 {
+                                    let _ = tx.send(PipelineMsg::MatBytes(pending));
+                                }
+                                match materialized {
+                                    Materialized::Ready => {}
+                                    Materialized::UncheckedClone => {
+                                        let _ = tx.send(PipelineMsg::UncheckedClone(req_idx));
+                                    }
+                                    Materialized::NeedsVerifiedSources => {
+                                        stop.store(true, Ordering::Release);
+                                        stage_queue.signal_stop();
+                                        let _ = tx.send(PipelineMsg::NeedsRetry);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            StageJob::GiantBatch {
+                                giant_idx,
+                                batch_idx,
+                            } => {
+                                let giant = &giant_files[giant_idx];
+                                let chunk_range = giant.batches[batch_idx].clone();
+                                let mut batch_buf = giant.take_buf();
+                                for expected in &giant.file.chunks[chunk_range] {
+                                    if stop.load(Ordering::Acquire) {
+                                        return Ok(());
+                                    }
+                                    cancellation_point(cancellation)?;
+                                    if !materialize_chunk_to_sink(
+                                        expected,
+                                        sources,
+                                        Some(range_store),
+                                        &mut ctx,
+                                        &mut batch_buf,
+                                        cancellation,
+                                        &mut |_| {},
+                                    )? {
+                                        stop.store(true, Ordering::Release);
+                                        stage_queue.signal_stop();
+                                        let _ = tx.send(PipelineMsg::NeedsRetry);
+                                        return Ok(());
+                                    }
+                                }
+                                if stop.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let (written_bytes, written_batches, new_next_write) =
+                                    giant.submit_batch(batch_idx, batch_buf, giant_window)?;
+                                if written_bytes > 0 {
+                                    let _ = tx.send(PipelineMsg::MatBytes(written_bytes));
+                                }
+                                if written_batches > 0 {
+                                    stage_queue.advance_giant_window(
+                                        giant_idx,
+                                        written_batches,
+                                        new_next_write,
+                                        giant_window,
+                                    );
+                                }
+                            }
                         }
-                        res?;
                     }
+                    Ok(())
                 })();
-                if result.is_err() {
-                    failed.store(true, Ordering::Release);
+                if outcome.is_err() {
+                    stop.store(true, Ordering::Release);
+                    stage_queue.signal_stop();
                 }
-                let _ = sender.send(DownloadMessage::Done(result));
+                let _ = tx.send(PipelineMsg::StageDone(outcome));
             });
         }
-        drop(sender);
-        let mut done = 0;
-        let mut error = None;
-        while done < total_workers {
-            match receiver.recv() {
-                Ok(DownloadMessage::Bytes(bytes)) => {
-                    completed = completed.saturating_add(bytes).min(total);
+        drop(tx);
+
+        let mut dl_done_count = 0usize;
+        let mut stage_done_count = 0usize;
+        let mut err: Option<LauncherError> = None;
+
+        let emit_mat =
+            |completed: u64, watermark: &mut u64, progress: &mut dyn FnMut(OperationProgress)| {
+                if mat_total > 0 && completed > *watermark {
+                    *watermark = completed;
                     progress(OperationProgress {
-                        stage: ProgressStage::Download,
+                        stage: ProgressStage::Materialize,
                         completed,
-                        total: Some(total),
+                        total: Some(mat_total),
                     });
                 }
-                Ok(DownloadMessage::Done(result)) => {
-                    done += 1;
-                    if let Err(failure) = result
-                        && error.is_none()
+            };
+
+        while dl_done_count < dl_workers || stage_done_count < stage_workers {
+            match rx.recv() {
+                Ok(PipelineMsg::DlBytes(bytes)) => {
+                    dl_completed = dl_completed.saturating_add(bytes).min(dl_total);
+                    if !downloads_complete {
+                        progress(OperationProgress {
+                            stage: ProgressStage::Download,
+                            completed: dl_completed,
+                            total: Some(dl_total),
+                        });
+                    }
+                }
+                Ok(PipelineMsg::DlDone(res)) => {
+                    dl_done_count += 1;
+                    if let Err(failure) = res
+                        && err.is_none()
                     {
-                        error = Some(failure);
+                        err = Some(failure);
+                    }
+                    if dl_done_count == dl_workers && !downloads_complete {
+                        downloads_complete = true;
+                        dl_finished_at = Some(Instant::now());
+                        if err.is_none() && !retry {
+                            if dl_total > 0 && dl_completed < dl_total {
+                                dl_completed = dl_total;
+                                progress(OperationProgress {
+                                    stage: ProgressStage::Download,
+                                    completed: dl_total,
+                                    total: Some(dl_total),
+                                });
+                            }
+                            emit_mat(mat_completed, materialize_watermark, progress);
+                        }
+                    }
+                }
+                Ok(PipelineMsg::MatBytes(delta)) => {
+                    mat_completed = mat_completed.saturating_add(delta).min(mat_total);
+                    if downloads_complete && err.is_none() && !retry {
+                        emit_mat(mat_completed, materialize_watermark, progress);
+                    }
+                }
+                Ok(PipelineMsg::UncheckedClone(req_idx)) => {
+                    unchecked_clones.push(required[req_idx].path.as_str());
+                }
+                Ok(PipelineMsg::NeedsRetry) => {
+                    retry = true;
+                }
+                Ok(PipelineMsg::StageDone(res)) => {
+                    stage_done_count += 1;
+                    if let Err(failure) = res
+                        && err.is_none()
+                    {
+                        err = Some(failure);
                     }
                 }
                 Err(_) => {
-                    error.get_or_insert(LauncherError::of(FailureCode::Filesystem));
+                    err.get_or_insert(LauncherError::of(FailureCode::Filesystem));
                     break;
                 }
             }
         }
-        error.map_or(Ok(()), Err)
-    })
+        err.map_or(Ok(()), Err)
+    });
+
+    if run_result.is_err() || retry {
+        for giant in &giant_files {
+            giant.cleanup_if_incomplete();
+        }
+    }
+    run_result?;
+
+    let finished = Instant::now();
+    let dl_end = dl_finished_at.unwrap_or(finished);
+    let acq_elapsed = dl_end.saturating_duration_since(started);
+    let mat_elapsed = finished.saturating_duration_since(dl_end);
+
+    if retry {
+        Ok((
+            MaterializePass::NeedsVerifiedSources,
+            acq_elapsed,
+            mat_elapsed,
+        ))
+    } else {
+        Ok((
+            MaterializePass::Ready(unchecked_clones),
+            acq_elapsed,
+            mat_elapsed,
+        ))
+    }
 }
 
 fn obtain_range(
@@ -1827,7 +2479,7 @@ fn obtain_range(
     source: &dyn ContentSource,
     range_store: &RangeStore,
     cancellation: &CancellationToken,
-    progress: &mpsc::Sender<DownloadMessage>,
+    progress: &mpsc::Sender<PipelineMsg>,
 ) -> Result<(), LauncherError> {
     let path = range.path(cache);
     let partial = path.with_extension("range.part");
@@ -1978,43 +2630,62 @@ fn obtain_range(
     fs::rename(&partial, &path).map_err(|_| LauncherError::of(FailureCode::Filesystem))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RangeEntry {
     start: u64,
     end: u64,
     path: PathBuf,
-    bytes: Option<Arc<[u8]>>,
+    bytes: OnceLock<Option<Arc<[u8]>>>,
 }
 
 #[derive(Default)]
 struct RangeIndex {
-    by_bundle: HashMap<u64, Vec<RangeEntry>>,
+    entries: Vec<RangeEntry>,
+    by_bundle: HashMap<u64, Vec<(u64, usize)>>,
 }
 
 impl RangeIndex {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(ranges: &[DownloadRange], cache: &Path, store: Option<&RangeStore>) -> Self {
-        let mut by_bundle: HashMap<u64, Vec<RangeEntry>> = HashMap::new();
-        for range in ranges {
-            let path = range.path(cache);
-            let bytes = store.and_then(|s| s.get(&path));
+        let index = Self::pending(ranges, cache);
+        for (id, entry) in index.entries.iter().enumerate() {
+            let bytes = store.and_then(|s| s.get(&entry.path));
+            index.mark_ready(id, bytes);
+        }
+        index
+    }
+
+    fn pending(ranges: &[DownloadRange], cache: &Path) -> Self {
+        let mut entries = Vec::with_capacity(ranges.len());
+        let mut by_bundle: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
+        for (idx, range) in ranges.iter().enumerate() {
+            entries.push(RangeEntry {
+                start: range.start,
+                end: range.end,
+                path: range.path(cache),
+                bytes: OnceLock::new(),
+            });
             by_bundle
                 .entry(range.bundle_id)
                 .or_default()
-                .push(RangeEntry {
-                    start: range.start,
-                    end: range.end,
-                    path,
-                    bytes,
-                });
+                .push((range.start, idx));
         }
-        for entries in by_bundle.values_mut() {
-            entries.sort_unstable_by_key(|entry| entry.start);
+        for list in by_bundle.values_mut() {
+            list.sort_unstable_by_key(|(start, _)| *start);
         }
-        Self { by_bundle }
+        Self { entries, by_bundle }
     }
 
-    fn lookup(&self, chunk: &RmanChunk) -> Result<Option<&RangeEntry>, LauncherError> {
-        let Some(entries) = self.by_bundle.get(&chunk.bundle_id) else {
+    fn entry(&self, id: usize) -> &RangeEntry {
+        &self.entries[id]
+    }
+
+    fn mark_ready(&self, id: usize, bytes: Option<Arc<[u8]>>) {
+        let _ = self.entries[id].bytes.set(bytes);
+    }
+
+    fn lookup_id(&self, chunk: &RmanChunk) -> Result<Option<usize>, LauncherError> {
+        let Some(list) = self.by_bundle.get(&chunk.bundle_id) else {
             return Ok(None);
         };
         let end = chunk
@@ -2022,14 +2693,19 @@ impl RangeIndex {
             .checked_add(u64::from(chunk.compressed_size))
             .and_then(|end| end.checked_sub(1))
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        let idx = entries.partition_point(|entry| entry.start <= chunk.offset);
+        let idx = list.partition_point(|(start, _)| *start <= chunk.offset);
         if idx > 0 {
-            let entry = &entries[idx - 1];
+            let entry_id = list[idx - 1].1;
+            let entry = &self.entries[entry_id];
             if entry.start <= chunk.offset && entry.end >= end {
-                return Ok(Some(entry));
+                return Ok(Some(entry_id));
             }
         }
         Ok(None)
+    }
+
+    fn lookup(&self, chunk: &RmanChunk) -> Result<Option<&RangeEntry>, LauncherError> {
+        Ok(self.lookup_id(chunk)?.map(|id| &self.entries[id]))
     }
 }
 
@@ -2258,419 +2934,11 @@ enum MaterializePass<'a> {
     NeedsVerifiedSources,
 }
 
-enum MaterializeMsg<'a> {
-    Bytes(u64),
-    UncheckedClone(&'a str),
-    NeedsRetry,
-    Done(Result<(), LauncherError>),
-}
-
-enum GiantBatchMsg {
-    Batch(usize, Vec<u8>),
-    NeedsRetry,
-    Done(Result<(), LauncherError>),
-}
-
 fn materialize_worker_count() -> usize {
     thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
         .clamp(1, MAX_MATERIALIZE_WORKERS)
-}
-
-fn materialize_files<'a>(
-    required: &[&'a ManagedFile],
-    sources: &MaterializationSources<'_>,
-    range_store: Option<&RangeStore>,
-    staging: &Path,
-    cancellation: &CancellationToken,
-    watermark: &mut u64,
-    progress: &mut dyn FnMut(OperationProgress),
-) -> Result<MaterializePass<'a>, LauncherError> {
-    if required.is_empty() {
-        return Ok(MaterializePass::Ready(Vec::new()));
-    }
-    let total: u64 = required.iter().map(|file| file.size()).sum();
-    let mut completed = 0u64;
-    let mut emit_bytes = |delta: u64| {
-        completed = completed.saturating_add(delta).min(total);
-        if completed > *watermark {
-            *watermark = completed;
-            progress(OperationProgress {
-                stage: ProgressStage::Materialize,
-                completed,
-                total: Some(total),
-            });
-        }
-    };
-
-    // Pre-create unique parent directories once on the main thread before spawning workers.
-    let mut parents = HashSet::new();
-    for file in required {
-        cancellation_point(cancellation)?;
-        if let Some(parent) = staging.join(&file.path).parent()
-            && parents.insert(parent.to_path_buf())
-        {
-            fs::create_dir_all(parent).map_err(|error| {
-                log::debug!(
-                    "materialize create_dir_all failed: path={} os_error={error}",
-                    parent.display()
-                );
-                LauncherError::of(FailureCode::Filesystem)
-            })?;
-        }
-    }
-
-    let workers = materialize_worker_count();
-    let mut giant_files = Vec::new();
-    let mut normal_files = Vec::new();
-    for &file in required {
-        if workers > 1
-            && file.size() >= GIANT_MATERIALIZE_BYTES
-            && file.chunks.len() >= GIANT_MATERIALIZE_CHUNKS
-            && !sources.clone_sources.contains_key(&file.path)
-        {
-            giant_files.push(file);
-        } else {
-            normal_files.push(file);
-        }
-    }
-
-    // Phase 1: giant files decoded in parallel chunk batches and written sequentially.
-    for file in giant_files {
-        cancellation_point(cancellation)?;
-        match materialize_giant_file_parallel(
-            file,
-            sources,
-            range_store,
-            staging,
-            workers,
-            cancellation,
-            &mut emit_bytes,
-        )? {
-            Materialized::Ready => {}
-            Materialized::NeedsVerifiedSources => return Ok(MaterializePass::NeedsVerifiedSources),
-            Materialized::UncheckedClone => unreachable!("giant parallel path excludes clones"),
-        }
-    }
-
-    if normal_files.is_empty() {
-        return Ok(MaterializePass::Ready(Vec::new()));
-    }
-
-    // Phase 2: remaining files in LPT order (largest first) across bounded workers.
-    normal_files.sort_unstable_by_key(|file| std::cmp::Reverse(file.size()));
-    let mut unchecked_clones = Vec::new();
-    if workers == 1 || normal_files.len() == 1 {
-        let mut ctx = MaterializeContext::new()?;
-        for file in normal_files {
-            cancellation_point(cancellation)?;
-            let mut last = 0u64;
-            let outcome = materialize_with_store(
-                file,
-                sources,
-                range_store,
-                &mut ctx,
-                staging,
-                cancellation,
-                &mut |b| {
-                    let delta = b.saturating_sub(last);
-                    last = b;
-                    emit_bytes(delta);
-                },
-            )?;
-            let remaining = file.size().saturating_sub(last);
-            if remaining > 0 {
-                emit_bytes(remaining);
-            }
-            match outcome {
-                Materialized::Ready => {}
-                Materialized::UncheckedClone => unchecked_clones.push(file.path.as_str()),
-                Materialized::NeedsVerifiedSources => {
-                    return Ok(MaterializePass::NeedsVerifiedSources);
-                }
-            }
-        }
-        return Ok(MaterializePass::Ready(unchecked_clones));
-    }
-
-    let worker_count = workers.min(normal_files.len());
-    let next_index = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel::<MaterializeMsg<'a>>();
-    let mut retry = false;
-    let first_error: Result<(), LauncherError> = thread::scope(|scope| {
-        for _ in 0..worker_count {
-            let tx = tx.clone();
-            let normal_files = &normal_files;
-            let next_index = &next_index;
-            let stop = &stop;
-            scope.spawn(move || {
-                let outcome = (|| -> Result<(), LauncherError> {
-                    let mut ctx = MaterializeContext::new()?;
-                    loop {
-                        if stop.load(Ordering::Acquire) {
-                            return Ok(());
-                        }
-                        cancellation_point(cancellation)?;
-                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                        let Some(&file) = normal_files.get(idx) else {
-                            return Ok(());
-                        };
-                        let mut last = 0u64;
-                        let mut pending = 0u64;
-                        let materialized = materialize_with_store(
-                            file,
-                            sources,
-                            range_store,
-                            &mut ctx,
-                            staging,
-                            cancellation,
-                            &mut |bytes| {
-                                let delta = bytes.saturating_sub(last);
-                                last = bytes;
-                                pending += delta;
-                                if pending >= PROGRESS_COALESCE_BYTES {
-                                    let _ = tx.send(MaterializeMsg::Bytes(pending));
-                                    pending = 0;
-                                }
-                            },
-                        )?;
-                        let tail = file.size().saturating_sub(last);
-                        pending += tail;
-                        if pending > 0 {
-                            let _ = tx.send(MaterializeMsg::Bytes(pending));
-                        }
-                        match materialized {
-                            Materialized::Ready => {}
-                            Materialized::UncheckedClone => {
-                                let _ = tx.send(MaterializeMsg::UncheckedClone(file.path.as_str()));
-                            }
-                            Materialized::NeedsVerifiedSources => {
-                                stop.store(true, Ordering::Release);
-                                let _ = tx.send(MaterializeMsg::NeedsRetry);
-                                return Ok(());
-                            }
-                        }
-                    }
-                })();
-                if outcome.is_err() {
-                    stop.store(true, Ordering::Release);
-                }
-                let _ = tx.send(MaterializeMsg::Done(outcome));
-            });
-        }
-        drop(tx);
-        let mut done = 0usize;
-        let mut err: Option<LauncherError> = None;
-        while done < worker_count {
-            match rx.recv() {
-                Ok(MaterializeMsg::Bytes(delta)) => emit_bytes(delta),
-                Ok(MaterializeMsg::UncheckedClone(path)) => unchecked_clones.push(path),
-                Ok(MaterializeMsg::NeedsRetry) => retry = true,
-                Ok(MaterializeMsg::Done(res)) => {
-                    done += 1;
-                    if let Err(failure) = res
-                        && err.is_none()
-                    {
-                        err = Some(failure);
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        err.map_or(Ok(()), Err)
-    });
-    first_error?;
-    if retry {
-        Ok(MaterializePass::NeedsVerifiedSources)
-    } else {
-        Ok(MaterializePass::Ready(unchecked_clones))
-    }
-}
-
-fn materialize_giant_file_parallel(
-    file: &ManagedFile,
-    sources: &MaterializationSources<'_>,
-    range_store: Option<&RangeStore>,
-    staging: &Path,
-    workers: usize,
-    cancellation: &CancellationToken,
-    emit_bytes: &mut dyn FnMut(u64),
-) -> Result<Materialized, LauncherError> {
-    let destination = staging.join(&file.path);
-    let temporary = materialize_temporary(&destination);
-    let mut owns_temporary = false;
-    let result = (|| -> Result<Materialized, LauncherError> {
-        let raw_output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .map_err(staging_io)?;
-        owns_temporary = true;
-        let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, raw_output);
-
-        // Partition chunks into contiguous ~4 MiB batches for parallel decode.
-        let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
-        let mut start = 0usize;
-        while start < file.chunks.len() {
-            let mut bytes = 0u64;
-            let mut end = start;
-            while end < file.chunks.len()
-                && (end == start || bytes < MATERIALIZE_BATCH_TARGET_BYTES)
-            {
-                bytes += file.chunks[end].size;
-                end += 1;
-            }
-            batches.push(start..end);
-            start = end;
-        }
-        let worker_count = workers.min(batches.len());
-        let pool_size = worker_count * 2;
-        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(pool_size);
-        for _ in 0..pool_size {
-            let _ = free_tx.send(Vec::with_capacity(
-                MATERIALIZE_BATCH_TARGET_BYTES as usize + 1024 * 1024,
-            ));
-        }
-        let free_rx = Mutex::new(free_rx);
-        let (done_tx, done_rx) = mpsc::channel::<GiantBatchMsg>();
-        let next_batch = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-
-        let mut retry = false;
-        let outcome: Result<(), LauncherError> = thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let done_tx = done_tx.clone();
-                let free_rx = &free_rx;
-                let batches = &batches;
-                let next_batch = &next_batch;
-                let stop = &stop;
-                scope.spawn(move || {
-                    let res = (|| -> Result<(), LauncherError> {
-                        let mut ctx = MaterializeContext::new()?;
-                        loop {
-                            if stop.load(Ordering::Acquire) {
-                                return Ok(());
-                            }
-                            cancellation_point(cancellation)?;
-                            // Acquire a recycled buffer BEFORE claiming a batch index so the
-                            // worker owning `expected_batch` can never block on buffer recycling.
-                            let mut buf = match free_rx.lock().unwrap().recv() {
-                                Ok(buf) => buf,
-                                Err(_) => return Ok(()),
-                            };
-                            if stop.load(Ordering::Acquire) {
-                                return Ok(());
-                            }
-                            let batch_idx = next_batch.fetch_add(1, Ordering::Relaxed);
-                            let Some(range) = batches.get(batch_idx) else {
-                                return Ok(());
-                            };
-                            buf.clear();
-                            for expected in &file.chunks[range.clone()] {
-                                if stop.load(Ordering::Acquire) {
-                                    return Ok(());
-                                }
-                                cancellation_point(cancellation)?;
-                                if !materialize_chunk_to_sink(
-                                    expected,
-                                    sources,
-                                    range_store,
-                                    &mut ctx,
-                                    &mut buf,
-                                    cancellation,
-                                    &mut |_| {},
-                                )? {
-                                    stop.store(true, Ordering::Release);
-                                    let _ = done_tx.send(GiantBatchMsg::NeedsRetry);
-                                    return Ok(());
-                                }
-                            }
-                            if done_tx.send(GiantBatchMsg::Batch(batch_idx, buf)).is_err() {
-                                return Ok(());
-                            }
-                        }
-                    })();
-                    if res.is_err() {
-                        stop.store(true, Ordering::Release);
-                    }
-                    let _ = done_tx.send(GiantBatchMsg::Done(res));
-                });
-            }
-            drop(done_tx);
-
-            let mut free_tx = Some(free_tx);
-            let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-            let mut expected_batch = 0usize;
-            let mut done_workers = 0usize;
-            let mut err: Option<LauncherError> = None;
-
-            while done_workers < worker_count {
-                match done_rx.recv() {
-                    Ok(GiantBatchMsg::Batch(idx, buf)) => {
-                        if err.is_some() || retry {
-                            continue;
-                        }
-                        pending.insert(idx, buf);
-                        while let Some(buf) = pending.remove(&expected_batch) {
-                            if let Err(cancel_err) = cancellation_point(cancellation) {
-                                err = Some(cancel_err);
-                                stop.store(true, Ordering::Release);
-                                free_tx.take();
-                                pending.clear();
-                                break;
-                            }
-                            if let Err(write_err) = output.write_all(&buf).map_err(staging_io) {
-                                err = Some(write_err);
-                                stop.store(true, Ordering::Release);
-                                free_tx.take();
-                                pending.clear();
-                                break;
-                            }
-                            emit_bytes(buf.len() as u64);
-                            expected_batch += 1;
-                            if let Some(tx) = &free_tx {
-                                let _ = tx.send(buf);
-                            }
-                        }
-                    }
-                    Ok(GiantBatchMsg::NeedsRetry) => {
-                        retry = true;
-                        stop.store(true, Ordering::Release);
-                        free_tx.take();
-                        pending.clear();
-                    }
-                    Ok(GiantBatchMsg::Done(res)) => {
-                        done_workers += 1;
-                        if let Err(failure) = res
-                            && err.is_none()
-                        {
-                            err = Some(failure);
-                            stop.store(true, Ordering::Release);
-                            free_tx.take();
-                            pending.clear();
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            drop(free_tx);
-            err.map_or(Ok(()), Err)
-        });
-        outcome?;
-        if retry {
-            return Ok(Materialized::NeedsVerifiedSources);
-        }
-        output.flush().map_err(staging_io)?;
-        drop(output);
-        fs::rename(&temporary, &destination).map_err(staging_io)?;
-        Ok(Materialized::Ready)
-    })();
-    if !matches!(&result, Ok(Materialized::Ready)) && owns_temporary {
-        let _ = fs::remove_file(temporary);
-    }
-    result
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2813,7 +3081,7 @@ fn materialize_chunk_to_sink<W: Write>(
         None if sources.exempt.deferred.contains(&expected.id) => return Ok(false),
         None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
     };
-    let decode_res = if let Some(bytes) = &range.bytes {
+    let decode_res = if let Some(bytes) = range.bytes.get().and_then(Option::as_ref) {
         ctx.decoder
             .decode_chunk_from_slice(bytes, range.start, chunk, sink, cancellation, progress)
     } else {
