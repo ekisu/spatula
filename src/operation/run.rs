@@ -5,7 +5,7 @@ use std::sync::{
     mpsc,
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::model::{
     CancellationToken, OperationId, OperationPhase, OperationProgress, OperationRequest,
@@ -164,6 +164,33 @@ impl RunEvent {
     }
 }
 
+enum WorkerMessage {
+    Command(Command),
+    Event(RunEvent),
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct EventSender {
+    tx: mpsc::Sender<WorkerMessage>,
+}
+
+impl EventSender {
+    fn send(&self, event: RunEvent) -> Result<(), mpsc::SendError<WorkerMessage>> {
+        self.tx.send(WorkerMessage::Event(event))
+    }
+}
+
+struct ServiceChannel {
+    tx: mpsc::Sender<WorkerMessage>,
+}
+
+impl Drop for ServiceChannel {
+    fn drop(&mut self) {
+        let _ = self.tx.send(WorkerMessage::Shutdown);
+    }
+}
+
 struct ActiveOperation {
     id: OperationId,
     cancellation: CancellationToken,
@@ -178,7 +205,7 @@ struct Dependencies {
 
 #[derive(Clone)]
 pub struct OperationService {
-    commands: mpsc::Sender<Command>,
+    channel: Arc<ServiceChannel>,
     current: Arc<Mutex<OperationSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<OperationSnapshot>>>>,
     busy: Arc<AtomicBool>,
@@ -265,11 +292,12 @@ impl OperationService {
         dependencies: Dependencies,
         initial: OperationSnapshot,
     ) -> Self {
-        let (commands, command_receiver) = mpsc::channel();
+        let (tx, receiver) = mpsc::channel();
         let current = Arc::new(Mutex::new(initial));
         let subscribers = Arc::new(Mutex::new(Vec::new()));
         let busy = Arc::new(AtomicBool::new(false));
 
+        let worker_tx = tx.clone();
         let worker_current = Arc::clone(&current);
         let worker_subscribers = Arc::clone(&subscribers);
         let worker_busy = Arc::clone(&busy);
@@ -277,7 +305,8 @@ impl OperationService {
             .name("spatula-operation".to_string())
             .spawn(move || {
                 worker_loop(
-                    command_receiver,
+                    worker_tx,
+                    receiver,
                     worker_current,
                     worker_subscribers,
                     worker_busy,
@@ -287,7 +316,7 @@ impl OperationService {
             .expect("operation thread should start");
 
         Self {
-            commands,
+            channel: Arc::new(ServiceChannel { tx }),
             current,
             subscribers,
             busy,
@@ -296,11 +325,12 @@ impl OperationService {
 
     pub fn request(&self, request: OperationRequest) -> Result<OperationId, OperationRequestError> {
         let (response_sender, response_receiver) = mpsc::channel();
-        self.commands
-            .send(Command::Start {
+        self.channel
+            .tx
+            .send(WorkerMessage::Command(Command::Start {
                 request,
                 response: response_sender,
-            })
+            }))
             .map_err(|_| OperationRequestError::Closed)?;
         response_receiver
             .recv()
@@ -308,8 +338,9 @@ impl OperationService {
     }
 
     pub fn cancel(&self) -> Result<(), OperationRequestError> {
-        self.commands
-            .send(Command::Cancel)
+        self.channel
+            .tx
+            .send(WorkerMessage::Command(Command::Cancel))
             .map_err(|_| OperationRequestError::Closed)
     }
 
@@ -340,75 +371,70 @@ impl Default for OperationService {
 }
 
 fn worker_loop(
-    command_receiver: mpsc::Receiver<Command>,
+    worker_tx: mpsc::Sender<WorkerMessage>,
+    receiver: mpsc::Receiver<WorkerMessage>,
     current: Arc<Mutex<OperationSnapshot>>,
     subscribers: Arc<Mutex<Vec<mpsc::Sender<OperationSnapshot>>>>,
     busy: Arc<AtomicBool>,
     dependencies: Dependencies,
 ) {
-    let (event_sender, event_receiver) = mpsc::channel();
+    let event_sender = EventSender { tx: worker_tx };
     let mut active = None;
     let mut next_id = 1;
+    let mut shutdown_requested = false;
 
-    loop {
-        let command = if active.is_some() {
-            command_receiver
-                .recv_timeout(Duration::from_millis(25))
-                .ok()
-        } else {
-            match command_receiver.recv() {
-                Ok(command) => Some(command),
-                Err(_) => return,
-            }
-        };
-
-        if let Some(command) = command {
-            match command {
-                Command::Start { request, response } => {
-                    if active.is_some() {
-                        log::debug!("operation request rejected: worker busy");
-                        let _ = response.send(Err(OperationRequestError::Busy));
-                    } else {
-                        log::info!("accepting operation request: {}", request.label());
-                        let id = next_id;
-                        next_id += 1;
-                        let cancellation = CancellationToken::new();
-                        active = Some(ActiveOperation {
-                            id,
-                            cancellation: cancellation.clone(),
-                        });
-                        busy.store(true, Ordering::Release);
-                        let _ = response.send(Ok(id));
-                        spawn_operation(
-                            id,
-                            request,
-                            cancellation,
-                            event_sender.clone(),
-                            dependencies.clone(),
-                        );
-                    }
-                }
-                Command::Cancel => {
-                    if let Some(operation) = &active {
-                        log::debug!("cancellation requested for operation {}", operation.id);
-                        operation.cancellation.cancel();
-                    }
+    while let Ok(message) = receiver.recv() {
+        match message {
+            WorkerMessage::Command(Command::Start { request, response }) => {
+                if active.is_some() {
+                    log::debug!("operation request rejected: worker busy");
+                    let _ = response.send(Err(OperationRequestError::Busy));
+                } else {
+                    log::info!("accepting operation request: {}", request.label());
+                    let id = next_id;
+                    next_id += 1;
+                    let cancellation = CancellationToken::new();
+                    active = Some(ActiveOperation {
+                        id,
+                        cancellation: cancellation.clone(),
+                    });
+                    busy.store(true, Ordering::Release);
+                    let _ = response.send(Ok(id));
+                    spawn_operation(
+                        id,
+                        request,
+                        cancellation,
+                        event_sender.clone(),
+                        dependencies.clone(),
+                    );
                 }
             }
-        }
-
-        while let Ok(event) = event_receiver.try_recv() {
-            match event {
-                RunEvent::Snapshot(snapshot) => publish(*snapshot, &current, &subscribers),
-                RunEvent::Terminal(snapshot) => {
-                    if active
-                        .as_ref()
-                        .is_some_and(|operation| Some(operation.id) == snapshot.operation_id)
-                    {
-                        active = None;
-                        busy.store(false, Ordering::Release);
-                    }
-                    publish(*snapshot, &current, &subscribers);
+            WorkerMessage::Command(Command::Cancel) => {
+                if let Some(operation) = &active {
+                    log::debug!("cancellation requested for operation {}", operation.id);
+                    operation.cancellation.cancel();
+                }
+            }
+            WorkerMessage::Event(RunEvent::Snapshot(snapshot)) => {
+                publish(*snapshot, &current, &subscribers);
+            }
+            WorkerMessage::Event(RunEvent::Terminal(snapshot)) => {
+                if active
+                    .as_ref()
+                    .is_some_and(|operation| Some(operation.id) == snapshot.operation_id)
+                {
+                    active = None;
+                    busy.store(false, Ordering::Release);
+                }
+                publish(*snapshot, &current, &subscribers);
+                if shutdown_requested && active.is_none() {
+                    return;
+                }
+            }
+            WorkerMessage::Shutdown => {
+                shutdown_requested = true;
+                if active.is_none() {
+                    return;
                 }
             }
         }
@@ -419,7 +445,7 @@ fn spawn_operation(
     id: OperationId,
     request: OperationRequest,
     cancellation: CancellationToken,
-    events: mpsc::Sender<RunEvent>,
+    events: EventSender,
     dependencies: Dependencies,
 ) {
     let failure_events = events.clone();
@@ -441,7 +467,7 @@ fn run_operation(
     id: OperationId,
     request: OperationRequest,
     cancellation: CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     dependencies: &Dependencies,
 ) {
     log::info!("operation {id} started: {}", request.label());
@@ -461,7 +487,7 @@ fn orchestrate(
     id: OperationId,
     request: OperationRequest,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     dependencies: &Dependencies,
 ) -> Result<(), LauncherError> {
     cancellation_point(cancellation)?;
@@ -699,7 +725,7 @@ fn resolve(
     request: OperationRequest,
     resolver: &dyn TargetResolver,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     progress: &mut ProgressAggregator,
 ) -> Result<Box<dyn OperationTarget>, LauncherError> {
     let target = {
@@ -732,7 +758,7 @@ fn resolve_and_reconcile_while_acquiring_runtime(
     request: OperationRequest,
     resolver: &dyn TargetResolver,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     dependencies: &Dependencies,
     progress: &mut ProgressAggregator,
 ) -> Result<Box<dyn OperationTarget>, LauncherError> {
@@ -786,7 +812,7 @@ fn reconcile_with_download_workers(
     target: &dyn OperationTarget,
     download_workers: usize,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     progress: &mut ProgressAggregator,
 ) -> Result<HealthReport, LauncherError> {
     send_phase_with_progress(
@@ -826,7 +852,7 @@ fn prepare_runtime(
     request: OperationRequest,
     health: &HealthReport,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     dependencies: &Dependencies,
     progress: &mut ProgressAggregator,
 ) -> Result<(), LauncherError> {
@@ -861,7 +887,7 @@ fn reconcile(
     request: OperationRequest,
     target: &dyn OperationTarget,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     progress: &mut ProgressAggregator,
 ) -> Result<HealthReport, LauncherError> {
     send_phase_with_progress(
@@ -901,7 +927,7 @@ fn inspect(
     request: OperationRequest,
     target: &dyn OperationTarget,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     progress: &mut ProgressAggregator,
 ) -> Result<(HealthReport, Option<LocalInstallInspection>), LauncherError> {
     send_phase_with_progress(
@@ -943,7 +969,7 @@ fn verify(
     request: OperationRequest,
     target: &dyn OperationTarget,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     progress: &mut ProgressAggregator,
 ) -> Result<(HealthReport, Option<LocalInstallInspection>), LauncherError> {
     send_phase_with_progress(
@@ -985,7 +1011,7 @@ fn launch(
     request: OperationRequest,
     health: &HealthReport,
     cancellation: &CancellationToken,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
     dependencies: &Dependencies,
     progress: &mut ProgressAggregator,
 ) -> Result<(), LauncherError> {
@@ -1123,7 +1149,7 @@ fn progress_publisher<'a>(
     id: OperationId,
     request: OperationRequest,
     phase: OperationPhase,
-    events: &'a mpsc::Sender<RunEvent>,
+    events: &'a EventSender,
     progress: &'a mut ProgressAggregator,
 ) -> impl FnMut(OperationProgress) + 'a {
     move |event| {
@@ -1382,7 +1408,7 @@ fn publish_account(
     phase: OperationPhase,
     identity: AccountIdentity,
     health: Option<HealthReport>,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
 ) {
     log::info!("operation {id}: account presentation refreshed");
     let _ = events.send(RunEvent::snapshot(OperationSnapshot {
@@ -1404,7 +1430,7 @@ fn send_phase_with_progress(
     phase: OperationPhase,
     health: Option<HealthReport>,
     progress: &ProgressAggregator,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
 ) {
     log::debug!("operation {id} phase: {}", phase.label());
     let _ = events.send(RunEvent::snapshot(OperationSnapshot {
@@ -1429,7 +1455,7 @@ fn send_metadata(
     target: &dyn OperationTarget,
     local_installation: Option<LocalInstallInspection>,
     progress: Option<&ProgressAggregator>,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
 ) {
     let _ = events.send(RunEvent::snapshot(OperationSnapshot {
         operation_id: Some(id),
@@ -1450,7 +1476,7 @@ fn send_completed_with_metadata(
     health: HealthReport,
     target: &dyn OperationTarget,
     local_installation: Option<LocalInstallInspection>,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
 ) {
     log::info!("operation {id} completed: {}", request.label());
     let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
@@ -1466,7 +1492,7 @@ fn send_completed_with_metadata(
     })));
 }
 
-fn send_cancelled(id: OperationId, request: OperationRequest, events: &mpsc::Sender<RunEvent>) {
+fn send_cancelled(id: OperationId, request: OperationRequest, events: &EventSender) {
     log::info!("operation {id} cancelled: {}", request.label());
     let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
         operation_id: Some(id),
@@ -1485,7 +1511,7 @@ fn send_failed(
     id: OperationId,
     request: OperationRequest,
     failure: LauncherError,
-    events: &mpsc::Sender<RunEvent>,
+    events: &EventSender,
 ) {
     log::error!(
         "operation {id} failed [{}]: {}",
@@ -1584,7 +1610,7 @@ fn publish(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[derive(Clone)]
     struct ConcurrentTarget {
@@ -1698,7 +1724,8 @@ mod tests {
             })),
             ..Dependencies::default()
         };
-        let (events, _receiver) = mpsc::channel();
+        let (tx, _receiver) = mpsc::channel();
+        let events = EventSender { tx };
 
         resolve_and_reconcile_while_acquiring_runtime(
             1,
@@ -1785,7 +1812,8 @@ mod tests {
                 client: Some(runtime.clone()),
                 ..Dependencies::default()
             };
-            let (events, _receiver) = mpsc::channel();
+            let (tx, _receiver) = mpsc::channel();
+            let events = EventSender { tx };
             let cancellation = CancellationToken::new();
             let result = resolve_and_reconcile_while_acquiring_runtime(
                 1,
