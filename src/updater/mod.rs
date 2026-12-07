@@ -171,6 +171,21 @@ impl Updater {
         )
     }
 
+    pub fn inspect_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, LocalInstallInspection), LauncherError> {
+        health::inspect_with_local(
+            &self.paths.managed_root,
+            &self.paths.verification_cache,
+            &self.target,
+            health::VerificationMode::Quick,
+            cancellation,
+            progress,
+        )
+    }
+
     pub fn inspect_local(&self) -> Result<LocalInstallInspection, LauncherError> {
         let track =
             ReleaseTrack::from_state(self.target.channel.slug(), Some(&self.target.version_set))
@@ -188,6 +203,21 @@ impl Updater {
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError> {
         health::inspect(
+            &self.paths.managed_root,
+            &self.paths.verification_cache,
+            &self.target,
+            health::VerificationMode::Deep,
+            cancellation,
+            progress,
+        )
+    }
+
+    pub fn verify_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, LocalInstallInspection), LauncherError> {
+        health::inspect_with_local(
             &self.paths.managed_root,
             &self.paths.verification_cache,
             &self.target,

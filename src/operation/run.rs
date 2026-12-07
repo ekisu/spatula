@@ -33,12 +33,32 @@ pub trait OperationTarget: Send + Sync {
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError>;
 
+    fn inspect_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, Option<LocalInstallInspection>), LauncherError> {
+        let health = self.inspect(cancellation, progress)?;
+        let local = self.local_installation()?;
+        Ok((health, local))
+    }
+
     fn verify(
         &self,
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError> {
         self.inspect(cancellation, progress)
+    }
+
+    fn verify_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, Option<LocalInstallInspection>), LauncherError> {
+        let health = self.verify(cancellation, progress)?;
+        let local = self.local_installation()?;
+        Ok((health, local))
     }
 
     fn reconcile(
@@ -547,8 +567,8 @@ fn orchestrate(
         .resolver
         .as_deref()
         .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?;
-    let (target, resolved_local) = if request == OperationRequest::Run {
-        let target = resolve_and_reconcile_while_acquiring_runtime(
+    let target = if request == OperationRequest::Run {
+        resolve_and_reconcile_while_acquiring_runtime(
             id,
             request,
             resolver,
@@ -556,19 +576,17 @@ fn orchestrate(
             events,
             dependencies,
             &mut progress,
-        )?;
-        (target, None)
+        )?
     } else {
         resolve(id, request, resolver, cancellation, events, &mut progress)?
     };
 
     match request {
         OperationRequest::Inspect => {
-            let health = inspect(
+            let (health, local_installation) = inspect(
                 id,
                 request,
                 target.as_ref(),
-                Some(resolved_local.clone()),
                 cancellation,
                 events,
                 &mut progress,
@@ -578,7 +596,7 @@ fn orchestrate(
                 request,
                 health,
                 target.as_ref(),
-                resolved_local,
+                local_installation,
                 events,
             );
         }
@@ -602,11 +620,10 @@ fn orchestrate(
             );
         }
         OperationRequest::Verify => {
-            let health = verify(
+            let (health, local_installation) = verify(
                 id,
                 request,
                 target.as_ref(),
-                Some(resolved_local.clone()),
                 cancellation,
                 events,
                 &mut progress,
@@ -616,16 +633,15 @@ fn orchestrate(
                 request,
                 health,
                 target.as_ref(),
-                resolved_local,
+                local_installation,
                 events,
             );
         }
         OperationRequest::Run => {
-            let health = inspect(
+            let (health, _) = inspect(
                 id,
                 request,
                 target.as_ref(),
-                None,
                 cancellation,
                 events,
                 &mut progress,
@@ -650,11 +666,10 @@ fn orchestrate(
             )?;
         }
         OperationRequest::Launch => {
-            let health = inspect(
+            let (health, _) = inspect(
                 id,
                 request,
                 target.as_ref(),
-                Some(resolved_local),
                 cancellation,
                 events,
                 &mut progress,
@@ -686,7 +701,7 @@ fn resolve(
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     progress: &mut ProgressAggregator,
-) -> Result<(Box<dyn OperationTarget>, Option<LocalInstallInspection>), LauncherError> {
+) -> Result<Box<dyn OperationTarget>, LauncherError> {
     let target = {
         let mut resolving = progress_publisher(
             id,
@@ -699,18 +714,17 @@ fn resolve(
     }
     .map_err(|failure| cancelled_or(cancellation, failure))?;
     cancellation_point(cancellation)?;
-    let local_installation = target.local_installation()?;
     send_metadata(
         id,
         request,
         OperationPhase::ResolvingTarget,
         None,
         target.as_ref(),
-        local_installation.clone(),
+        None,
         Some(progress),
         events,
     );
-    Ok((target, local_installation))
+    Ok(target)
 }
 
 fn resolve_and_reconcile_while_acquiring_runtime(
@@ -734,8 +748,8 @@ fn resolve_and_reconcile_while_acquiring_runtime(
             }
             result
         });
-        let reconcile = resolve(id, request, resolver, cancellation, events, progress).and_then(
-            |(target, _)| {
+        let reconcile =
+            resolve(id, request, resolver, cancellation, events, progress).and_then(|target| {
                 reconcile_with_download_workers(
                     id,
                     request,
@@ -746,8 +760,7 @@ fn resolve_and_reconcile_while_acquiring_runtime(
                     progress,
                 )?;
                 Ok(target)
-            },
-        );
+            });
         if reconcile.is_err() {
             cancellation.cancel();
         }
@@ -887,11 +900,10 @@ fn inspect(
     id: OperationId,
     request: OperationRequest,
     target: &dyn OperationTarget,
-    cached_local: Option<Option<LocalInstallInspection>>,
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     progress: &mut ProgressAggregator,
-) -> Result<HealthReport, LauncherError> {
+) -> Result<(HealthReport, Option<LocalInstallInspection>), LauncherError> {
     send_phase_with_progress(
         id,
         request,
@@ -900,7 +912,7 @@ fn inspect(
         progress,
         events,
     );
-    let health = {
+    let (health, local_installation) = {
         let mut publisher = progress_publisher(
             id,
             request,
@@ -909,36 +921,31 @@ fn inspect(
             progress,
         );
         target
-            .inspect(cancellation, &mut publisher)
+            .inspect_with_local(cancellation, &mut publisher)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
     cancellation_point(cancellation)?;
-    let local_installation = match cached_local {
-        Some(local) => local,
-        None => target.local_installation()?,
-    };
     send_metadata(
         id,
         request,
         OperationPhase::VerifyingInstallation,
         Some(health.clone()),
         target,
-        local_installation,
+        local_installation.clone(),
         Some(progress),
         events,
     );
-    Ok(health)
+    Ok((health, local_installation))
 }
 
 fn verify(
     id: OperationId,
     request: OperationRequest,
     target: &dyn OperationTarget,
-    cached_local: Option<Option<LocalInstallInspection>>,
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     progress: &mut ProgressAggregator,
-) -> Result<HealthReport, LauncherError> {
+) -> Result<(HealthReport, Option<LocalInstallInspection>), LauncherError> {
     send_phase_with_progress(
         id,
         request,
@@ -947,7 +954,7 @@ fn verify(
         progress,
         events,
     );
-    let health = {
+    let (health, local_installation) = {
         let mut publisher = progress_publisher(
             id,
             request,
@@ -956,25 +963,21 @@ fn verify(
             progress,
         );
         target
-            .verify(cancellation, &mut publisher)
+            .verify_with_local(cancellation, &mut publisher)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
     cancellation_point(cancellation)?;
-    let local_installation = match cached_local {
-        Some(local) => local,
-        None => target.local_installation()?,
-    };
     send_metadata(
         id,
         request,
         OperationPhase::VerifyingInstallation,
         Some(health.clone()),
         target,
-        local_installation,
+        local_installation.clone(),
         Some(progress),
         events,
     );
-    Ok(health)
+    Ok((health, local_installation))
 }
 
 fn launch(

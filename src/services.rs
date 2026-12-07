@@ -447,6 +447,16 @@ impl OperationTarget for AuthenticatedUpdateTarget {
         self.updater.inspect(cancellation, progress)
     }
 
+    fn inspect_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, Option<crate::updater::LocalInstallInspection>), LauncherError> {
+        self.updater
+            .inspect_with_local(cancellation, progress)
+            .map(|(health, local)| (health, Some(local)))
+    }
+
     fn reconcile(
         &self,
         cancellation: &CancellationToken,
@@ -479,6 +489,16 @@ impl OperationTarget for AuthenticatedUpdateTarget {
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<HealthReport, LauncherError> {
         self.updater.verify(cancellation, progress)
+    }
+
+    fn verify_with_local(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(HealthReport, Option<crate::updater::LocalInstallInspection>), LauncherError> {
+        self.updater
+            .verify_with_local(cancellation, progress)
+            .map(|(health, local)| (health, Some(local)))
     }
 }
 
