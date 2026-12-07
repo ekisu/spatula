@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use zstd::stream::raw::Operation as _;
@@ -516,19 +516,48 @@ fn decode_zstd_into(
     }
 }
 
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl std::hash::Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(byte);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+#[derive(Default)]
+struct FastU64BuildHasher;
+
+impl std::hash::BuildHasher for FastU64BuildHasher {
+    type Hasher = FastU64Hasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastU64Hasher(0)
+    }
+}
+
 fn decode_zstd(encoded: &[u8], expected: usize) -> Result<Vec<u8>, LauncherError> {
-    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(encoded))
-        .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
-    let mut result = Vec::with_capacity(expected.min(16 * 1024 * 1024));
-    (&mut decoder)
-        .take(expected as u64 + 1)
-        .read_to_end(&mut result)
-        .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
-    if result.len() != expected
-        || decoder.finish().into_inner().position() as usize != encoded.len()
-    {
+    if expected > MAX_MANIFEST_BODY {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
+    let mut raw = zstd::stream::raw::Decoder::new()
+        .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+    let mut result = Vec::with_capacity(expected);
+    decode_zstd_into(&mut raw, encoded, expected, &mut result)?;
     Ok(result)
 }
 
@@ -583,7 +612,8 @@ fn parse_body(
             chunks,
         });
     }
-    let mut chunk_index = HashMap::with_capacity(total_chunks);
+    let mut chunk_index: HashMap<u64, RmanChunk, FastU64BuildHasher> =
+        HashMap::with_capacity_and_hasher(total_chunks, FastU64BuildHasher);
     for chunk in bundles.iter().flat_map(|bundle| &bundle.chunks) {
         if let Some(old) = chunk_index.insert(chunk.id, *chunk)
             && (old.compressed_size != chunk.compressed_size
@@ -618,16 +648,21 @@ fn parse_body(
         if count > MAX_TABLE_ENTRIES || count > body.len().saturating_sub(chunks_at + 4) / 8 {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
-        let mut ids = Vec::with_capacity(count);
-        for chunk_index in 0..count {
-            ids.push(reader.u64_at(chunks_at + 4 + chunk_index * 8)?);
-        }
+        let ids_start = chunks_at + 4;
+        let ids_slice = &body[ids_start..ids_start + count * 8];
+        let ids: Vec<u64> = ids_slice
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&bytes| u64::from_le_bytes(bytes))
+            .collect();
         let link = reader.optional_string(position, &fields, 9)?;
         raw_files.push((name, directory, mask, ids, link));
     }
 
     let dir_count = reader.table_len(offsets[3])?;
-    let mut directories = HashMap::with_capacity(dir_count);
+    let mut directories: HashMap<u64, (String, Option<u64>), FastU64BuildHasher> =
+        HashMap::with_capacity_and_hasher(dir_count, FastU64BuildHasher);
     for index in 0..dir_count {
         let position = reader.table_entry(offsets[3], index)?;
         let fields = reader.fields::<3>(position)?;
@@ -736,11 +771,12 @@ pub fn select_target_for(
         .collect();
     let total_refs: usize = selected.iter().map(|file| file.chunk_ids.len()).sum();
     let fast_sizes = (total_refs > 4096 && manifest.chunks.len() > 256).then(|| {
-        manifest
-            .chunks
-            .iter()
-            .map(|(&id, chunk)| (id, chunk.uncompressed_size))
-            .collect::<HashMap<u64, u32>>()
+        let mut sizes: HashMap<u64, u32, FastU64BuildHasher> =
+            HashMap::with_capacity_and_hasher(manifest.chunks.len(), FastU64BuildHasher);
+        for (&id, chunk) in &manifest.chunks {
+            sizes.insert(id, chunk.uncompressed_size);
+        }
+        sizes
     });
     let mut files = Vec::with_capacity(selected.len());
     for file in selected {
