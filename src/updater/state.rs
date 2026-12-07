@@ -157,6 +157,272 @@ where
     deserializer.deserialize_seq(VecVisitor)
 }
 
+struct FastJson<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FastJson<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    #[inline]
+    fn eat(&mut self, literal: &[u8]) -> bool {
+        if self.bytes[self.pos..].starts_with(literal) {
+            self.pos += literal.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn read_plain_string(&mut self) -> Option<String> {
+        if !self.eat(b"\"") {
+            return None;
+        }
+        let start = self.pos;
+        let rest = &self.bytes[start..];
+        for (idx, &b) in rest.iter().enumerate() {
+            if b == b'"' {
+                self.pos = start + idx + 1;
+                // All bytes in [start..start+idx] were verified ASCII [0x20..0x7F].
+                return std::str::from_utf8(&rest[..idx]).ok().map(str::to_owned);
+            }
+            if b == b'\\' || !(0x20..0x80).contains(&b) {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn read_string_array(&mut self) -> Option<Vec<String>> {
+        if !self.eat(b"[") {
+            return None;
+        }
+        let mut out = Vec::new();
+        if self.eat(b"]") {
+            return Some(out);
+        }
+        loop {
+            out.push(self.read_plain_string()?);
+            if self.eat(b",") {
+                continue;
+            }
+            if self.eat(b"]") {
+                return Some(out);
+            }
+            return None;
+        }
+    }
+
+    #[inline]
+    fn read_u64(&mut self) -> Option<u64> {
+        let rest = &self.bytes[self.pos..];
+        let &first = rest.first()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        if first == b'0' {
+            if rest.get(1).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            self.pos += 1;
+            return Some(0);
+        }
+        let mut acc = u64::from(first - b'0');
+        let mut idx = 1usize;
+        while let Some(&b) = rest.get(idx) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+            idx += 1;
+        }
+        self.pos += idx;
+        Some(acc)
+    }
+
+    fn read_hex_u64_array(&mut self) -> Option<Vec<u64>> {
+        if !self.eat(b"[") {
+            return None;
+        }
+        let mut out = Vec::new();
+        if self.eat(b"]") {
+            return Some(out);
+        }
+        loop {
+            let rest = &self.bytes[self.pos..];
+            if rest.len() < 18 || rest[0] != b'"' || rest[17] != b'"' {
+                return None;
+            }
+            let mut acc = 0u64;
+            let mut bad = 0u8;
+            for &b in &rest[1..17] {
+                let n = HEX_LUT[b as usize];
+                bad |= n;
+                acc = (acc << 4) | u64::from(n & 0x0F);
+            }
+            if bad & 0xF0 != 0 {
+                return None;
+            }
+            out.push(acc);
+            self.pos += 18;
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn read_u64_array(&mut self, capacity_hint: usize) -> Option<Vec<u64>> {
+        if !self.eat(b"[") {
+            return None;
+        }
+        let mut out = Vec::with_capacity(capacity_hint);
+        if self.eat(b"]") {
+            return Some(out);
+        }
+        loop {
+            out.push(self.read_u64()?);
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(out);
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn try_parse_fast_state(bytes: &[u8]) -> Option<InstallState> {
+    let mut r = FastJson::new(bytes);
+    if !r.eat(b"{\"schema\":") {
+        return None;
+    }
+    let schema = u32::try_from(r.read_u64()?).ok()?;
+    if !r.eat(b",\"product\":") {
+        return None;
+    }
+    let product = r.read_plain_string()?;
+    if !r.eat(b",\"patchline\":") {
+        return None;
+    }
+    let patchline = r.read_plain_string()?;
+    let version_set = if r.eat(b",\"version_set\":") {
+        Some(r.read_plain_string()?)
+    } else {
+        None
+    };
+    if !r.eat(b",\"release_id\":") {
+        return None;
+    }
+    let release_id = r.read_plain_string()?;
+    if !r.eat(b",\"release_version\":") {
+        return None;
+    }
+    let release_version = r.read_plain_string()?;
+    if !r.eat(b",\"manifest_sha256\":") {
+        return None;
+    }
+    let manifest_sha256 = r.read_plain_string()?;
+    if !r.eat(b",\"rman_version\":[") {
+        return None;
+    }
+    let rman_major = u16::try_from(r.read_u64()?).ok()?;
+    if !r.eat(b",") {
+        return None;
+    }
+    let rman_minor = u16::try_from(r.read_u64()?).ok()?;
+    if !r.eat(b"],\"selectors\":{\"locale\":") {
+        return None;
+    }
+    let locale = r.read_plain_string()?;
+    if !r.eat(b",\"components\":") {
+        return None;
+    }
+    let components = r.read_string_array()?;
+    if !r.eat(b"},\"excluded_paths\":") {
+        return None;
+    }
+    let excluded_paths = r.read_string_array()?;
+    if !r.eat(b",\"generation\":") {
+        return None;
+    }
+    let generation = r.read_plain_string()?;
+    if !r.eat(b",\"managed_files\":[") {
+        return None;
+    }
+    let mut managed_files = Vec::new();
+    if !r.eat(b"]") {
+        loop {
+            if !r.eat(b"{\"path\":") {
+                return None;
+            }
+            let path = r.read_plain_string()?;
+            if !r.eat(b",\"chunks\":") {
+                return None;
+            }
+            let chunks = r.read_hex_u64_array()?;
+            let chunk_sizes = if r.eat(b",\"chunk_sizes\":") {
+                Some(r.read_u64_array(chunks.len())?)
+            } else {
+                None
+            };
+            if !r.eat(b",\"flags\":") {
+                return None;
+            }
+            let flags = r.read_string_array()?;
+            if !r.eat(b",\"link\":null}") {
+                return None;
+            }
+            managed_files.push(StateFile {
+                path,
+                chunks,
+                chunk_sizes,
+                flags,
+                link: None,
+            });
+            match r.peek()? {
+                b',' => r.pos += 1,
+                b']' => {
+                    r.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    if !r.eat(b"}") || r.pos != bytes.len() {
+        return None;
+    }
+    Some(InstallState {
+        schema,
+        product,
+        patchline,
+        version_set,
+        release_id,
+        release_version,
+        manifest_sha256,
+        rman_version: [rman_major, rman_minor],
+        selectors: Selectors { locale, components },
+        excluded_paths,
+        generation,
+        managed_files,
+    })
+}
+
 pub(crate) struct StateFileRef<'a> {
     file: &'a StateFile,
 }
@@ -170,8 +436,11 @@ impl InstallState {
             return Err(LauncherError::of(FailureCode::UnsafePath));
         }
         let bytes = fs::read(path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        let state: Self = serde_json::from_slice(&bytes)
-            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        let state: Self = match try_parse_fast_state(&bytes) {
+            Some(state) => state,
+            None => serde_json::from_slice(&bytes)
+                .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?,
+        };
         state.validate()?;
         Ok(state)
     }
@@ -495,5 +764,31 @@ mod tests {
         assert!(state.matches_track(crate::channel::ReleaseTrack::live(
             crate::channel::LiveRegion::Br1
         )));
+    }
+
+    #[test]
+    fn fast_parser_matches_canonical_json_and_falls_back_on_non_canonical() {
+        let state = InstallState::for_target(&target(), "b".repeat(32));
+        let canonical = serde_json::to_vec(&state).unwrap();
+        let fast = try_parse_fast_state(&canonical).expect("canonical JSON should take fast path");
+        fast.validate().unwrap();
+        assert_eq!(
+            serde_json::to_vec(&fast).unwrap(),
+            canonical,
+            "fast-parsed state must round-trip identically"
+        );
+
+        let pretty = serde_json::to_vec_pretty(&state).unwrap();
+        assert!(try_parse_fast_state(&pretty).is_none());
+
+        let mut trailing = canonical.clone();
+        trailing.push(b' ');
+        assert!(try_parse_fast_state(&trailing).is_none());
+
+        let bad_hex = String::from_utf8(canonical)
+            .unwrap()
+            .replace("0000000000000001", "000000000000000Z");
+        assert!(try_parse_fast_state(bad_hex.as_bytes()).is_none());
+        assert!(serde_json::from_slice::<InstallState>(bad_hex.as_bytes()).is_err());
     }
 }
