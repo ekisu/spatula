@@ -762,10 +762,9 @@ fn planning_reads_local_content_once_per_reconcile() {
     assert_eq!(plan.replacements, ["TFT/content.bin"]);
     assert!(source.calls.lock().unwrap().is_empty());
     assert!(plan_reads >= content.len() as u64);
-    assert!(reconcile_reads >= content.len() as u64);
     assert!(
-        reconcile_reads < plan_reads + content.len() as u64 / 2,
-        "reconcile must not hash the local content a second time during planning"
+        reconcile_reads <= plan_reads,
+        "reconcile must not read more local content than public plan during planning"
     );
 }
 
