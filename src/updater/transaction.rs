@@ -350,29 +350,41 @@ fn plan_with_old_manifest(
         .collect::<BTreeMap<_, _>>();
     let mut result = UpdatePlan::default();
     let mut deferred_reusables = HashSet::new();
+    let mut eager_verify: Vec<(&str, &ManagedFile)> = Vec::new();
     for (key, file) in &target_files {
         let expected_chunks = file.chunks.iter().map(|chunk| chunk.id).collect::<Vec<_>>();
         let metadata_matches = old_files.get(key).is_some_and(|(_, chunks, flags)| {
             chunks == &expected_chunks && flags.iter().eq(file.flags.iter())
         });
-        let reusable = if !metadata_matches {
-            false
+        if !metadata_matches {
+            if old_files.contains_key(key) {
+                result.replacements.push(file.path.clone());
+            } else {
+                result.additions.push(file.path.clone());
+            }
         } else if matches!(clone_planning, ClonePlanning::DeferToStaging) {
             if file_matches_expected_size(&paths.managed_root.join(&file.path), file.size())? {
                 deferred_reusables.insert(file.path.clone());
-                true
+                result.reusable.push(file.path.clone());
+            } else if old_files.contains_key(key) {
+                result.replacements.push(file.path.clone());
             } else {
-                false
+                result.additions.push(file.path.clone());
             }
         } else {
-            verify_file(&paths.managed_root.join(&file.path), file, cancellation)?
-        };
-        if reusable {
-            result.reusable.push(file.path.clone());
-        } else if old_files.contains_key(key) {
-            result.replacements.push(file.path.clone());
-        } else {
-            result.additions.push(file.path.clone());
+            eager_verify.push((key.as_str(), file));
+        }
+    }
+    if !eager_verify.is_empty() {
+        let verified = verify_files_parallel(&paths.managed_root, &eager_verify, cancellation)?;
+        for ((key, file), is_valid) in eager_verify.into_iter().zip(verified) {
+            if is_valid {
+                result.reusable.push(file.path.clone());
+            } else if old_files.contains_key(key) {
+                result.replacements.push(file.path.clone());
+            } else {
+                result.additions.push(file.path.clone());
+            }
         }
     }
     result.removals = old_files
@@ -3118,6 +3130,68 @@ fn file_matches_expected_size(path: &Path, expected_size: u64) -> Result<bool, L
         Err(_) => return Err(LauncherError::of(FailureCode::Filesystem)),
     };
     Ok(metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == expected_size)
+}
+
+fn verify_files_parallel(
+    root: &Path,
+    candidates: &[(&str, &ManagedFile)],
+    cancellation: &CancellationToken,
+) -> Result<Vec<bool>, LauncherError> {
+    let workers = materialize_worker_count().min(candidates.len());
+    if workers <= 1 {
+        let mut results = Vec::with_capacity(candidates.len());
+        for &(_, file) in candidates {
+            cancellation_point(cancellation)?;
+            results.push(verify_file(&root.join(&file.path), file, cancellation)?);
+        }
+        return Ok(results);
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_unstable_by_key(|&idx| std::cmp::Reverse(candidates[idx].1.size()));
+    let results: Vec<AtomicBool> = (0..candidates.len())
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<LauncherError>> = Mutex::new(None);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let order = &order;
+            let results = &results;
+            let next = &next;
+            let failed = &failed;
+            let first_error = &first_error;
+            scope.spawn(move || {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&slot) = order.get(pos) else {
+                        break;
+                    };
+                    let (_, file) = candidates[slot];
+                    match cancellation_point(cancellation)
+                        .and_then(|()| verify_file(&root.join(&file.path), file, cancellation))
+                    {
+                        Ok(valid) => results[slot].store(valid, Ordering::Relaxed),
+                        Err(err) => {
+                            failed.store(true, Ordering::Release);
+                            let mut guard = first_error.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_error.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(results.into_iter().map(AtomicBool::into_inner).collect())
 }
 
 fn verify_file(
