@@ -18,6 +18,7 @@ use crate::operation::CancellationToken;
 
 const BROKER_ARGUMENT: &str = "--spatula-embedded-auth";
 const PROFILE_ENVIRONMENT: &str = "SPATULA_EMBEDDED_AUTH_PROFILE";
+const INTERACTIVE_ENVIRONMENT: &str = "SPATULA_EMBEDDED_AUTH_INTERACTIVE";
 const RIOT_AUTH_ORIGIN: &str = "https://auth.riotgames.com";
 const RIOT_SESSION_COOKIE: &str = "ssid";
 const WINDOW_SHOWN_TOKEN: &str = "spatula:window-shown";
@@ -38,6 +39,10 @@ impl AuthorizationBroker for EmbeddedBrowserBroker {
         let mut child = Command::new(executable)
             .arg(BROKER_ARGUMENT)
             .env(PROFILE_ENVIRONMENT, request.profile_path())
+            .env(
+                INTERACTIVE_ENVIRONMENT,
+                if request.is_interactive() { "1" } else { "0" },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -122,10 +127,11 @@ struct BrowserApplication {
     window: Option<Arc<Window>>,
     cookie_probe_pending: bool,
     shown_reported: bool,
+    interactive: bool,
 }
 
 impl BrowserApplication {
-    fn probe_session_cookies(&mut self) {
+    fn probe_session_cookies(&mut self, event_loop: &ActiveEventLoop) {
         let session_present = self
             .webview
             .as_ref()
@@ -136,8 +142,16 @@ impl BrowserApplication {
                     .any(|cookie| cookie.name() == RIOT_SESSION_COOKIE)
             });
         if !session_present {
+            self.reveal_or_exit(event_loop);
+        }
+    }
+
+    fn reveal_or_exit(&mut self, event_loop: &ActiveEventLoop) {
+        if self.interactive {
             self.reveal_window();
             self.report_window_shown();
+        } else {
+            event_loop.exit();
         }
     }
 
@@ -235,8 +249,7 @@ impl ApplicationHandler<BrowserEvent> for BrowserApplication {
             }
             BrowserEvent::Reveal => {
                 if self.callback.is_none() {
-                    self.reveal_window();
-                    self.report_window_shown();
+                    self.reveal_or_exit(event_loop);
                 }
             }
             BrowserEvent::Timeout => event_loop.exit(),
@@ -250,7 +263,7 @@ impl ApplicationHandler<BrowserEvent> for BrowserApplication {
         }
         if self.cookie_probe_pending {
             self.cookie_probe_pending = false;
-            self.probe_session_cookies();
+            self.probe_session_cookies(event_loop);
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
             Instant::now() + Duration::from_millis(10),
@@ -314,6 +327,7 @@ pub fn run_embedded_browser() -> i32 {
         window: None,
         cookie_probe_pending: true,
         shown_reported: false,
+        interactive: std::env::var_os(INTERACTIVE_ENVIRONMENT).is_some_and(|value| value == "1"),
     };
     if event_loop.run_app(&mut application).is_err() {
         return 1;

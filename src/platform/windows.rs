@@ -21,7 +21,10 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+use windows_sys::Win32::System::Threading::{
+    CREATE_NEW_PROCESS_GROUP, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, TerminateProcess,
+};
 
 use crate::client::{BootstrapState, LaunchArguments, PlatformError, StartupPlatform};
 
@@ -303,4 +306,114 @@ fn snapshot_contains(processes: &BTreeSet<u32>, wanted: &str) -> Result<bool, Pl
         available = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
     Ok(false)
+}
+
+pub fn is_managed_install_running(managed_root: &Path) -> bool {
+    !managed_install_process_ids(managed_root).is_empty()
+}
+
+pub fn is_managed_install_window_visible(managed_root: &Path) -> bool {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    let pids = managed_install_process_ids(managed_root);
+    if pids.is_empty() {
+        return false;
+    }
+
+    struct Context<'a> {
+        pids: &'a [u32],
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam as *mut Context<'_>) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if !ctx.pids.contains(&pid) {
+            return 1;
+        }
+        let mut rect: RECT = unsafe { zeroed() };
+        if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width >= 200 && height >= 200 {
+                ctx.found = true;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut ctx = Context {
+        pids: &pids,
+        found: false,
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut ctx as *mut Context<'_> as LPARAM);
+    }
+    ctx.found
+}
+
+pub fn stop_managed_install(managed_root: &Path) -> Result<(), PlatformError> {
+    for pid in managed_install_process_ids(managed_root) {
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !handle.is_null() {
+            let _ = unsafe { TerminateProcess(handle, 1) };
+            unsafe { CloseHandle(handle) };
+        }
+    }
+    Ok(())
+}
+
+fn managed_install_process_ids(managed_root: &Path) -> Vec<u32> {
+    let mut found = Vec::new();
+    let root_norm = managed_root
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return found;
+    }
+    let snapshot = Job(snapshot);
+    let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
+    entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+    let mut available = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
+    while available {
+        let length = entry
+            .szExeFile
+            .iter()
+            .position(|value| *value == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+        if name.eq_ignore_ascii_case("TFTClient-Win64-Shipping.exe")
+            || name.eq_ignore_ascii_case("TFTClient.exe")
+        {
+            let handle =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
+            if !handle.is_null() {
+                let mut buffer = vec![0u16; 1024];
+                let mut size = buffer.len() as u32;
+                let ok = unsafe {
+                    QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size)
+                } != 0;
+                unsafe { CloseHandle(handle) };
+                if ok {
+                    let image_path =
+                        String::from_utf16_lossy(&buffer[..size as usize]).to_ascii_lowercase();
+                    if image_path.starts_with(&root_norm) {
+                        found.push(entry.th32ProcessID);
+                    }
+                }
+            }
+        }
+        available = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
+    }
+    found
 }

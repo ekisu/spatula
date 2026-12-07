@@ -576,7 +576,12 @@ pub(crate) fn reconcile(
         target,
         health::VerificationMode::Quick,
         cancellation,
-        progress,
+        &mut |event| {
+            progress(OperationProgress {
+                stage: ProgressStage::Inspect,
+                ..event
+            })
+        },
     )?;
     log::debug!("reconcile: classification={:?}", current.classification);
     if current.classification == InstallationHealth::Current {
@@ -915,7 +920,12 @@ pub(crate) fn recover(
                 &journal.generation,
                 None,
                 cancellation,
-                progress,
+                &mut |event| {
+                    progress(OperationProgress {
+                        stage: ProgressStage::Inspect,
+                        ..event
+                    })
+                },
             )
             .is_ok()
             {

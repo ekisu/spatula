@@ -12,8 +12,8 @@ Persisted configuration, storage onboarding, local and authenticated install
 inspection, transactional reconciliation, embedded authorization, display-only
 account identity, managed Linux Wine preparation, direct launch, readiness
 supervision, Settings root replacement, and clear-sign-in-data are implemented.
-Account-derived Live-region confirmation and isolated Live install management
-are also implemented, including region-bound Live launch.
+Desktop sign-in selects PBE or region-bound Live from the Riot account. There
+is no manual channel selector.
 This does not promote live evidence: Windows execution, clean-machine support,
 repeatable interactive login/MFA, and broader release-transition acceptance
 remain incomplete.
@@ -63,11 +63,13 @@ links, Riot-tree conflicts, and bounded write/rename/delete access off the UI
 thread. Finishing setup saves preferences atomically and enters the home screen;
 it does not install, authenticate, or launch automatically.
 
-Preferences schema 2 persists the selected channel and optional Live region;
-schema 1 migrates to PBE. Live without a supported region is malformed. A
-persisted Live selection is inspectable at startup but must be reconfirmed from
-the authenticated account once per desktop process before install, update, or
-repair.
+Preferences schema 2 retains the last detected channel and optional Live
+region for configuration compatibility; neither these values nor the cached
+account presentation authorize a desktop operation. Sign-in must confirm the
+account via Riot `userinfo` before the desktop inspects the release or enables
+installation and play. `PBE1` routes to PBE; a supported regional platform
+routes to Live. Missing, conflicting, and unsupported values block setup.
+A different Live region cannot take over a region-pinned installation.
 
 Explicit environment mode is a read-only configuration source for CLI,
 development, and bounded experiments. It requires
@@ -78,14 +80,14 @@ environment-controlled root.
 
 Settings root replacement validates and prepares a new independent runtime before
 saving. Active operations prevent replacement. Failure before persistence leaves
-the old runtime intact; success activates a generation-isolated runtime and starts
-inspection of the destination. No installation, cache, browser profile,
+the old runtime intact; success activates a generation-isolated runtime and
+requires account confirmation at the destination. No installation, cache, browser profile,
 `account.json`, client state, or Wine prefix is migrated.
 
 ## Installation State
 
-Startup first performs local-only inspection of launcher ownership state, then an
-authenticated remote target resolution and health inspection. A locally recorded
+After desktop account confirmation, the launcher inspects local ownership,
+resolves the remote target, and checks the matching installation. A locally recorded
 version is display metadata, not proof that content is current. Only comparison
 and verification against the authenticated target may publish current/healthy.
 
@@ -100,9 +102,10 @@ The home action follows typed state:
 - network failure with owned state: retain the installed version while current
   status remains unknown.
 
-PBE and Live support the complete reconcile/authenticate/launch route. Live
-install, update, verify, repair, and launch require account confirmation and use
-region-bound RiotGamesApi settings. CLI Live operations also require an explicit
+PBE and Live support the complete reconcile/authenticate/launch route. Desktop
+launch obtains a fresh one-use authorization code after reconciliation and checks
+the resulting browser session against the confirmed account and track before
+starting the client. CLI Live operations still require an explicit
 `--region` and refuse it unless a fresh authenticated account probe returns the
 same region.
 One configured locale is used for trusted target selection and client settings;
@@ -123,21 +126,17 @@ renders the login page. Callback and page-load events drive this decision, not a
 timer.
 
 Launch authorization uses `teamfighttactics-client`, an authorization code, and
-S256 PKCE. The separate display identity read uses the dedicated profile and the
-`lol` implicit-flow claims only to obtain account id, game name, and tagline.
-After launch authorization closes its browser, this optional presentation flow
-overlaps client startup. It is joined before retrying authorization or completing
-the operation, so browser-profile use stays exclusive and failures remain
-non-fatal. Sign In still finishes the identity read before completing.
-Successful identity reads refresh `account.json`; startup may display the stored
-record before another auth operation runs. Profile existence alone never means an
-account is connected.
+S256 PKCE. Desktop sign-in uses the `lol` identity flow and holds its access
+token only in memory for the bounded Riot `userinfo` request. Its `sub` must
+equal the ID-token subject; the platform claims must agree when both are
+present. Successful desktop account setup refreshes the display-only
+`account.json` and keeps the confirmed account and track in memory.
 
-Live setup additionally uses the implicit flow's access token only in memory for
-the bounded Riot `userinfo` request. Its `sub` must equal the validated ID-token
-subject and its active platform must agree with the ID-token platform. Only then
-is a supported region presented for confirmation and `account.json` refreshed;
-tokens and raw responses are never persisted.
+After launch authorization closes its browser, the desktop checks the resulting
+session without prompting again. If it cannot confirm the same account and
+track, the code is discarded and the user can sign in again. The explicit CLI
+launch path retains its separate, optional presentation read. Tokens and raw
+responses are never persisted.
 
 The hidden-profile callback/window behavior is automated offline and was observed
 live in bounded hidden/reveal runs. Separately, one managed launcher run was

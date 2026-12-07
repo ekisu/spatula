@@ -33,6 +33,7 @@ pub struct BrokerRequest<'a> {
     profile_path: &'a Path,
     deadline: Instant,
     on_visible: Option<Box<dyn FnOnce() + Send>>,
+    interactive: bool,
 }
 
 impl BrokerRequest<'_> {
@@ -50,6 +51,10 @@ impl BrokerRequest<'_> {
 
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.interactive
     }
 
     /// Consumes the notification hook, fired once the embedded browser reveals its window and
@@ -96,6 +101,7 @@ pub fn acquire_authorization(
                 profile_path: profile.path(),
                 deadline,
                 on_visible,
+                interactive: true,
             },
             cancellation,
         )
@@ -146,6 +152,7 @@ pub fn acquire_identity(
                 profile_path: profile.path(),
                 deadline,
                 on_visible: None,
+                interactive: true,
             },
             cancellation,
         )
@@ -170,6 +177,7 @@ pub(crate) fn acquire_identity_credentials(
     profile: &OpaqueBrowserProfile,
     timeout: Duration,
     cancellation: &CancellationToken,
+    interactive: bool,
 ) -> Result<IdentityCredentials, AuthorizationFailure> {
     if cancellation.is_cancelled() {
         return Err(AuthorizationFailure::Cancelled);
@@ -191,6 +199,7 @@ pub(crate) fn acquire_identity_credentials(
                 profile_path: profile.path(),
                 deadline,
                 on_visible: None,
+                interactive,
             },
             cancellation,
         )

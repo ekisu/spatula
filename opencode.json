@@ -3,14 +3,5 @@
   "permissions": [
     { "action": "*", "resource": "*", "effect": "allow" }
   ],
-  "mcp": {
-    "egui": {
-      "type": "local",
-      "command": ["egui-mcp"],
-      "enabled": true,
-      "environment": {
-        "EGUI_MCP_LOG": "egui_mcp=info,warn"
-      }
-    }
-  }
+  "mcp": {}
 }

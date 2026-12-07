@@ -16,6 +16,22 @@ const MAX_LOCALE_LENGTH: usize = 32;
 const PREFERENCES_FILE_NAME: &str = "preferences.json";
 static UNIQUE_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnGameLaunch {
+    #[default]
+    MinimizeToTray,
+    KeepOpen,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloseWindowAction {
+    #[default]
+    SendToTray,
+    Quit,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LauncherPreferences {
     schema_version: u32,
@@ -24,6 +40,10 @@ pub struct LauncherPreferences {
     channel: TftChannel,
     #[serde(skip_serializing_if = "Option::is_none")]
     live_region: Option<LiveRegion>,
+    #[serde(default)]
+    on_game_launch: OnGameLaunch,
+    #[serde(default)]
+    close_action: CloseWindowAction,
 }
 
 impl LauncherPreferences {
@@ -43,6 +63,8 @@ impl LauncherPreferences {
             locale,
             channel: TftChannel::Pbe,
             live_region: None,
+            on_game_launch: OnGameLaunch::default(),
+            close_action: CloseWindowAction::default(),
         })
     }
 
@@ -61,19 +83,35 @@ impl LauncherPreferences {
             channel: Option<TftChannel>,
             #[serde(default)]
             live_region: Option<LiveRegion>,
+            #[serde(default)]
+            on_game_launch: Option<OnGameLaunch>,
+            #[serde(default)]
+            close_action: Option<CloseWindowAction>,
         }
 
         let stored: StoredPreferences =
             serde_json::from_slice(bytes).map_err(|_| PreferencesFailure::Malformed)?;
         match stored.schema_version {
-            1 if stored.channel.is_none() && stored.live_region.is_none() => {
+            1 if stored.channel.is_none()
+                && stored.live_region.is_none()
+                && stored.on_game_launch.is_none()
+                && stored.close_action.is_none() =>
+            {
                 Self::new(stored.data_root, stored.locale)
             }
-            PREFERENCES_SCHEMA_VERSION => Self::new(stored.data_root, stored.locale)?
-                .with_selection(
+            PREFERENCES_SCHEMA_VERSION => {
+                let mut prefs = Self::new(stored.data_root, stored.locale)?.with_selection(
                     stored.channel.ok_or(PreferencesFailure::Malformed)?,
                     stored.live_region,
-                ),
+                )?;
+                if let Some(on_game_launch) = stored.on_game_launch {
+                    prefs.on_game_launch = on_game_launch;
+                }
+                if let Some(close_action) = stored.close_action {
+                    prefs.close_action = close_action;
+                }
+                Ok(prefs)
+            }
             version => Err(PreferencesFailure::UnsupportedSchema(version)),
         }
     }
@@ -98,6 +136,14 @@ impl LauncherPreferences {
         self.live_region
     }
 
+    pub const fn on_game_launch(&self) -> OnGameLaunch {
+        self.on_game_launch
+    }
+
+    pub const fn close_action(&self) -> CloseWindowAction {
+        self.close_action
+    }
+
     pub const fn release_track(&self) -> ReleaseTrack {
         match (self.channel, self.live_region) {
             (TftChannel::Live, Some(region)) => ReleaseTrack::live(region),
@@ -118,11 +164,27 @@ impl LauncherPreferences {
         Ok(self)
     }
 
+    pub const fn with_on_game_launch(mut self, action: OnGameLaunch) -> Self {
+        self.on_game_launch = action;
+        self
+    }
+
+    pub const fn with_close_action(mut self, action: CloseWindowAction) -> Self {
+        self.close_action = action;
+        self
+    }
+
     pub fn with_data_root(
         &self,
         data_root: impl Into<PathBuf>,
     ) -> Result<Self, PreferencesFailure> {
-        Self::new(data_root, self.locale.clone())?.with_selection(self.channel, self.live_region)
+        Self::new(data_root, self.locale.clone())?
+            .with_selection(self.channel, self.live_region)
+            .map(|prefs| {
+                prefs
+                    .with_on_game_launch(self.on_game_launch)
+                    .with_close_action(self.close_action)
+            })
     }
 }
 
@@ -362,6 +424,10 @@ impl StorageLayout {
 
     pub fn cache(&self) -> PathBuf {
         self.data_root.join("cache")
+    }
+
+    pub fn seasonal_banner_cache(&self) -> PathBuf {
+        self.cache().join("seasonal-banner.jpg")
     }
 
     pub fn verification_cache(&self) -> PathBuf {
@@ -851,6 +917,51 @@ fn environment_directory(name: &str) -> Result<PathBuf, PreferencesFailure> {
         return Err(PreferencesFailure::UnsafePath);
     }
     Ok(path)
+}
+
+pub fn available_disk_space(path: &Path) -> Option<u64> {
+    let probe = path.ancestors().find(|ancestor| ancestor.exists())?;
+    available_disk_space_inner(probe)
+}
+
+#[cfg(unix)]
+fn available_disk_space_inner(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let avail = stat.f_bavail as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let block = stat.f_frsize as u64;
+    avail.checked_mul(block)
+}
+
+#[cfg(windows)]
+fn available_disk_space_inner(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free_bytes: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_bytes)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_disk_space_inner(_path: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(test)]

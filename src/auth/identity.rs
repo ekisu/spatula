@@ -431,6 +431,15 @@ mod tests {
     use super::{IdentityFailure, account_region_from_userinfo};
 
     #[test]
+    fn userinfo_reads_pbe_from_the_active_platform() {
+        let bytes = br#"{"sub":"fixture","lol_region":[
+            {"cpid":"BR1","active":false},{"cpid":"pbe1","active":true}
+        ]}"#;
+        let observation = account_region_from_userinfo(bytes, "fixture", Some("PBE1")).unwrap();
+        assert_eq!(observation.userinfo_platform.as_deref(), Some("PBE1"));
+    }
+
+    #[test]
     fn userinfo_region_is_bound_to_the_id_token_subject_and_platform() {
         let bytes = br#"{"sub":"account-a","lol":{"cpid":"br1"}}"#;
         let observation = account_region_from_userinfo(bytes, "account-a", Some("BR1")).unwrap();

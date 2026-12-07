@@ -285,6 +285,7 @@ fn inspect_tree_inner(
         .collect::<BTreeMap<_, _>>();
     let mut report = HealthReport::classified(InstallationHealth::Current);
     let mut completed = 0;
+    let mut hashed_any = false;
     let total = target.total_bytes();
 
     for (key, file) in &expected {
@@ -304,6 +305,7 @@ fn inspect_tree_inner(
                     candidate,
                     cancellation,
                     &mut completed,
+                    &mut hashed_any,
                     total,
                     progress,
                 )?;
@@ -364,12 +366,14 @@ enum FileVerification {
     Damaged,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_file(
     path: &Path,
     expected: &ManagedFile,
     cached: Option<&CacheEntry>,
     cancellation: &CancellationToken,
     completed: &mut u64,
+    hashed_any: &mut bool,
     total: u64,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<FileVerification, LauncherError> {
@@ -412,7 +416,11 @@ fn verify_file(
     if cached == Some(&entry) {
         *completed += expected.size();
         progress(OperationProgress {
-            stage: ProgressStage::Inspect,
+            stage: if *hashed_any {
+                ProgressStage::Verify
+            } else {
+                ProgressStage::Inspect
+            },
             completed: *completed,
             total: Some(total),
         });
@@ -429,6 +437,7 @@ fn verify_file(
         });
     }
 
+    *hashed_any = true;
     let mut file = BufReader::with_capacity(SEQUENTIAL_BUFFER, file);
     for (index, chunk) in expected.chunks.iter().enumerate() {
         if cancellation.is_cancelled() {
@@ -441,7 +450,7 @@ fn verify_file(
         let actual = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes"));
         *completed += chunk.size;
         progress(OperationProgress {
-            stage: ProgressStage::Inspect,
+            stage: ProgressStage::Verify,
             completed: *completed,
             total: Some(total),
         });
@@ -795,6 +804,105 @@ mod tests {
                 .load(&generation, &target.manifest_sha256)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn quick_inspection_reports_inspect_on_cache_hit_and_verify_when_hashing_disk() {
+        let temporary = TempDir::new().unwrap();
+        let root = temporary.path().join("managed");
+        let verification_cache = temporary.path().join("verification.sqlite3");
+        let generation = "3".repeat(32);
+        let first = b"first file";
+        let second = b"second file";
+        let first_digest = blake3::hash(first);
+        let second_digest = blake3::hash(second);
+        let target = TrustedTarget {
+            channel: crate::channel::TftChannel::Pbe,
+            version_set: "pbe-global".to_string(),
+            release_id: 1,
+            release_version: "rls-test".to_string(),
+            manifest_sha256: "b".repeat(64),
+            rman_version: [2, 1],
+            locale: "en_US".to_string(),
+            components: Vec::new(),
+            files: vec![
+                ManagedFile::new(
+                    "TFT/a.bin",
+                    vec![Chunk {
+                        id: u64::from_le_bytes(first_digest.as_bytes()[..8].try_into().unwrap()),
+                        size: first.len() as u64,
+                    }],
+                ),
+                ManagedFile::new(
+                    "TFT/b.bin",
+                    vec![Chunk {
+                        id: u64::from_le_bytes(second_digest.as_bytes()[..8].try_into().unwrap()),
+                        size: second.len() as u64,
+                    }],
+                ),
+            ],
+        };
+        fs::create_dir_all(root.join("TFT")).unwrap();
+        fs::write(root.join("TFT/a.bin"), first).unwrap();
+        fs::write(root.join("TFT/b.bin"), second).unwrap();
+
+        let mut cold_stages = Vec::new();
+        let cold = inspect_tree_cached(
+            &root,
+            &verification_cache,
+            &target,
+            &generation,
+            VerificationMode::Quick,
+            &CancellationToken::new(),
+            &mut |event| cold_stages.push(event.stage),
+        )
+        .unwrap();
+        assert_eq!(cold.classification, InstallationHealth::Current);
+        assert_eq!(cold_stages, [ProgressStage::Verify, ProgressStage::Verify]);
+
+        let mut warm_stages = Vec::new();
+        let warm = inspect_tree_cached(
+            &root,
+            &verification_cache,
+            &target,
+            &generation,
+            VerificationMode::Quick,
+            &CancellationToken::new(),
+            &mut |event| warm_stages.push(event.stage),
+        )
+        .unwrap();
+        assert_eq!(warm.classification, InstallationHealth::Current);
+        assert_eq!(
+            warm_stages,
+            [ProgressStage::Inspect, ProgressStage::Inspect]
+        );
+
+        // Invalidate only the first file's stamp; once hashing starts, the rest
+        // of the pass stays in Verify so the UI does not flicker back.
+        let conn = rusqlite::Connection::open(&verification_cache).unwrap();
+        conn.execute(
+            "UPDATE verified_files SET stamp = X'00' WHERE path = 'TFT/a.bin'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut partial_stages = Vec::new();
+        let partial = inspect_tree_cached(
+            &root,
+            &verification_cache,
+            &target,
+            &generation,
+            VerificationMode::Quick,
+            &CancellationToken::new(),
+            &mut |event| partial_stages.push(event.stage),
+        )
+        .unwrap();
+        assert_eq!(partial.classification, InstallationHealth::Current);
+        assert_eq!(
+            partial_stages,
+            [ProgressStage::Verify, ProgressStage::Verify]
         );
     }
 }

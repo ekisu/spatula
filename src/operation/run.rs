@@ -169,6 +169,22 @@ impl OperationService {
         Self::with_dependencies_inner(Dependencies::default())
     }
 
+    pub(crate) fn for_account_setup(
+        authorizer: Arc<dyn OperationAuthorizer>,
+        account: Option<AccountIdentity>,
+    ) -> Self {
+        Self::with_dependencies_and_snapshot(
+            Dependencies {
+                authorizer: Some(authorizer),
+                ..Dependencies::default()
+            },
+            OperationSnapshot {
+                account,
+                ..OperationSnapshot::idle()
+            },
+        )
+    }
+
     pub fn with_dependencies(
         resolver: Arc<dyn TargetResolver>,
         authorizer: Arc<dyn OperationAuthorizer>,
@@ -1269,11 +1285,13 @@ impl ProgressAggregator {
         completed: u64,
         total: Option<u64>,
     ) -> OperationProgress {
-        let Some(band) = self
-            .bands
-            .iter()
-            .find(|band| band.phase == phase && band.stage == stage)
-        else {
+        let Some(band) = self.bands.iter().find(|band| {
+            band.phase == phase
+                && (band.stage == stage
+                    || (phase == OperationPhase::VerifyingInstallation
+                        && stage == ProgressStage::Verify
+                        && band.stage == ProgressStage::Inspect))
+        }) else {
             return OperationProgress {
                 stage,
                 completed: self.last,
@@ -1945,5 +1963,39 @@ mod tests {
         let ping = aggregate.current();
         assert_eq!(ping.total, Some(PROGRESS_SCALE));
         assert!(ping.completed > 0);
+    }
+
+    #[test]
+    fn verifying_installation_verify_stage_maps_to_determinate_band() {
+        for request in [
+            OperationRequest::Inspect,
+            OperationRequest::Verify,
+            OperationRequest::Launch,
+        ] {
+            let mut aggregate = ProgressAggregator::new(request);
+            let resolved = aggregate.report(
+                OperationPhase::ResolvingTarget,
+                ProgressStage::Inspect,
+                1,
+                Some(1),
+            );
+            let half = aggregate.report(
+                OperationPhase::VerifyingInstallation,
+                ProgressStage::Verify,
+                50,
+                Some(100),
+            );
+            let done = aggregate.report(
+                OperationPhase::VerifyingInstallation,
+                ProgressStage::Verify,
+                100,
+                Some(100),
+            );
+            assert_eq!(half.stage, ProgressStage::Verify);
+            assert_eq!(half.total, Some(PROGRESS_SCALE));
+            assert!(half.completed > resolved.completed);
+            assert!(done.completed > half.completed);
+            assert_eq!(done.stage, ProgressStage::Verify);
+        }
     }
 }

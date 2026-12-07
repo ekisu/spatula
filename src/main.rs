@@ -37,19 +37,7 @@ fn main() {
     }
 
     log::info!("starting spatula launcher");
-
-    let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([700.0, 640.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Spatula",
-        native_options,
-        Box::new(|cc| Ok(Box::new(spatula::app::App::new(cc)))),
-    )
-    .expect("Spatula window should open");
+    spatula::app::run_desktop();
 }
 
 const CLI_USAGE: &str = "usage: spatula --cli <ensure|verify|repair|update|run|launch|clear-sign-in-data|probe-account-region> [--channel pbe|live] [--region REGION]";

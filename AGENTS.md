@@ -15,20 +15,24 @@ product implementation derived from validated experiments in the
 
 The launcher presents a safe user interface for choosing a
 launcher-managed installation, checking its health, installing or repairing the
-current trusted release, completing interactive browser authentication, and
-opening TFTClient. Once the operation-owned shipping process is running,
-Spatula hands off responsibility and TFTClient owns all later behavior.
-Handoff does not assert authorization, frontend or game readiness.
+current trusted release, completing interactive browser authentication,
+opening TFTClient, tracking the running client session (`Running` + `Stop`),
+and integrating with the OS system tray. Spatula still does not own frontend
+UI, matchmaking, or gameplay inside TFTClient.
 
 ## Current Stage
 
-- This is a working eframe/egui desktop launcher with persisted configuration,
-  trusted install/update/verification, embedded authentication, managed Linux
-  Wine preparation, direct launch, and startup supervision. Windows and broader
-  live acceptance remain incomplete. Keep the native eframe window rather than
+- This is a working [Rune](https://github.com/anomalyco/rune) GPU-rendered
+  desktop launcher with persisted configuration, trusted install/update/
+  verification, embedded authentication with silent session resume, dynamic
+  seasonal artwork + timeless Runeterra fallback, managed Linux Wine
+  preparation, direct launch, startup supervision, running-game lifecycle
+  tracking (`Stop`), and native system tray integration. Windows and broader
+  live acceptance remain incomplete. Keep the native Rune window rather than
   replacing it with a webview renderer unless a demonstrated blocker requires
   revisiting that choice.
-- eframe/egui is pinned to `0.35.0`; keep its crate versions aligned.
+- Rune is pinned to an explicit Git revision in `Cargo.toml` alongside its
+  patched `winit = "=0.30.13"` matching `wry = "=0.55.1"`.
 - Rust comes from devenv's nightly channel (used to enable the Cranelift codegen
   backend for fast dev builds) and the generated lock file makes each
   checked-out environment reproducible. Test/release builds still run on the
@@ -121,10 +125,10 @@ Handoff does not assert authorization, frontend or game readiness.
   it; do not add exported HTML prototypes or duplicate static design
   specifications to the repository. Keep MCP authentication in user-level
   configuration or the environment; never commit its token.
-- Keep the Doop canvas and the native egui implementation synchronized when
-  changing the interface. Product, security, and operation-state behavior
-  documented in this repository remains authoritative where it constrains a
-  visual design.
+- Keep the Doop canvas (authoritative page `V2 · Spatula Launcher`, page ID
+  `u1xRPkogSa`) and the native Rune implementation synchronized when changing
+  the interface. Product, security, and operation-state behavior documented in
+  this repository remains authoritative where it constrains a visual design.
 - The launcher targets desktop window sizes and does not maintain a separate
   narrow layout. Verify design changes at the `1100x720` default and `700x640`
   minimum sizes represented in Doop and implemented by the native window.
@@ -141,47 +145,29 @@ check-fast     # fast compiler pass with the development feature set
 lint           # lint all targets with the development feature set
 test-dev       # run tests with the development feature set
 check          # format, lint, and test
-sweep          # prune stale build/incremental variant dirs (--dry-run to preview)
 ```
 
 Use these wrappers instead of invoking development Cargo commands directly so
 `inspection` remains enabled consistently and Cargo can reuse its build cache.
-`dev`, `test-dev`, and `check` also run `sweep` on success: the devenv
-cranelift/wild layout duplicates `build/<pkg>/<hash>/` and
-`incremental/<pkg>-<hash>/` per feature/profile/rustc combination, and
-cargo-sweep cannot prune them (it only reads `.fingerprint/` + `deps/`, which
-this layout does not produce). `sweep` keeps the newest `SWEEP_KEEP` (default
-2) variants per package/target and deletes the rest. Use `cargo build --release`
-when validating release packaging behavior; release builds do not enable
-`inspection`.
+Use `cargo build --release` when validating release packaging behavior; release
+builds do not enable `inspection`.
 
 ## UI Inspection
 
-- The project configures `egui_mcp` from `rerun-io/kittest_inspector` for live
-  UI inspection. Install the pinned server inside the devenv environment with
-  `cargo install --locked egui_mcp --version 0.1.0` if the configured binary is
-  absent, then restart OpenCode so it reloads `opencode.json`.
-- The development wrappers enable the Cargo `inspection` feature consistently.
-  `dev` also sets `EGUI_INSPECTION=1`; the app listens only on
-  `127.0.0.1:5719`. Normal and release builds do not enable the inspection
-  feature.
-- Run `dev`, keep the native window visible, and attach the `egui` MCP before
-  interacting with the app. Screenshots require a rendered, non-minimized
-  window; use `xdotool search --name Spatula windowactivate` on this Linux test
-  host if the inspector reports that the app is not painting.
-- Iterate in an observe, act, verify loop. Prefer accessibility-tree IDs or
-  content locators over raw coordinates, wait for animations to settle after
-  actions, and verify both the `1100x720` default and `700x640` minimum layouts.
-- Stopping and relaunching the running app for a fresh state must never match the
-  agent shell itself: its working directory and devenv paths may contain
-  "spatula". Use the exact process name match only, never a
-  substring/full-command match:
-  `for p in $(pgrep -x spatula); do kill "$p"; done`. This matches only processes
-  whose `comm` is exactly `spatula`; it does not match wrapper shells whose
-  `comm` is `bash`. Do not use `pkill -f spatula`.
-  The host-specific background relaunch command is in `AGENTS.local.md`. The
-  egui MCP server reconnects on `tools.egui.attach`, but disconnect first if the
-  app was relaunched.
+- The development wrappers enable the Cargo `inspection` feature, which maps to
+  `rune/tooling`. Normal and release builds do not enable `inspection`.
+- Render deterministic headless PNG snapshots and accessibility/layout trees of
+  any built-in scene (`signed-out`, `checking`, `install`, `install-prompt`,
+  `updating`, `ready`, `starting`, `running`, `popovers`, `settings`,
+  `branches`) without opening a window or hitting Riot services:
+  `dev --scene ready --size 1100x720 --snap /tmp/ready-1100.png` and
+  `dev --scene ready --size 700x640 --snap /tmp/ready-700.png` (or `--tree`
+  for the element/accessibility JSON dump).
+- Verify visual changes at both the `1100x720` default and `700x640` minimum
+  sizes and back interactive flows with `rune::Runtime` unit tests.
+- Stopping a live running app must never match the agent shell itself: use the
+  exact process name match only (`for p in $(pgrep -x spatula); do kill "$p"; done`),
+  never `pkill -f spatula`.
 - Keep UI-only inspection offline: do not click actions that install, repair,
   authenticate, or launch TFTClient unless the task explicitly authorizes that
   live operation.

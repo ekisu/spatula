@@ -364,6 +364,290 @@ impl Drop for NativePlatform {
     }
 }
 
+pub fn is_managed_prefix_running(prefix: &Path) -> bool {
+    !shipping_process_ids(Path::new("/proc"), prefix, &launch_environment()).is_empty()
+}
+
+/// Best-effort hint for whether a visible TFT window belonging to `prefix` has
+/// opened on the current X11/XWayland display. Used solely to time hiding the
+/// launcher to the system tray; never gates supervision or terminates the game.
+pub fn is_managed_prefix_window_visible(prefix: &Path) -> bool {
+    if !is_managed_prefix_running(prefix) {
+        return false;
+    }
+    let pids = prefix_process_ids(prefix);
+    x11_has_visible_tft_window(&pids)
+}
+
+fn x11_has_visible_tft_window(prefix_pids: &[u32]) -> bool {
+    use std::ffi::{CStr, CString, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+    use std::ptr::{null, null_mut};
+    use std::sync::Mutex;
+    use x11_dl::xlib;
+
+    static X11_PROBE_LOCK: Mutex<()> = Mutex::new(());
+    unsafe extern "C" fn ignore_x11_error(
+        _display: *mut xlib::Display,
+        _error: *mut xlib::XErrorEvent,
+    ) -> c_int {
+        0
+    }
+
+    let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(xlib) = xlib::Xlib::open() else {
+        return false;
+    };
+    let display = unsafe { (xlib.XOpenDisplay)(null()) };
+    if display.is_null() {
+        return false;
+    }
+
+    struct DisplayGuard<'a> {
+        xlib: &'a xlib::Xlib,
+        display: *mut xlib::Display,
+        prev_handler:
+            Option<unsafe extern "C" fn(*mut xlib::Display, *mut xlib::XErrorEvent) -> c_int>,
+    }
+    impl Drop for DisplayGuard<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                (self.xlib.XSetErrorHandler)(self.prev_handler);
+                (self.xlib.XCloseDisplay)(self.display);
+            }
+        }
+    }
+
+    let prev_handler = unsafe { (xlib.XSetErrorHandler)(Some(ignore_x11_error)) };
+    let _display_guard = DisplayGuard {
+        xlib: &xlib,
+        display,
+        prev_handler,
+    };
+
+    let intern = |name: &str| -> xlib::Atom {
+        let Ok(cstr) = CString::new(name) else {
+            return 0;
+        };
+        unsafe { (xlib.XInternAtom)(display, cstr.as_ptr(), xlib::True) }
+    };
+
+    let root = unsafe { (xlib.XDefaultRootWindow)(display) };
+    let net_client_list = intern("_NET_CLIENT_LIST");
+    let net_wm_pid = intern("_NET_WM_PID");
+    let net_wm_name = intern("_NET_WM_NAME");
+    let utf8_string = intern("UTF8_STRING");
+
+    let mut windows: Vec<xlib::Window> = Vec::new();
+    if net_client_list != 0 {
+        let mut actual_type: xlib::Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut prop: *mut c_uchar = null_mut();
+        let status = unsafe {
+            (xlib.XGetWindowProperty)(
+                display,
+                root,
+                net_client_list,
+                0,
+                4096,
+                xlib::False,
+                xlib::XA_WINDOW,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            )
+        };
+        if status == xlib::Success as c_int && !prop.is_null() && actual_format == 32 {
+            let slice =
+                unsafe { std::slice::from_raw_parts(prop as *const c_ulong, nitems as usize) };
+            windows.extend_from_slice(slice);
+        }
+        if !prop.is_null() {
+            unsafe { (xlib.XFree)(prop as *mut c_void) };
+        }
+    }
+
+    if windows.is_empty() {
+        let mut root_ret: xlib::Window = 0;
+        let mut parent_ret: xlib::Window = 0;
+        let mut children: *mut xlib::Window = null_mut();
+        let mut nchildren: c_uint = 0;
+        let ok = unsafe {
+            (xlib.XQueryTree)(
+                display,
+                root,
+                &mut root_ret,
+                &mut parent_ret,
+                &mut children,
+                &mut nchildren,
+            )
+        };
+        if ok != 0 && !children.is_null() {
+            let slice = unsafe { std::slice::from_raw_parts(children, nchildren as usize) };
+            windows.extend_from_slice(slice);
+            unsafe { (xlib.XFree)(children as *mut c_void) };
+        }
+    }
+
+    for win in windows {
+        let mut attrs: xlib::XWindowAttributes = unsafe { std::mem::zeroed() };
+        if unsafe { (xlib.XGetWindowAttributes)(display, win, &mut attrs) } == 0 {
+            continue;
+        }
+        if attrs.map_state != xlib::IsViewable || attrs.width < 200 || attrs.height < 200 {
+            continue;
+        }
+
+        // 1. Check _NET_WM_PID against managed prefix PIDs
+        if net_wm_pid != 0 {
+            let mut actual_type: xlib::Atom = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop: *mut c_uchar = null_mut();
+            let status = unsafe {
+                (xlib.XGetWindowProperty)(
+                    display,
+                    win,
+                    net_wm_pid,
+                    0,
+                    1,
+                    xlib::False,
+                    xlib::XA_CARDINAL,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop,
+                )
+            };
+            let pid_matched = if status == xlib::Success as c_int
+                && !prop.is_null()
+                && actual_format == 32
+                && nitems >= 1
+            {
+                let pid = unsafe { *(prop as *const c_ulong) } as u32;
+                prefix_pids.contains(&pid)
+            } else {
+                false
+            };
+            if !prop.is_null() {
+                unsafe { (xlib.XFree)(prop as *mut c_void) };
+            }
+            if pid_matched {
+                return true;
+            }
+        }
+
+        // 2. Check WM_CLASS (works inside steam-run PID namespaces where _NET_WM_PID is local)
+        let mut class_hint: xlib::XClassHint = unsafe { std::mem::zeroed() };
+        let (mut res_name, mut res_class) = (String::new(), String::new());
+        if unsafe { (xlib.XGetClassHint)(display, win, &mut class_hint) } != 0 {
+            if !class_hint.res_name.is_null() {
+                res_name = unsafe { CStr::from_ptr(class_hint.res_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { (xlib.XFree)(class_hint.res_name as *mut c_void) };
+            }
+            if !class_hint.res_class.is_null() {
+                res_class = unsafe { CStr::from_ptr(class_hint.res_class) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { (xlib.XFree)(class_hint.res_class as *mut c_void) };
+            }
+        }
+
+        // 3. Check _NET_WM_NAME / WM_NAME
+        let mut title = String::new();
+        if net_wm_name != 0 && utf8_string != 0 {
+            let mut actual_type: xlib::Atom = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop: *mut c_uchar = null_mut();
+            let status = unsafe {
+                (xlib.XGetWindowProperty)(
+                    display,
+                    win,
+                    net_wm_name,
+                    0,
+                    256 as c_long,
+                    xlib::False,
+                    utf8_string,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop,
+                )
+            };
+            if status == xlib::Success as c_int && !prop.is_null() && actual_format == 8 {
+                let bytes = unsafe { std::slice::from_raw_parts(prop, nitems as usize) };
+                title = String::from_utf8_lossy(bytes).into_owned();
+            }
+            if !prop.is_null() {
+                unsafe { (xlib.XFree)(prop as *mut c_void) };
+            }
+        }
+        if title.is_empty() {
+            let mut raw_title = null_mut();
+            if unsafe { (xlib.XFetchName)(display, win, &mut raw_title) } != 0
+                && !raw_title.is_null()
+            {
+                title = unsafe { CStr::from_ptr(raw_title) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { (xlib.XFree)(raw_title as *mut c_void) };
+            }
+        }
+
+        if window_matches_tft(&res_name, &res_class, &title) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn window_matches_tft(res_name: &str, res_class: &str, title: &str) -> bool {
+    let class_hit = [res_name, res_class].iter().any(|value| {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("tftclient-win64-shipping") || lower == "tftclient.exe"
+    });
+    let title_hit =
+        title.eq_ignore_ascii_case("Teamfight Tactics") || title.eq_ignore_ascii_case("TFT");
+    class_hit || title_hit
+}
+
+pub fn stop_managed_prefix(prefix: &Path) -> Result<(), PlatformError> {
+    let pids = prefix_process_ids(prefix);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for pid in pids {
+        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+            log::debug!("stop_managed_prefix: process {pid} not present");
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = prefix_process_ids(prefix);
+        if remaining.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            for pid in remaining {
+                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
     prefix_process_ids_in(Path::new("/proc"), prefix)
 }
@@ -481,6 +765,18 @@ mod tests {
     use super::*;
     use crate::client::{ClientSettingsPaths, RiotGamesApiSettings};
     use tempfile::TempDir;
+
+    #[test]
+    fn tft_window_matcher_identifies_shipping_class_or_title() {
+        assert!(window_matches_tft(
+            "tftclient-win64-shipping.exe",
+            "tftclient-win64-shipping.exe",
+            ""
+        ));
+        assert!(window_matches_tft("", "", "Teamfight Tactics"));
+        assert!(!window_matches_tft("spatula", "Spatula", "Spatula"));
+        assert!(!window_matches_tft("explorer.exe", "explorer.exe", ""));
+    }
 
     #[test]
     fn shipping_detection_requires_the_owned_prefix_and_executable_argument() {

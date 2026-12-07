@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use spatula::channel::{LiveRegion, ReleaseTrack, TftChannel};
 use spatula::config::{
-    CapabilitySources, ConfigurationSource, FilePreferencesStore, LauncherPaths,
-    LauncherPreferences, MAX_PREFERENCES_BYTES, PREFERENCES_SCHEMA_VERSION, PreferencesFailure,
-    PreferencesLoad, PreferencesStore, RuntimeConfig, StorageLayout,
+    CapabilitySources, CloseWindowAction, ConfigurationSource, FilePreferencesStore, LauncherPaths,
+    LauncherPreferences, MAX_PREFERENCES_BYTES, OnGameLaunch, PREFERENCES_SCHEMA_VERSION,
+    PreferencesFailure, PreferencesLoad, PreferencesStore, RuntimeConfig, StorageLayout,
 };
 use tempfile::TempDir;
 
@@ -321,4 +321,28 @@ fn launcher_paths_no_longer_honors_a_riot_games_escape() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn tray_preferences_default_and_round_trip_without_breaking_existing_schema_two() {
+    let temporary = TempDir::new().unwrap();
+    let root = selected_root(&temporary);
+
+    // Existing schema-2 JSON without tray fields still loads cleanly with defaults.
+    let existing = LauncherPreferences::from_json(
+        format!(
+            r#"{{"schema_version":2,"data_root":"{}","locale":"en_US","channel":"pbe"}}"#,
+            root.display()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(existing.on_game_launch(), OnGameLaunch::MinimizeToTray);
+    assert_eq!(existing.close_action(), CloseWindowAction::SendToTray);
+
+    let customized = existing
+        .with_on_game_launch(OnGameLaunch::KeepOpen)
+        .with_close_action(CloseWindowAction::Quit);
+    let encoded = serde_json::to_vec(&customized).unwrap();
+    assert_eq!(LauncherPreferences::from_json(&encoded), Ok(customized));
 }

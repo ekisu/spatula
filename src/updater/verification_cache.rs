@@ -8,6 +8,11 @@ use crate::error::{FailureCode, LauncherError};
 
 const SCHEMA_VERSION: i64 = 1;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const UNIX_FSID_STAMP_TAG: u8 = 1;
+#[cfg(unix)]
+const UNIX_DEV_STAMP_TAG: u8 = 2;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CacheEntry {
     pub(crate) size: u64,
@@ -208,17 +213,66 @@ impl VerificationCache {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn filesystem_id(
+    file: &fs::File,
+) -> Result<Option<[u8; std::mem::size_of::<libc::fsid_t>()]>, LauncherError> {
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::unix::io::AsRawFd;
+
+    let mut stat = MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `file` owns a valid open descriptor and `stat` points to a
+    // properly aligned `libc::statfs` buffer.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } == 0 {
+        // SAFETY: `fstatfs` succeeded and `stat` was zero-initialized.
+        let stat = unsafe { stat.assume_init() };
+        let mut fsid = [0u8; size_of::<libc::fsid_t>()];
+        // SAFETY: `stat.f_fsid` is an initialized POD value of `size_of::<libc::fsid_t>()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&stat.f_fsid as *const libc::fsid_t).cast::<u8>(),
+                fsid.as_mut_ptr(),
+                fsid.len(),
+            );
+        }
+        return Ok(fsid.iter().any(|&byte| byte != 0).then_some(fsid));
+    }
+
+    let error = std::io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+        return Ok(None);
+    }
+    Err(LauncherError::of(FailureCode::Filesystem)
+        .caused_by(error)
+        .note("reading filesystem identity via fstatfs"))
+}
+
 pub(crate) fn metadata_stamp(
     file: &fs::File,
     metadata: &fs::Metadata,
 ) -> Result<Vec<u8>, LauncherError> {
-    let mut stamp = Vec::with_capacity(56);
+    let mut stamp = Vec::with_capacity(57);
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
 
-        stamp.extend_from_slice(&metadata.dev().to_le_bytes());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(fsid) = filesystem_id(file)? {
+            stamp.push(UNIX_FSID_STAMP_TAG);
+            stamp.extend_from_slice(&fsid);
+        } else {
+            stamp.push(UNIX_DEV_STAMP_TAG);
+            stamp.extend_from_slice(&metadata.dev().to_le_bytes());
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = file;
+            stamp.push(UNIX_DEV_STAMP_TAG);
+            stamp.extend_from_slice(&metadata.dev().to_le_bytes());
+        }
+
         stamp.extend_from_slice(&metadata.ino().to_le_bytes());
         stamp.extend_from_slice(&metadata.len().to_le_bytes());
         stamp.extend_from_slice(&metadata.mtime().to_le_bytes());
@@ -250,8 +304,65 @@ pub(crate) fn metadata_stamp(
         stamp.extend_from_slice(&metadata.file_size().to_le_bytes());
     }
 
-    #[cfg(not(windows))]
-    let _ = file;
+    #[cfg(not(any(unix, windows)))]
+    let _ = (file, metadata);
 
     Ok(stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn unsupported_future_schema_fails_closed() {
+        let temporary = TempDir::new().unwrap();
+        let db_path = temporary.path().join("verification.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+
+        let err = VerificationCache::open(&db_path).err().unwrap();
+        assert_eq!(err.classification(), FailureCode::Filesystem);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unix_stamp_is_tagged_and_tracks_file_changes() {
+        use std::fs::File;
+
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("sample.bin");
+        fs::write(&path, b"hello").unwrap();
+
+        let first_file = File::open(&path).unwrap();
+        let first_meta = first_file.metadata().unwrap();
+        let first_stamp = metadata_stamp(&first_file, &first_meta).unwrap();
+
+        let second_file = File::open(&path).unwrap();
+        let second_meta = second_file.metadata().unwrap();
+        let second_stamp = metadata_stamp(&second_file, &second_meta).unwrap();
+
+        assert_eq!(first_stamp, second_stamp);
+        let expected_tag = if filesystem_id(&first_file).unwrap().is_some() {
+            UNIX_FSID_STAMP_TAG
+        } else {
+            UNIX_DEV_STAMP_TAG
+        };
+        assert_eq!(first_stamp[0], expected_tag);
+        assert_eq!(
+            first_stamp.len(),
+            1 + std::mem::size_of::<libc::fsid_t>().max(8) + 48
+        );
+
+        fs::write(&path, b"hello world").unwrap();
+        let changed_file = File::open(&path).unwrap();
+        let changed_meta = changed_file.metadata().unwrap();
+        let changed_stamp = metadata_stamp(&changed_file, &changed_meta).unwrap();
+        assert_ne!(first_stamp, changed_stamp);
+    }
 }

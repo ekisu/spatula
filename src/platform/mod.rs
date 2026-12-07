@@ -8,9 +8,15 @@ mod windows;
 
 pub use browser::{EmbeddedBrowserBroker, is_embedded_browser_invocation, run_embedded_browser};
 #[cfg(target_os = "linux")]
-pub use linux::{NativePlatform, NativeProcess};
+pub use linux::{
+    NativePlatform, NativeProcess, is_managed_prefix_running, is_managed_prefix_window_visible,
+    stop_managed_prefix,
+};
 #[cfg(windows)]
-pub use windows::{NativePlatform, NativeProcess};
+pub use windows::{
+    NativePlatform, NativeProcess, is_managed_install_running, is_managed_install_window_visible,
+    stop_managed_install,
+};
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("Spatula currently implements startup only for Windows and Linux");

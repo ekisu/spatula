@@ -460,6 +460,7 @@ pub struct BrokerOperationAuthorizer {
     profile: OpaqueBrowserProfile,
     timeout: Duration,
     store: AccountIdentityStore,
+    expected_account: Option<(AccountIdentity, ReleaseTrack)>,
 }
 
 impl BrokerOperationAuthorizer {
@@ -474,6 +475,7 @@ impl BrokerOperationAuthorizer {
             profile,
             timeout,
             store,
+            expected_account: None,
         }
     }
 }
@@ -484,20 +486,44 @@ impl OperationAuthorizer for BrokerOperationAuthorizer {
         cancellation: &CancellationToken,
         on_visible: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<OperationAuthorization, AuthorizationFailure> {
-        acquire_authorization(
+        let key = acquire_authorization(
             self.broker.as_ref(),
             &self.profile,
             self.timeout,
             cancellation,
             on_visible,
-        )
-        .map(|key| Box::new(key) as OperationAuthorization)
+        )?;
+        if let Some((expected, track)) = &self.expected_account {
+            // The launch browser may have asked the user to sign in again.
+            // Check its resulting session before handing the code to TFTClient.
+            let (identity, observation) = observe_account(
+                self.broker.as_ref(),
+                &self.profile,
+                self.timeout.min(Duration::from_secs(60)),
+                cancellation,
+                false,
+            )
+            .map_err(|_| {
+                AuthorizationFailure::Identity(crate::auth::IdentityFailure::MissingClaims)
+            })?;
+            if identity.account_id != expected.account_id
+                || release_track_from_observation(&observation).ok() != Some(*track)
+            {
+                return Err(AuthorizationFailure::Identity(
+                    crate::auth::IdentityFailure::MissingClaims,
+                ));
+            }
+        }
+        Ok(Box::new(key))
     }
 
     fn identity(
         &self,
         cancellation: &CancellationToken,
     ) -> Result<AccountIdentity, AuthorizationFailure> {
+        if let Some((identity, _)) = &self.expected_account {
+            return Ok(identity.clone());
+        }
         let identity = acquire_identity(
             self.broker.as_ref(),
             &self.profile,
@@ -648,14 +674,174 @@ pub fn probe_account_region_from_environment() -> Result<AccountRegionObservatio
 pub fn probe_account_region(
     config: &RuntimeConfig,
 ) -> Result<AccountRegionObservation, LauncherError> {
-    const USERINFO_URL: &str = "https://auth.riotgames.com/userinfo";
-    const MAX_USERINFO_BYTES: usize = 128 * 1024;
+    let (identity, observation) = probe_account(config, &CancellationToken::new())?;
+    live_region_from_observation(&observation)?;
+    if let Err(failure) =
+        AccountIdentityStore::new(config.storage.account_identity()).save(&identity)
+    {
+        log::warn!(
+            "validated account presentation could not be saved: {}",
+            failure.code()
+        );
+    }
+    Ok(observation)
+}
 
+pub fn has_saved_session(storage: &StorageLayout) -> bool {
+    let profile = storage.auth_profile();
+    let has_profile_entries = std::fs::read_dir(&profile)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some());
+    has_profile_entries || storage.account_identity().is_file()
+}
+
+pub(crate) fn probe_account(
+    config: &RuntimeConfig,
+    cancellation: &CancellationToken,
+) -> Result<(AccountIdentity, AccountRegionObservation), LauncherError> {
+    probe_account_with_mode(config, cancellation, true)
+}
+
+pub(crate) fn probe_account_silent(
+    config: &RuntimeConfig,
+    cancellation: &CancellationToken,
+) -> Result<(AccountIdentity, AccountRegionObservation), LauncherError> {
+    probe_account_with_mode(config, cancellation, false)
+}
+
+fn probe_account_with_mode(
+    config: &RuntimeConfig,
+    cancellation: &CancellationToken,
+    interactive: bool,
+) -> Result<(AccountIdentity, AccountRegionObservation), LauncherError> {
     let storage = &config.storage;
     storage
         .prepare_sensitive_directories()
         .map_err(map_preferences_error)?;
-    let profile = OpaqueBrowserProfile::new(
+    let profile = account_profile(storage)?;
+    let timeout = if interactive {
+        Duration::from_secs(300)
+    } else {
+        Duration::from_secs(20)
+    };
+    observe_account(
+        &EmbeddedBrowserBroker,
+        &profile,
+        timeout,
+        cancellation,
+        interactive,
+    )
+}
+
+pub fn is_managed_game_running(config: &RuntimeConfig, track: ReleaseTrack) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = track;
+        crate::platform::is_managed_prefix_running(&config.storage.wine_prefix())
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::is_managed_install_running(
+            &config.storage.channel_install(track.channel()),
+        )
+    }
+}
+
+pub fn is_managed_game_window_visible(config: &RuntimeConfig, track: ReleaseTrack) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = track;
+        crate::platform::is_managed_prefix_window_visible(&config.storage.wine_prefix())
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::is_managed_install_window_visible(
+            &config.storage.channel_install(track.channel()),
+        )
+    }
+}
+
+/// Read-only hint checking whether the current TFT launch has logged its Unreal
+/// window/engine-initialized marker in `TFT.log` since `launch_started_at`.
+/// Never emits log contents, never gates supervision, and never terminates the game.
+pub fn has_game_window_opened_in_log(
+    config: &RuntimeConfig,
+    launch_started_at: std::time::SystemTime,
+) -> bool {
+    let log_path = client_log_directory(config).join("TFT.log");
+    let Ok(metadata) = std::fs::metadata(&log_path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    // Ignore stale logs from a previous run.
+    let threshold = launch_started_at
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(launch_started_at);
+    if metadata
+        .modified()
+        .is_ok_and(|modified| modified < threshold)
+    {
+        return false;
+    }
+    const MAX_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(file) = std::fs::File::open(&log_path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_SCAN_BYTES).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    log_contains_window_open_marker(&text)
+}
+
+fn log_contains_window_open_marker(text: &str) -> bool {
+    text.contains("LogSlate: Updating window title bar state")
+        || text.contains("LogInit: Display: Engine is initialized.")
+}
+
+pub fn stop_managed_game(config: &RuntimeConfig, track: ReleaseTrack) -> Result<(), LauncherError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = track;
+        crate::platform::stop_managed_prefix(&config.storage.wine_prefix())
+            .map_err(|_| LauncherError::of(FailureCode::Startup))
+    }
+    #[cfg(windows)]
+    {
+        crate::platform::stop_managed_install(&config.storage.channel_install(track.channel()))
+            .map_err(|_| LauncherError::of(FailureCode::Startup))
+    }
+}
+
+pub fn client_log_directory(config: &RuntimeConfig) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        let users = config.storage.wine_prefix().join("drive_c").join("users");
+        if let Ok(entries) = std::fs::read_dir(&users) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("AppData/Local/TFT/Saved/Logs");
+                if candidate.is_dir() {
+                    return candidate;
+                }
+            }
+        }
+        config.storage.client()
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("TFT").join("Saved").join("Logs"))
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| config.storage.client())
+    }
+}
+
+fn account_profile(storage: &StorageLayout) -> Result<OpaqueBrowserProfile, LauncherError> {
+    OpaqueBrowserProfile::new(
         storage.auth_profile(),
         &[
             storage.installs(),
@@ -664,18 +850,26 @@ pub fn probe_account_region(
             storage.wine(),
         ],
     )
-    .map_err(|_| LauncherError::of(FailureCode::UnsafePath))?;
-    let cancellation = CancellationToken::new();
-    let credentials = acquire_identity_credentials(
-        &EmbeddedBrowserBroker,
-        &profile,
-        Duration::from_secs(300),
-        &cancellation,
-    )
-    .map_err(|failure| {
-        log::warn!("account region probe authorization failed: {failure:?}");
-        LauncherError::of(FailureCode::Authentication)
-    })?;
+    .map_err(|_| LauncherError::of(FailureCode::UnsafePath))
+}
+
+fn observe_account(
+    broker: &dyn AuthorizationBroker,
+    profile: &OpaqueBrowserProfile,
+    timeout: Duration,
+    cancellation: &CancellationToken,
+    interactive: bool,
+) -> Result<(AccountIdentity, AccountRegionObservation), LauncherError> {
+    const USERINFO_URL: &str = "https://auth.riotgames.com/userinfo";
+    const MAX_USERINFO_BYTES: usize = 128 * 1024;
+
+    let credentials =
+        acquire_identity_credentials(broker, profile, timeout, cancellation, interactive).map_err(
+            |failure| {
+                log::warn!("account region probe authorization failed: {failure:?}");
+                LauncherError::of(FailureCode::Authentication)
+            },
+        )?;
     let source = UreqSource::new(HttpTimeouts::default())?;
     let mut response = source
         .agent
@@ -706,21 +900,20 @@ pub fn probe_account_region(
         credentials.platform(),
     )
     .map_err(|_| LauncherError::of(FailureCode::Authentication))?;
-    live_region_from_observation(&observation)?;
-    if let Err(failure) =
-        AccountIdentityStore::new(storage.account_identity()).save(credentials.identity())
-    {
-        log::warn!(
-            "validated account presentation could not be saved: {}",
-            failure.code()
-        );
-    }
-    Ok(observation)
+    Ok((credentials.into_identity(), observation))
 }
 
 pub fn live_region_from_observation(
     observation: &AccountRegionObservation,
 ) -> Result<LiveRegion, LauncherError> {
+    release_track_from_observation(observation)?
+        .live_region()
+        .ok_or(LauncherError::of(FailureCode::Authentication))
+}
+
+pub(crate) fn release_track_from_observation(
+    observation: &AccountRegionObservation,
+) -> Result<ReleaseTrack, LauncherError> {
     if let (Some(id_token), Some(userinfo)) = (
         &observation.id_token_platform,
         &observation.userinfo_platform,
@@ -731,7 +924,10 @@ pub fn live_region_from_observation(
     observation
         .userinfo_platform
         .as_deref()
-        .and_then(|platform| platform.parse().ok())
+        .and_then(|platform| match platform {
+            "PBE1" => Some(ReleaseTrack::pbe()),
+            other => other.parse().ok().map(ReleaseTrack::live),
+        })
         .ok_or(LauncherError::of(FailureCode::Authentication))
 }
 
@@ -739,9 +935,45 @@ pub fn build_operation_service(config: &RuntimeConfig) -> Result<OperationServic
     build_operation_service_for_track(config, config.preferences.release_track())
 }
 
+pub(crate) fn build_account_setup_service(
+    config: &RuntimeConfig,
+) -> Result<OperationService, LauncherError> {
+    let storage = &config.storage;
+    storage
+        .prepare_sensitive_directories()
+        .map_err(map_preferences_error)?;
+    let store = AccountIdentityStore::new(storage.account_identity());
+    let presentation = store.load();
+    Ok(OperationService::for_account_setup(
+        Arc::new(BrokerOperationAuthorizer::new(
+            Arc::new(EmbeddedBrowserBroker),
+            account_profile(storage)?,
+            Duration::from_secs(300),
+            store,
+        )),
+        presentation,
+    ))
+}
+
 pub fn build_operation_service_for_track(
     config: &RuntimeConfig,
     track: ReleaseTrack,
+) -> Result<OperationService, LauncherError> {
+    build_operation_service_inner(config, track, None)
+}
+
+pub(crate) fn build_account_operation_service(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+    identity: AccountIdentity,
+) -> Result<OperationService, LauncherError> {
+    build_operation_service_inner(config, track, Some(identity))
+}
+
+fn build_operation_service_inner(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+    confirmed_account: Option<AccountIdentity>,
 ) -> Result<OperationService, LauncherError> {
     let storage = &config.storage;
     storage
@@ -750,21 +982,17 @@ pub fn build_operation_service_for_track(
     let paths = config.launcher_paths_for(track.channel());
     let local_installation = inspect_local_install_for(&paths.managed_root, track)?;
     let source = Arc::new(UreqSource::new(HttpTimeouts::default())?);
-    let profile = OpaqueBrowserProfile::new(
-        storage.auth_profile(),
-        &[
-            storage.installs(),
-            storage.cache(),
-            storage.client(),
-            storage.wine(),
-        ],
-    )
-    .map_err(|_| {
-        log::error!("browser auth profile is not isolated from launcher roots");
-        LauncherError::of(FailureCode::UnsafePath)
-    })?;
+    let profile = account_profile(storage)?;
     let account_store = AccountIdentityStore::new(storage.account_identity());
-    let account = account_store.load();
+    if let Some(identity) = &confirmed_account
+        && let Err(failure) = account_store.save(identity)
+    {
+        log::warn!(
+            "validated account presentation could not be saved: {}",
+            failure.code()
+        );
+    }
+    let account = confirmed_account.clone().or_else(|| account_store.load());
     let resolver = Arc::new(AuthenticatedReleaseResolver::for_track(
         paths,
         Arc::clone(&source),
@@ -776,15 +1004,17 @@ pub fn build_operation_service_for_track(
         Arc::clone(&source),
         track,
     ));
+    let mut authorizer = BrokerOperationAuthorizer::new(
+        Arc::new(EmbeddedBrowserBroker),
+        profile,
+        Duration::from_secs(300),
+        account_store,
+    );
+    authorizer.expected_account = confirmed_account.map(|identity| (identity, track));
     Ok(
         OperationService::with_dependencies_and_local_installation_and_account(
             resolver,
-            Arc::new(BrokerOperationAuthorizer::new(
-                Arc::new(EmbeddedBrowserBroker),
-                profile,
-                Duration::from_secs(300),
-                account_store,
-            )),
+            Arc::new(authorizer),
             client,
             local_installation,
             account,
@@ -1208,5 +1438,35 @@ mod tests {
             validate_release_locale("ja_JP", &available),
             Err(LauncherError::of(FailureCode::UntrustedRelease))
         );
+    }
+    #[test]
+    fn account_track_uses_userinfo_and_rejects_unresolved_or_conflicting_claims() {
+        let resolve = |id_token: Option<&str>, userinfo: Option<&str>| {
+            release_track_from_observation(&AccountRegionObservation {
+                id_token_platform: id_token.map(str::to_owned),
+                userinfo_platform: userinfo.map(str::to_owned),
+            })
+        };
+        assert_eq!(resolve(Some("PBE1"), Some("PBE1")), Ok(ReleaseTrack::pbe()));
+        assert_eq!(
+            resolve(None, Some("BR1")),
+            Ok(ReleaseTrack::live(LiveRegion::Br1))
+        );
+        assert!(resolve(Some("PBE1"), None).is_err());
+        assert!(resolve(None, Some("ZZZ1")).is_err());
+        assert!(resolve(Some("BR1"), Some("PBE1")).is_err());
+    }
+
+    #[test]
+    fn tft_log_window_marker_detects_slate_and_engine_init() {
+        assert!(!log_contains_window_open_marker(
+            "[0]LogRHI: Using Default RHI: D3D12\n"
+        ));
+        assert!(log_contains_window_open_marker(
+            "[0]LogSlate: Updating window title bar state: overlay mode\n"
+        ));
+        assert!(log_contains_window_open_marker(
+            "[0]LogInit: Display: Engine is initialized. Leaving FEngineLoop::Init()\n"
+        ));
     }
 }

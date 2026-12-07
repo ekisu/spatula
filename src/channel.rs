@@ -176,6 +176,10 @@ impl ReleaseTrack {
         self.channel
     }
 
+    pub const fn live_region(self) -> Option<LiveRegion> {
+        self.live_region
+    }
+
     pub const fn configuration_id(self) -> &'static str {
         match self.live_region {
             Some(region) => region.id(),

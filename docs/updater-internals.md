@@ -144,9 +144,13 @@ persistent performance bookkeeping file rather than a transient working file.
   keyed per install generation and manifest identity.
 - `load`, `replace` (transactional DELETE-then-INSERT), and `invalidate` are
   the only operations.
-- The `stamp` is an opaque platform-specific metadata blob: on Unix it is
-  device/inode/length/mtime/ctime; on Windows, volume serial + file index +
-  attributes + times + size. Entries are never shared across platforms.
+- The `stamp` is an opaque platform-specific metadata blob: on Linux/macOS it is
+  a tagged persistent filesystem ID (`fstatfs` `f_fsid`, falling back to `st_dev`
+  with a distinct tag only when `f_fsid` is all zero) plus
+  inode/length/mtime/ctime; on Windows, volume serial + file index + attributes +
+  times + size. Using `f_fsid` keeps stamps stable across reboots on Btrfs and
+  other filesystems with dynamic anonymous `st_dev` numbers. Entries are never
+  shared across platforms.
 
 ### When entries are reused vs. re-verified
 

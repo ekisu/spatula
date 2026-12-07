@@ -1,15 +1,14 @@
 # Spatula
 
-Spatula is a cross-platform (Windows + Linux) Rust desktop launcher using
-[egui](https://github.com/emilk/egui) through the
-[eframe](https://github.com/emilk/egui/tree/master/crates/eframe) framework for
-the standalone Teamfight Tactics client. It owns the boundary before TFTClient's
-shipping process: choosing a launcher-managed installation, checking its health,
-installing or repairing the current trusted release, completing interactive
-browser authentication, and opening TFTClient. PBE and Live use the same direct
-launch boundary; Live release selection and client settings are pinned to the
-freshly confirmed account region. After shipping-process handoff, TFTClient owns all later
-behavior.
+Spatula is a cross-platform (Windows + Linux) Rust desktop launcher built with
+[Rune](https://github.com/anomalyco/rune) for the standalone Teamfight Tactics
+client. It owns choosing a launcher-managed installation, checking its health,
+installing or repairing the current trusted release, completing embedded
+browser authentication (with silent session resume), opening TFTClient,
+tracking the running session (`Running` + `Stop`), and integrating with the
+system tray. PBE and Live use the same direct launch boundary; Live release
+selection and client settings are pinned to the freshly confirmed account
+region.
 
 Linux is the current development focus; Windows compatibility is kept in mind
 from the start so the product does not grow a Linux-only architecture. The
@@ -77,11 +76,13 @@ data, and excluded from diagnostics, support output, logs, backup, and migration
 It contains no access/refresh token, password, cookie, auth code, or PKCE verifier,
 and the current claim decoding is not cryptographic ID-token signature validation.
 
-Live setup uses the same dedicated browser profile to obtain a validated ID-token
-account and bearer-authorized Riot `userinfo` response. The subjects and platform
-claims must agree, and the supported region is shown for confirmation before the
-region-specific Live track is selected. A persisted Live selection must be
-reconfirmed once per desktop process before mutating its installation.
+Desktop sign-in uses the dedicated browser profile to obtain the Riot account
+and its bearer-authorized `userinfo` response. The subjects and any platform
+claims present in both must agree. `PBE1` selects PBE; a supported regional
+platform selects Live for that region. Missing or unsupported platforms do not
+select a fallback. The last selection in preferences is not proof of the current
+account. Use **Switch account** in the account menu to clear the saved sign-in
+and sign in again; the PBE and Live installations are left in place.
 
 ## Platform Strategy
 
