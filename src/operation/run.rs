@@ -547,8 +547,8 @@ fn orchestrate(
         .resolver
         .as_deref()
         .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?;
-    let target = if request == OperationRequest::Run {
-        resolve_and_reconcile_while_acquiring_runtime(
+    let (target, resolved_local) = if request == OperationRequest::Run {
+        let target = resolve_and_reconcile_while_acquiring_runtime(
             id,
             request,
             resolver,
@@ -556,7 +556,8 @@ fn orchestrate(
             events,
             dependencies,
             &mut progress,
-        )?
+        )?;
+        (target, None)
     } else {
         resolve(id, request, resolver, cancellation, events, &mut progress)?
     };
@@ -567,11 +568,19 @@ fn orchestrate(
                 id,
                 request,
                 target.as_ref(),
+                Some(resolved_local.clone()),
                 cancellation,
                 events,
                 &mut progress,
             )?;
-            send_completed_with_metadata(id, request, health, target.as_ref(), events)?;
+            send_completed_with_metadata(
+                id,
+                request,
+                health,
+                target.as_ref(),
+                resolved_local,
+                events,
+            );
         }
         OperationRequest::Ensure | OperationRequest::Repair | OperationRequest::Update => {
             let health = reconcile(
@@ -582,24 +591,41 @@ fn orchestrate(
                 events,
                 &mut progress,
             )?;
-            send_completed_with_metadata(id, request, health, target.as_ref(), events)?;
+            let local_installation = target.local_installation()?;
+            send_completed_with_metadata(
+                id,
+                request,
+                health,
+                target.as_ref(),
+                local_installation,
+                events,
+            );
         }
         OperationRequest::Verify => {
             let health = verify(
                 id,
                 request,
                 target.as_ref(),
+                Some(resolved_local.clone()),
                 cancellation,
                 events,
                 &mut progress,
             )?;
-            send_completed_with_metadata(id, request, health, target.as_ref(), events)?;
+            send_completed_with_metadata(
+                id,
+                request,
+                health,
+                target.as_ref(),
+                resolved_local,
+                events,
+            );
         }
         OperationRequest::Run => {
             let health = inspect(
                 id,
                 request,
                 target.as_ref(),
+                None,
                 cancellation,
                 events,
                 &mut progress,
@@ -628,6 +654,7 @@ fn orchestrate(
                 id,
                 request,
                 target.as_ref(),
+                Some(resolved_local),
                 cancellation,
                 events,
                 &mut progress,
@@ -659,7 +686,7 @@ fn resolve(
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     progress: &mut ProgressAggregator,
-) -> Result<Box<dyn OperationTarget>, LauncherError> {
+) -> Result<(Box<dyn OperationTarget>, Option<LocalInstallInspection>), LauncherError> {
     let target = {
         let mut resolving = progress_publisher(
             id,
@@ -672,16 +699,18 @@ fn resolve(
     }
     .map_err(|failure| cancelled_or(cancellation, failure))?;
     cancellation_point(cancellation)?;
+    let local_installation = target.local_installation()?;
     send_metadata(
         id,
         request,
         OperationPhase::ResolvingTarget,
         None,
         target.as_ref(),
+        local_installation.clone(),
         Some(progress),
         events,
-    )?;
-    Ok(target)
+    );
+    Ok((target, local_installation))
 }
 
 fn resolve_and_reconcile_while_acquiring_runtime(
@@ -705,8 +734,8 @@ fn resolve_and_reconcile_while_acquiring_runtime(
             }
             result
         });
-        let reconcile =
-            resolve(id, request, resolver, cancellation, events, progress).and_then(|target| {
+        let reconcile = resolve(id, request, resolver, cancellation, events, progress).and_then(
+            |(target, _)| {
                 reconcile_with_download_workers(
                     id,
                     request,
@@ -717,7 +746,8 @@ fn resolve_and_reconcile_while_acquiring_runtime(
                     progress,
                 )?;
                 Ok(target)
-            });
+            },
+        );
         if reconcile.is_err() {
             cancellation.cancel();
         }
@@ -857,6 +887,7 @@ fn inspect(
     id: OperationId,
     request: OperationRequest,
     target: &dyn OperationTarget,
+    cached_local: Option<Option<LocalInstallInspection>>,
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     progress: &mut ProgressAggregator,
@@ -882,15 +913,20 @@ fn inspect(
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
     cancellation_point(cancellation)?;
+    let local_installation = match cached_local {
+        Some(local) => local,
+        None => target.local_installation()?,
+    };
     send_metadata(
         id,
         request,
         OperationPhase::VerifyingInstallation,
         Some(health.clone()),
         target,
+        local_installation,
         Some(progress),
         events,
-    )?;
+    );
     Ok(health)
 }
 
@@ -898,6 +934,7 @@ fn verify(
     id: OperationId,
     request: OperationRequest,
     target: &dyn OperationTarget,
+    cached_local: Option<Option<LocalInstallInspection>>,
     cancellation: &CancellationToken,
     events: &mpsc::Sender<RunEvent>,
     progress: &mut ProgressAggregator,
@@ -923,15 +960,20 @@ fn verify(
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
     cancellation_point(cancellation)?;
+    let local_installation = match cached_local {
+        Some(local) => local,
+        None => target.local_installation()?,
+    };
     send_metadata(
         id,
         request,
         OperationPhase::VerifyingInstallation,
         Some(health.clone()),
         target,
+        local_installation,
         Some(progress),
         events,
-    )?;
+    );
     Ok(health)
 }
 
@@ -1375,15 +1417,17 @@ fn send_phase_with_progress(
     }));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_metadata(
     id: OperationId,
     request: OperationRequest,
     phase: OperationPhase,
     health: Option<HealthReport>,
     target: &dyn OperationTarget,
+    local_installation: Option<LocalInstallInspection>,
     progress: Option<&ProgressAggregator>,
     events: &mpsc::Sender<RunEvent>,
-) -> Result<(), LauncherError> {
+) {
     let _ = events.send(RunEvent::snapshot(OperationSnapshot {
         operation_id: Some(id),
         request: Some(request),
@@ -1391,11 +1435,10 @@ fn send_metadata(
         progress: progress.map(|progress| progress.current()),
         failure: None,
         health,
-        local_installation: target.local_installation()?,
+        local_installation,
         current_release_version: target.current_release_version().map(str::to_owned),
         account: None,
     }));
-    Ok(())
 }
 
 fn send_completed_with_metadata(
@@ -1403,8 +1446,9 @@ fn send_completed_with_metadata(
     request: OperationRequest,
     health: HealthReport,
     target: &dyn OperationTarget,
+    local_installation: Option<LocalInstallInspection>,
     events: &mpsc::Sender<RunEvent>,
-) -> Result<(), LauncherError> {
+) {
     log::info!("operation {id} completed: {}", request.label());
     let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
         operation_id: Some(id),
@@ -1413,11 +1457,10 @@ fn send_completed_with_metadata(
         progress: None,
         failure: None,
         health: Some(health),
-        local_installation: target.local_installation()?,
+        local_installation,
         current_release_version: target.current_release_version().map(str::to_owned),
         account: None,
     })));
-    Ok(())
 }
 
 fn send_cancelled(id: OperationId, request: OperationRequest, events: &mpsc::Sender<RunEvent>) {
