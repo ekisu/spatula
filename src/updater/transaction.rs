@@ -665,7 +665,8 @@ pub(crate) fn reconcile(
     } else {
         None
     };
-    let old_manifest = load_installed_manifest(installed_state.as_ref(), resources.source, cancellation)?;
+    let old_manifest =
+        load_installed_manifest(installed_state.as_ref(), resources.source, cancellation)?;
     let mut prepared = plan_with_old_manifest(
         paths,
         target,
@@ -703,9 +704,10 @@ pub(crate) fn reconcile(
     let staging = paths
         .managed_root
         .with_file_name(format!(".{root_name}.staging-{generation}"));
-    let backup_generation = installed_state
-        .as_ref()
-        .map_or_else(|| generation.clone(), |state| state.generation().to_string());
+    let backup_generation = installed_state.as_ref().map_or_else(
+        || generation.clone(),
+        |state| state.generation().to_string(),
+    );
     let backup = paths
         .managed_root
         .with_file_name(format!(".{root_name}.backup-{backup_generation}"));
@@ -752,7 +754,8 @@ pub(crate) fn reconcile(
                 resources.download_workers,
             )?;
             timings.acquisition += acquisition_started.elapsed();
-            let range_index = RangeIndex::new(&prepared.ranges, &paths.cache_root, Some(&range_store));
+            let range_index =
+                RangeIndex::new(&prepared.ranges, &paths.cache_root, Some(&range_store));
             let sources = MaterializationSources {
                 manifest,
                 ranges: &range_index,
@@ -815,9 +818,7 @@ pub(crate) fn reconcile(
                 return Err(LauncherError::of(FailureCode::UntrustedRelease));
             }
             cancellation_point(cancellation)?;
-            log::info!(
-                "reconcile: deferred source mismatch; replanning with verified sources"
-            );
+            log::info!("reconcile: deferred source mismatch; replanning with verified sources");
             plan_started = Instant::now();
             remove_tree(&staging)?;
             prepared = plan_with_old_manifest(
@@ -1062,6 +1063,7 @@ fn verify_promoted(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reusable_local_chunks(
     root: &Path,
     state: &InstallState,
@@ -1995,12 +1997,15 @@ impl RangeIndex {
         for range in ranges {
             let path = range.path(cache);
             let bytes = store.and_then(|s| s.get(&path));
-            by_bundle.entry(range.bundle_id).or_default().push(RangeEntry {
-                start: range.start,
-                end: range.end,
-                path,
-                bytes,
-            });
+            by_bundle
+                .entry(range.bundle_id)
+                .or_default()
+                .push(RangeEntry {
+                    start: range.start,
+                    end: range.end,
+                    path,
+                    bytes,
+                });
         }
         for entries in by_bundle.values_mut() {
             entries.sort_unstable_by_key(|entry| entry.start);
@@ -2215,8 +2220,8 @@ impl MaterializeContext {
         {
             self.local_inputs.remove(&oldest);
         }
-        let file = open_local_file(path)?
-            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let file =
+            open_local_file(path)?.ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
         let len = file
             .metadata()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
@@ -2511,7 +2516,8 @@ fn materialize_giant_file_parallel(
         while start < file.chunks.len() {
             let mut bytes = 0u64;
             let mut end = start;
-            while end < file.chunks.len() && (end == start || bytes < MATERIALIZE_BATCH_TARGET_BYTES)
+            while end < file.chunks.len()
+                && (end == start || bytes < MATERIALIZE_BATCH_TARGET_BYTES)
             {
                 bytes += file.chunks[end].size;
                 end += 1;
@@ -2808,14 +2814,8 @@ fn materialize_chunk_to_sink<W: Write>(
         None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
     };
     let decode_res = if let Some(bytes) = &range.bytes {
-        ctx.decoder.decode_chunk_from_slice(
-            bytes,
-            range.start,
-            chunk,
-            sink,
-            cancellation,
-            progress,
-        )
+        ctx.decoder
+            .decode_chunk_from_slice(bytes, range.start, chunk, sink, cancellation, progress)
     } else {
         ctx.decoder.decode_chunk_to_at(
             &range.path,

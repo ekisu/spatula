@@ -395,7 +395,7 @@ fn inspect_tree_inner(
 
         // Remaining files: LPT-scheduled across bounded worker threads.
         if !normal_files.is_empty() {
-            normal_files.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+            normal_files.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
             let worker_count = workers.min(normal_files.len());
             let next_index = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
@@ -419,13 +419,7 @@ fn inspect_tree_inner(
                             else {
                                 break Ok(());
                             };
-                            match verify_file_worker(
-                                path,
-                                file,
-                                expected_size,
-                                cancellation,
-                                &tx,
-                            ) {
+                            match verify_file_worker(path, file, expected_size, cancellation, &tx) {
                                 Ok(verified) => {
                                     *collected[idx].lock().unwrap() = Some(verified);
                                 }
@@ -503,10 +497,7 @@ fn inspect_tree_inner(
         }
     }
 
-    let expected_keys = expected
-        .iter()
-        .map(|(key, _)| key)
-        .collect::<BTreeSet<_>>();
+    let expected_keys = expected.iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
     report.obsolete.extend(
         actual
             .iter()

@@ -350,7 +350,10 @@ fn decode_zstd_into(
     let mut out_pos = 0usize;
     loop {
         let status = raw
-            .run_on_buffers(&encoded[in_pos..], &mut dest[base + out_pos..base + expected])
+            .run_on_buffers(
+                &encoded[in_pos..],
+                &mut dest[base + out_pos..base + expected],
+            )
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
         in_pos += status.bytes_read;
         out_pos += status.bytes_written;
@@ -504,7 +507,10 @@ fn parse_body(
             parts.push(name.clone());
             directory = *parent;
         }
-        if chunk_ids.iter().any(|chunk| !chunk_index.contains_key(chunk)) {
+        if chunk_ids
+            .iter()
+            .any(|chunk| !chunk_index.contains_key(chunk))
+        {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         let mut file_flags = BTreeSet::new();
@@ -965,7 +971,11 @@ impl ChunkDecoder {
         self.open_files.remove(path);
     }
 
-    fn open_range(&mut self, path: &Path, chunk_id: u64) -> Result<&mut OpenRangeFile, LauncherError> {
+    fn open_range(
+        &mut self,
+        path: &Path,
+        chunk_id: u64,
+    ) -> Result<&mut OpenRangeFile, LauncherError> {
         self.clock += 1;
         let tick = self.clock;
         if self.open_files.contains_key(path) {
@@ -1047,8 +1057,14 @@ impl ChunkDecoder {
             return Err(error);
         }
 
-        let decode_result =
-            self.decode_buffer(&compressed, chunk, expected_out, sink, cancellation, progress);
+        let decode_result = self.decode_buffer(
+            &compressed,
+            chunk,
+            expected_out,
+            sink,
+            cancellation,
+            progress,
+        );
         self.compressed = compressed;
         decode_result
     }
