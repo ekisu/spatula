@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use super::health;
 use super::model::{
     Chunk, EXCLUDED_PATHS, InstallationHealth, ManagedFile, TrustedTarget, UpdatePlan,
 };
-use super::parsing::{AuthenticatedManifest, PinnedRmanKey, decode_chunk_to_at, parse_rman};
+use super::parsing::{AuthenticatedManifest, ChunkDecoder, PinnedRmanKey, RmanChunk, parse_rman};
 use super::state::{InstallState, StateFileRef};
 
 const MIN_PROMOTION_OVERHEAD: u64 = 64 * 1024 * 1024;
@@ -89,6 +89,7 @@ struct LocalChunk {
     path: PathBuf,
     offset: u64,
     size: u64,
+    optimistic_stamp: Option<Arc<[u8]>>,
 }
 
 struct CloneSource {
@@ -111,6 +112,9 @@ struct PreparedPlan {
     ranges: Vec<DownloadRange>,
     clone_sources: BTreeMap<String, CloneSource>,
     exempt: ChunkExemptions,
+    deferred_reusables: HashSet<String>,
+    has_optimistic_sources: bool,
+    reflink_supported: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -267,6 +271,7 @@ pub(crate) fn plan(
         target,
         manifest,
         None,
+        None,
         ClonePlanning::VerifySources,
         cancellation,
     )
@@ -280,11 +285,17 @@ pub(crate) fn plan_with_source(
     source: &dyn ContentSource,
     cancellation: &CancellationToken,
 ) -> Result<UpdatePlan, LauncherError> {
-    let old_manifest = load_installed_manifest(paths, source, cancellation)?;
+    let old_state = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
+        Some(InstallState::load(&paths.managed_root)?)
+    } else {
+        None
+    };
+    let old_manifest = load_installed_manifest(old_state.as_ref(), source, cancellation)?;
     plan_with_old_manifest(
         paths,
         target,
         manifest,
+        old_state.as_ref(),
         old_manifest.as_ref(),
         ClonePlanning::VerifySources,
         cancellation,
@@ -296,16 +307,21 @@ fn plan_with_old_manifest(
     paths: &LauncherPaths,
     target: &TrustedTarget,
     manifest: Option<&AuthenticatedManifest>,
+    preloaded_state: Option<&InstallState>,
     old_manifest: Option<&AuthenticatedManifest>,
     clone_planning: ClonePlanning,
     cancellation: &CancellationToken,
 ) -> Result<PreparedPlan, LauncherError> {
-    let old = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
-        Some(InstallState::load(&paths.managed_root)?)
-    } else {
-        None
+    let loaded_state;
+    let old = match preloaded_state {
+        Some(state) => Some(state),
+        None if paths.managed_root.join(super::model::STATE_FILE).is_file() => {
+            loaded_state = InstallState::load(&paths.managed_root)?;
+            Some(&loaded_state)
+        }
+        None => None,
     };
-    if old.as_ref().is_some_and(|state| {
+    if old.is_some_and(|state| {
         let target_track =
             ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
                 .expect("trusted target has a validated release track");
@@ -333,17 +349,42 @@ fn plan_with_old_manifest(
         .map(|file| (file.path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
     let mut result = UpdatePlan::default();
+    let mut deferred_reusables = HashSet::new();
+    let mut eager_verify: Vec<(&str, &ManagedFile)> = Vec::new();
     for (key, file) in &target_files {
         let expected_chunks = file.chunks.iter().map(|chunk| chunk.id).collect::<Vec<_>>();
-        let reusable = old_files.get(key).is_some_and(|(_, chunks, flags)| {
+        let metadata_matches = old_files.get(key).is_some_and(|(_, chunks, flags)| {
             chunks == &expected_chunks && flags.iter().eq(file.flags.iter())
-        }) && verify_file(&paths.managed_root.join(&file.path), file, cancellation)?;
-        if reusable {
-            result.reusable.push(file.path.clone());
-        } else if old_files.contains_key(key) {
-            result.replacements.push(file.path.clone());
+        });
+        if !metadata_matches {
+            if old_files.contains_key(key) {
+                result.replacements.push(file.path.clone());
+            } else {
+                result.additions.push(file.path.clone());
+            }
+        } else if matches!(clone_planning, ClonePlanning::DeferToStaging) {
+            if file_matches_expected_size(&paths.managed_root.join(&file.path), file.size())? {
+                deferred_reusables.insert(file.path.clone());
+                result.reusable.push(file.path.clone());
+            } else if old_files.contains_key(key) {
+                result.replacements.push(file.path.clone());
+            } else {
+                result.additions.push(file.path.clone());
+            }
         } else {
-            result.additions.push(file.path.clone());
+            eager_verify.push((key.as_str(), file));
+        }
+    }
+    if !eager_verify.is_empty() {
+        let verified = verify_files_parallel(&paths.managed_root, &eager_verify, cancellation)?;
+        for ((key, file), is_valid) in eager_verify.into_iter().zip(verified) {
+            if is_valid {
+                result.reusable.push(file.path.clone());
+            } else if old_files.contains_key(key) {
+                result.replacements.push(file.path.clone());
+            } else {
+                result.additions.push(file.path.clone());
+            }
         }
     }
     result.removals = old_files
@@ -378,6 +419,7 @@ fn plan_with_old_manifest(
     let mut ranges = Vec::new();
     let mut clone_sources = BTreeMap::new();
     let mut exempt = ChunkExemptions::default();
+    let mut reflink_supported = None;
     if let Some(manifest) = manifest {
         exempt.zeros = ZeroChunks::from_manifest(manifest);
         let reusable = result
@@ -395,6 +437,15 @@ fn plan_with_old_manifest(
                     && let Some(file) = target_files.get(&key)
                     && let Some(source) = clone_source(&paths.managed_root, &record, file)
                 {
+                    let supported = *reflink_supported.get_or_insert_with(|| {
+                        paths
+                            .managed_root
+                            .parent()
+                            .is_some_and(|parent| probe_reflink_support(parent, &source.path))
+                    });
+                    if !supported {
+                        break;
+                    }
                     clone_sources.insert(file.path.clone(), source);
                 }
             }
@@ -414,6 +465,7 @@ fn plan_with_old_manifest(
                 &reusable,
                 old_manifest,
                 &exempt,
+                clone_planning,
                 cancellation,
             )?;
         }
@@ -432,12 +484,20 @@ fn plan_with_old_manifest(
         .checked_add(overhead)
         .ok_or(LauncherError::of(FailureCode::InsufficientSpace))?;
     result.required_cache_free = result.download_bytes;
+    let has_optimistic_sources = !exempt.deferred.is_empty()
+        || !deferred_reusables.is_empty()
+        || local_chunks
+            .values()
+            .any(|chunk| chunk.optimistic_stamp.is_some());
     Ok(PreparedPlan {
         update: result,
         local_chunks,
         ranges,
         clone_sources,
         exempt,
+        deferred_reusables,
+        has_optimistic_sources,
+        reflink_supported,
     })
 }
 
@@ -592,7 +652,7 @@ pub(crate) fn reconcile(
     if current.classification == InstallationHealth::Foreign {
         return Err(LauncherError::of(FailureCode::ForeignInstall));
     }
-    if paths.managed_root.join(super::model::STATE_FILE).is_file() {
+    let installed_state = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
         let installed = InstallState::load(&paths.managed_root)?;
         if !installed.matches_identity(target)
             && release_order(&target.release_version)
@@ -601,12 +661,17 @@ pub(crate) fn reconcile(
         {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
-    }
-    let old_manifest = load_installed_manifest(paths, resources.source, cancellation)?;
+        Some(installed)
+    } else {
+        None
+    };
+    let old_manifest =
+        load_installed_manifest(installed_state.as_ref(), resources.source, cancellation)?;
     let mut prepared = plan_with_old_manifest(
         paths,
         target,
         Some(manifest),
+        installed_state.as_ref(),
         old_manifest.as_ref(),
         if current.classification == InstallationHealth::Outdated {
             ClonePlanning::DeferToStaging
@@ -639,13 +704,10 @@ pub(crate) fn reconcile(
     let staging = paths
         .managed_root
         .with_file_name(format!(".{root_name}.staging-{generation}"));
-    let backup_generation = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
-        InstallState::load(&paths.managed_root)?
-            .generation()
-            .to_string()
-    } else {
-        generation.clone()
-    };
+    let backup_generation = installed_state.as_ref().map_or_else(
+        || generation.clone(),
+        |state| state.generation().to_string(),
+    );
     let backup = paths
         .managed_root
         .with_file_name(format!(".{root_name}.backup-{backup_generation}"));
@@ -655,96 +717,63 @@ pub(crate) fn reconcile(
     let journal_path = journal_path(&paths.managed_root)?;
     let mut journal = Journal::new(staging.clone(), backup.clone(), generation.clone(), target);
     write_journal(&journal_path, &journal)?;
+    let range_store = RangeStore::new();
     let result: Result<super::model::HealthReport, LauncherError> = (|| {
         let mut plan_started = planning_started;
         let mut materialize_watermark = 0;
         let mut verify_watermark = 0;
         let staged_verification = loop {
             fs::create_dir(&staging).map_err(staging_io)?;
-            if paths.managed_root.is_dir() {
-                copy_excluded(&paths.managed_root, &staging, cancellation)?;
-            }
             let reusable = prepared
                 .update
                 .reusable
                 .iter()
                 .map(|path| path.to_ascii_lowercase())
                 .collect::<BTreeSet<_>>();
-            for file in target
-                .files
-                .iter()
-                .filter(|file| reusable.contains(&file.path.to_ascii_lowercase()))
-            {
-                cancellation_point(cancellation)?;
-                copy_regular(
-                    &paths.managed_root.join(&file.path),
-                    &staging.join(&file.path),
-                )?;
+            let mut reusable_files = Vec::new();
+            let mut required = Vec::new();
+            for file in &target.files {
+                if reusable.contains(&file.path.to_ascii_lowercase()) {
+                    reusable_files.push(file);
+                } else {
+                    required.push(file);
+                }
             }
-            let required = target
-                .files
-                .iter()
-                .filter(|file| !reusable.contains(&file.path.to_ascii_lowercase()))
-                .collect::<Vec<_>>();
             timings.plan += plan_started.elapsed();
-            let acquisition_started = Instant::now();
-            obtain_ranges(
-                &paths.cache_root,
-                &prepared.ranges,
+            let mut unchecked_clones = BTreeMap::new();
+            let (pass, acq_elapsed, mat_elapsed) = stage_pipeline(
+                paths,
+                manifest,
+                &staging,
+                &reusable_files,
+                &required,
+                &prepared,
                 resources.source,
+                &range_store,
                 cancellation,
+                &mut materialize_watermark,
                 progress,
                 resources.download_workers,
             )?;
-            timings.acquisition += acquisition_started.elapsed();
-            let range_paths = range_paths_by_chunk(manifest, &prepared.ranges, &paths.cache_root)?;
-            let sources = MaterializationSources {
-                manifest,
-                ranges: &range_paths,
-                local_chunks: &prepared.local_chunks,
-                clone_sources: &prepared.clone_sources,
-                exempt: &prepared.exempt,
-            };
-            let mut completed = 0;
-            let total = required.iter().map(|file| file.size()).sum();
-            let materialization_started = Instant::now();
-            let mut retry = false;
-            let mut unchecked_clones = BTreeMap::new();
-            for file in required {
-                cancellation_point(cancellation)?;
-                let outcome = materialize(file, &sources, &staging, cancellation, &mut |bytes| {
-                    let next = completed + bytes;
-                    if next > materialize_watermark {
-                        materialize_watermark = next;
-                        progress(OperationProgress {
-                            stage: ProgressStage::Materialize,
-                            completed: next,
-                            total: Some(total),
-                        });
+            timings.acquisition += acq_elapsed;
+            timings.materialize += mat_elapsed;
+            let retry = match pass {
+                MaterializePass::Ready(clones) => {
+                    for path in clones {
+                        unchecked_clones
+                            .insert(path, prepared.clone_sources[path].retained.as_slice());
                     }
-                })?;
-                match outcome {
-                    Materialized::Ready => {}
-                    Materialized::UncheckedClone => {
-                        unchecked_clones.insert(
-                            file.path.as_str(),
-                            prepared.clone_sources[&file.path].retained.as_slice(),
-                        );
-                    }
-                    Materialized::NeedsVerifiedSources => {
-                        retry = true;
-                        break;
-                    }
+                    false
                 }
-                completed += file.size();
-            }
-            timings.materialize += materialization_started.elapsed();
+                MaterializePass::NeedsVerifiedSources => true,
+            };
             if !retry {
                 let verification_started = Instant::now();
                 let verified = verify_tree(
                     &staging,
                     target,
                     &unchecked_clones,
+                    &prepared.deferred_reusables,
                     cancellation,
                     &mut |event| {
                         if event.completed > verify_watermark {
@@ -758,35 +787,37 @@ pub(crate) fn reconcile(
                 )?;
                 timings.staged_verify += verification_started.elapsed();
                 if let Some(verified) = verified {
+                    // Release in-memory range buffers before sync/promotion; staged tree is verified.
+                    range_store.clear();
                     break verified;
                 }
                 log::info!(
-                    "reconcile: staged verification detected a mismatch in an inherited clone chunk"
+                    "reconcile: staged verification detected a mismatch in a deferred local source"
                 );
             }
-            // The clone was unavailable or its inherited bytes failed the staging
-            // gate. Before any promotion, retry once with verified sources.
-            if prepared.exempt.deferred.is_empty() {
+            // A deferred clone, reusable file, or optimistic local chunk could not be
+            // verified. Before any promotion, retry once with eagerly verified sources.
+            if !prepared.has_optimistic_sources {
                 return Err(LauncherError::of(FailureCode::UntrustedRelease));
             }
             cancellation_point(cancellation)?;
-            log::info!(
-                "reconcile: clone could not supply a deferred chunk; replanning with verified sources"
-            );
+            log::info!("reconcile: deferred source mismatch; replanning with verified sources");
             plan_started = Instant::now();
             remove_tree(&staging)?;
             prepared = plan_with_old_manifest(
                 paths,
                 target,
                 Some(manifest),
+                installed_state.as_ref(),
                 old_manifest.as_ref(),
                 ClonePlanning::VerifySources,
                 cancellation,
             )?;
+            range_store.retain_ranges(&paths.cache_root, &prepared.ranges);
             purge_work_set(&paths.cache_root, &prepared.ranges)?;
             preflight(paths, &prepared.update, resources.space)?;
         };
-        InstallState::for_target(target, generation.clone()).write(&staging)?;
+        InstallState::for_target(target, generation.clone()).write_staged(&staging)?;
         InstallState::load(&staging)?;
         let flushed = Instant::now();
         sync_tree(&staging)?;
@@ -838,8 +869,7 @@ pub(crate) fn reconcile(
             },
         )?;
         timings.deep_verify = active_validation_started.elapsed();
-        journal.phase = Phase::Commit;
-        write_journal(&journal_path, &journal)?;
+        // Active validation succeeded: mark committed/cleanup in one durable journal transition.
         journal.phase = Phase::Cleanup;
         write_journal(&journal_path, &journal)?;
         let cleanup_started = Instant::now();
@@ -879,6 +909,7 @@ pub(crate) fn reconcile(
     if result.is_err() {
         let committed = matches!(read_journal(&journal_path), Ok(value) if matches!(value.phase, Phase::Commit | Phase::Cleanup));
         if !committed {
+            range_store.spill_to_disk();
             let remove_active = matches!(read_journal(&journal_path), Ok(value) if matches!(value.phase, Phase::Promote | Phase::Validate));
             if rollback(&paths.managed_root, &staging, &backup, remove_active).is_ok() {
                 let _ = fs::remove_file(&journal_path);
@@ -1015,6 +1046,7 @@ fn verify_promoted(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reusable_local_chunks(
     root: &Path,
     state: &InstallState,
@@ -1022,6 +1054,7 @@ fn reusable_local_chunks(
     reusable_files: &BTreeSet<String>,
     old_manifest: Option<&AuthenticatedManifest>,
     exempt: &ChunkExemptions,
+    clone_planning: ClonePlanning,
     cancellation: &CancellationToken,
 ) -> Result<BTreeMap<u64, LocalChunk>, LauncherError> {
     let mut pending = HashMap::new();
@@ -1037,6 +1070,9 @@ fn reusable_local_chunks(
         }
     }
     pending.retain(|&id, &mut (size, needed)| needed && exempt.needs_source(&Chunk { id, size }));
+    if pending.is_empty() {
+        return Ok(BTreeMap::new());
+    }
 
     // Visit sources in path/offset order without storing a candidate per occurrence.
     // Unverified candidates stay pending so a later copy can still supply the ID.
@@ -1047,39 +1083,79 @@ fn reusable_local_chunks(
         .iter()
         .map(|file| (file.path.to_ascii_lowercase(), file))
         .collect::<BTreeMap<_, _>>();
+    let defer_local = matches!(clone_planning, ClonePlanning::DeferToStaging);
     let mut selected = BTreeMap::new();
     for record in records {
+        if pending.is_empty() {
+            break;
+        }
         cancellation_point(cancellation)?;
         let path = root.join(record.path());
-        let mut input = None;
-        let mut verify = |id, offset, size| -> Result<(), LauncherError> {
-            cancellation_point(cancellation)?;
-            if pending.get(&id) != Some(&(size, true)) {
-                return Ok(());
-            }
-            if input.is_none() {
-                input = Some(open_local_file(&path)?);
-            }
-            if let Some(file) = input.as_mut().and_then(Option::as_mut)
-                && verify_open_local_chunk(file, offset, size, id, cancellation)?
-            {
-                pending.remove(&id);
-                selected.insert(
-                    id,
-                    LocalChunk {
-                        path: path.clone(),
-                        offset,
-                        size,
-                    },
-                );
-            }
-            Ok(())
-        };
 
         if let Some(sizes) = record.chunk_sizes() {
+            if defer_local {
+                let mut file_info: Option<Option<(u64, Arc<[u8]>)>> = None;
+                let mut offset = 0u64;
+                for (id, &size) in record.chunk_ids().zip(sizes) {
+                    cancellation_point(cancellation)?;
+                    if pending.get(&id) == Some(&(size, true)) {
+                        if file_info.is_none() {
+                            file_info = Some(match open_local_file(&path)? {
+                                Some(file) => {
+                                    let len = file
+                                        .metadata()
+                                        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+                                        .len();
+                                    let stamp = Arc::<[u8]>::from(health::file_stamp(&file)?);
+                                    Some((len, stamp))
+                                }
+                                None => None,
+                            });
+                        }
+                        if let Some((len, stamp)) = file_info.as_ref().and_then(Option::as_ref)
+                            && offset.checked_add(size).is_some_and(|end| end <= *len)
+                        {
+                            pending.remove(&id);
+                            selected.insert(
+                                id,
+                                LocalChunk {
+                                    path: path.clone(),
+                                    offset,
+                                    size,
+                                    optimistic_stamp: Some(Arc::clone(stamp)),
+                                },
+                            );
+                        }
+                    }
+                    offset = offset
+                        .checked_add(size)
+                        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                }
+                continue;
+            }
+            let mut input: Option<Option<BufferedLocalFile>> = None;
             let mut offset = 0u64;
             for (id, &size) in record.chunk_ids().zip(sizes) {
-                verify(id, offset, size)?;
+                cancellation_point(cancellation)?;
+                if pending.get(&id) == Some(&(size, true)) {
+                    if input.is_none() {
+                        input = Some(open_buffered_local_file(&path)?);
+                    }
+                    if let Some(file) = input.as_mut().and_then(Option::as_mut)
+                        && file.verify_chunk(offset, size, id, cancellation)?
+                    {
+                        pending.remove(&id);
+                        selected.insert(
+                            id,
+                            LocalChunk {
+                                path: path.clone(),
+                                offset,
+                                size,
+                                optimistic_stamp: None,
+                            },
+                        );
+                    }
+                }
                 offset = offset
                     .checked_add(size)
                     .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
@@ -1123,23 +1199,105 @@ fn reusable_local_chunks(
                 }
             }
             hints.sort_by_key(|hint| hint.0);
+            let mut input: Option<Option<BufferedLocalFile>> = None;
             for (offset, id, size) in hints {
-                verify(id, offset, size)?;
+                cancellation_point(cancellation)?;
+                if pending.get(&id) != Some(&(size, true)) {
+                    continue;
+                }
+                if input.is_none() {
+                    input = Some(open_buffered_local_file(&path)?);
+                }
+                if let Some(file) = input.as_mut().and_then(Option::as_mut)
+                    && file.verify_chunk(offset, size, id, cancellation)?
+                {
+                    pending.remove(&id);
+                    selected.insert(
+                        id,
+                        LocalChunk {
+                            path: path.clone(),
+                            offset,
+                            size,
+                            optimistic_stamp: None,
+                        },
+                    );
+                }
             }
         }
     }
     Ok(selected)
 }
 
+struct BufferedLocalFile {
+    reader: BufReader<File>,
+    len: u64,
+    pos: u64,
+}
+
+impl BufferedLocalFile {
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.pos == offset {
+            return Ok(());
+        }
+        if offset > self.pos {
+            let skip = offset - self.pos;
+            let buffered = self.reader.buffer().len() as u64;
+            if skip <= buffered {
+                self.reader.consume(skip as usize);
+                self.pos = offset;
+                return Ok(());
+            }
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
+    }
+
+    fn verify_chunk(
+        &mut self,
+        offset: u64,
+        size: u64,
+        id: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, LauncherError> {
+        if offset.checked_add(size).is_none_or(|end| end > self.len) {
+            return Ok(false);
+        }
+        self.seek_to(offset)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        let Some(digest) = health::hash_buffered_chunk(&mut self.reader, size, cancellation)?
+        else {
+            self.pos = self.len;
+            return Ok(false);
+        };
+        self.pos += size;
+        Ok(u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) == id)
+    }
+}
+
+fn open_buffered_local_file(path: &Path) -> Result<Option<BufferedLocalFile>, LauncherError> {
+    let Some(file) = open_local_file(path)? else {
+        return Ok(None);
+    };
+    let len = file
+        .metadata()
+        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+        .len();
+    Ok(Some(BufferedLocalFile {
+        reader: BufReader::with_capacity(LOCAL_INPUT_BUFFER, file),
+        len,
+        pos: 0,
+    }))
+}
+
 fn load_installed_manifest(
-    paths: &LauncherPaths,
+    state: Option<&InstallState>,
     source: &dyn ContentSource,
     cancellation: &CancellationToken,
 ) -> Result<Option<AuthenticatedManifest>, LauncherError> {
-    if !paths.managed_root.join(super::model::STATE_FILE).is_file() {
+    let Some(state) = state else {
         return Ok(None);
-    }
-    let state = InstallState::load(&paths.managed_root)?;
+    };
     if state
         .file_records()
         .all(|record| record.chunk_sizes().is_some())
@@ -1196,30 +1354,6 @@ fn open_local_file(path: &Path) -> Result<Option<File>, LauncherError> {
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))
 }
 
-fn verify_open_local_chunk(
-    file: &mut File,
-    offset: u64,
-    size: u64,
-    id: u64,
-    cancellation: &CancellationToken,
-) -> Result<bool, LauncherError> {
-    let metadata = file
-        .metadata()
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    if offset
-        .checked_add(size)
-        .is_none_or(|end| end > metadata.len())
-    {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let Some(digest) = health::hash_chunk(file, size, cancellation)? else {
-        return Ok(false);
-    };
-    Ok(u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) == id)
-}
-
 fn download_ranges(
     manifest: &AuthenticatedManifest,
     target: &TrustedTarget,
@@ -1227,11 +1361,15 @@ fn download_ranges(
     local_chunks: &BTreeMap<u64, LocalChunk>,
     exempt: &ChunkExemptions,
 ) -> Result<Vec<DownloadRange>, LauncherError> {
-    let bundles = manifest
+    let bundle_sizes = manifest
         .bundles
         .iter()
-        .map(|bundle| (bundle.id, bundle))
-        .collect::<BTreeMap<_, _>>();
+        .map(|bundle| {
+            let payload = bundle.payload_size();
+            let total = payload + bundle.chunks.len() as u64 * 16 + 20;
+            (bundle.id, (payload, total))
+        })
+        .collect::<HashMap<_, _>>();
     let missing = target
         .files
         .iter()
@@ -1247,7 +1385,7 @@ fn download_ranges(
             .chunks
             .get(&id)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        let bundle = bundles
+        let &(payload_size, _) = bundle_sizes
             .get(&chunk.bundle_id)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
         let end = chunk
@@ -1255,7 +1393,7 @@ fn download_ranges(
             .checked_add(u64::from(chunk.compressed_size))
             .and_then(|end| end.checked_sub(1))
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        if end >= bundle.payload_size() {
+        if end >= payload_size {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         by_bundle
@@ -1267,7 +1405,7 @@ fn download_ranges(
     let mut result = Vec::new();
     for (bundle_id, mut chunks) in by_bundle {
         chunks.sort_unstable();
-        let bundle = bundles[&bundle_id];
+        let (_, bundle_size) = bundle_sizes[&bundle_id];
         let mut current: Option<(u64, u64)> = None;
         for (start, end) in chunks {
             match current {
@@ -1279,7 +1417,7 @@ fn download_ranges(
                 Some((old_start, old_end)) => {
                     result.push(DownloadRange {
                         bundle_id,
-                        bundle_size: bundle.size(),
+                        bundle_size,
                         start: old_start,
                         end: old_end,
                     });
@@ -1291,7 +1429,7 @@ fn download_ranges(
         if let Some((start, end)) = current {
             result.push(DownloadRange {
                 bundle_id,
-                bundle_size: bundle.size(),
+                bundle_size,
                 start,
                 end,
             });
@@ -1325,121 +1463,1031 @@ fn retained_range_bytes(cache: &Path, range: &DownloadRange) -> Result<u64, Laun
     }
 }
 
-struct ProgressWriter<'a> {
-    inner: &'a mut File,
-    progress: mpsc::Sender<DownloadMessage>,
+struct ProgressWriter<'a, W: Write> {
+    inner: &'a mut W,
+    progress: mpsc::Sender<PipelineMsg>,
+    pending: u64,
 }
 
-impl Write for ProgressWriter<'_> {
+impl<W: Write> ProgressWriter<'_, W> {
+    fn emit_pending(&mut self) {
+        if self.pending > 0 {
+            let _ = self.progress.send(PipelineMsg::DlBytes(self.pending));
+            self.pending = 0;
+        }
+    }
+}
+
+impl<W: Write> Write for ProgressWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(bytes)?;
-        let _ = self.progress.send(DownloadMessage::Bytes(written as u64));
+        self.pending += written as u64;
+        if self.pending >= 64 * 1024 {
+            self.emit_pending();
+        }
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        self.inner.flush()?;
+        self.emit_pending();
+        Ok(())
     }
 }
 
-enum DownloadMessage {
-    Bytes(u64),
-    Done(Result<(), LauncherError>),
+impl<W: Write> Drop for ProgressWriter<'_, W> {
+    fn drop(&mut self) {
+        self.emit_pending();
+    }
 }
 
-fn obtain_ranges(
-    cache: &Path,
-    ranges: &[DownloadRange],
+enum PipelineMsg {
+    DlBytes(u64),
+    DlDone(Result<(), LauncherError>),
+    MatBytes(u64),
+    UncheckedClone(usize),
+    NeedsRetry,
+    StageDone(Result<(), LauncherError>),
+}
+
+fn memory_range_budget() -> u64 {
+    const MIN_BUDGET: u64 = 128 * 1024 * 1024;
+    const MAX_BUDGET: u64 = 1024 * 1024 * 1024;
+    const DEFAULT_BUDGET: u64 = 512 * 1024 * 1024;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return ((kb * 1024) / 6).clamp(MIN_BUDGET, MAX_BUDGET);
+                }
+            }
+        }
+    }
+    DEFAULT_BUDGET
+}
+
+struct RangeStore {
+    memory: Mutex<HashMap<PathBuf, Arc<[u8]>>>,
+    reserved: AtomicU64,
+    budget: u64,
+}
+
+impl RangeStore {
+    fn new() -> Self {
+        Self {
+            memory: Mutex::new(HashMap::new()),
+            reserved: AtomicU64::new(0),
+            budget: memory_range_budget(),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.memory.lock().unwrap().contains_key(path)
+    }
+
+    fn get(&self, path: &Path) -> Option<Arc<[u8]>> {
+        self.memory.lock().unwrap().get(path).cloned()
+    }
+
+    fn try_reserve(&self, bytes: u64) -> bool {
+        let mut current = self.reserved.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.budget {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn insert(&self, path: PathBuf, data: Arc<[u8]>) {
+        let mut guard = self.memory.lock().unwrap();
+        if let Some(previous) = guard.insert(path, data) {
+            self.release(previous.len() as u64);
+        }
+    }
+
+    fn evict(&self, path: &Path) {
+        if let Some(removed) = self.memory.lock().unwrap().remove(path) {
+            self.release(removed.len() as u64);
+        }
+    }
+
+    fn retain_ranges(&self, cache: &Path, ranges: &[DownloadRange]) {
+        let keep = ranges
+            .iter()
+            .map(|range| range.path(cache))
+            .collect::<HashSet<_>>();
+        let mut guard = self.memory.lock().unwrap();
+        let mut released = 0u64;
+        guard.retain(|path, data| {
+            let keep_entry = keep.contains(path);
+            if !keep_entry {
+                released += data.len() as u64;
+            }
+            keep_entry
+        });
+        if released > 0 {
+            self.release(released);
+        }
+    }
+
+    fn clear(&self) {
+        let mut guard = self.memory.lock().unwrap();
+        guard.clear();
+        self.reserved.store(0, Ordering::Release);
+    }
+
+    fn spill_to_disk(&self) {
+        let entries = {
+            let mut guard = self.memory.lock().unwrap();
+            self.reserved.store(0, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for (path, data) in entries {
+            if path.exists() {
+                continue;
+            }
+            let partial = path.with_extension("range.part");
+            if fs::write(&partial, &data).is_ok() {
+                let _ = fs::rename(&partial, &path);
+            }
+        }
+    }
+}
+
+enum StageJob<'a> {
+    Excluded,
+    CopyReusable(&'a ManagedFile),
+    MaterializeFile {
+        req_idx: usize,
+        file: &'a ManagedFile,
+    },
+    GiantBatch {
+        giant_idx: usize,
+        batch_idx: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum RangeWaiter {
+    Normal(usize),
+    Giant { giant_idx: usize, batch_idx: usize },
+}
+
+struct GiantWriter {
+    output: Option<BufWriter<File>>,
+    next_write: usize,
+    completed: BTreeMap<usize, Vec<u8>>,
+    free_bufs: Vec<Vec<u8>>,
+}
+
+struct GiantFileState<'a> {
+    file: &'a ManagedFile,
+    batches: Vec<std::ops::Range<usize>>,
+    destination: PathBuf,
+    temporary: PathBuf,
+    writer: Mutex<GiantWriter>,
+    renamed: AtomicBool,
+}
+
+impl GiantFileState<'_> {
+    fn take_buf(&self) -> Vec<u8> {
+        let mut guard = self.writer.lock().unwrap();
+        let mut buf = guard.free_bufs.pop().unwrap_or_else(|| {
+            Vec::with_capacity(MATERIALIZE_BATCH_TARGET_BYTES as usize + 1024 * 1024)
+        });
+        buf.clear();
+        buf
+    }
+
+    fn submit_batch(
+        &self,
+        batch_idx: usize,
+        buf: Vec<u8>,
+        max_free: usize,
+    ) -> Result<(u64, usize, usize), LauncherError> {
+        let mut guard = self.writer.lock().unwrap();
+        guard.completed.insert(batch_idx, buf);
+        let mut written_bytes = 0u64;
+        let mut written_batches = 0usize;
+        loop {
+            let next_idx = guard.next_write;
+            let Some(mut next_buf) = guard.completed.remove(&next_idx) else {
+                break;
+            };
+            let output = guard
+                .output
+                .as_mut()
+                .ok_or_else(|| LauncherError::of(FailureCode::Filesystem))?;
+            output.write_all(&next_buf).map_err(staging_io)?;
+            written_bytes += next_buf.len() as u64;
+            written_batches += 1;
+            guard.next_write += 1;
+            if guard.free_bufs.len() < max_free {
+                next_buf.clear();
+                guard.free_bufs.push(next_buf);
+            }
+        }
+        let next_write = guard.next_write;
+        if next_write == self.batches.len() {
+            if let Some(mut output) = guard.output.take() {
+                output.flush().map_err(staging_io)?;
+            }
+            guard.free_bufs.clear();
+            fs::rename(&self.temporary, &self.destination).map_err(staging_io)?;
+            self.renamed.store(true, Ordering::Release);
+        }
+        Ok((written_bytes, written_batches, next_write))
+    }
+
+    fn cleanup_if_incomplete(&self) {
+        if !self.renamed.load(Ordering::Acquire) {
+            let mut guard = self.writer.lock().unwrap();
+            let _ = guard.output.take();
+            guard.completed.clear();
+            guard.free_bufs.clear();
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
+}
+
+impl Drop for GiantFileState<'_> {
+    fn drop(&mut self) {
+        self.cleanup_if_incomplete();
+    }
+}
+
+struct GiantQueueEntry {
+    batch_deps: Vec<usize>,
+    dispatched: Vec<bool>,
+    next_write: usize,
+    window_end: usize,
+}
+
+struct StageQueueState<'a> {
+    materialize_ready: VecDeque<StageJob<'a>>,
+    copy_ready: VecDeque<StageJob<'a>>,
+    pending_deps: Vec<usize>,
+    pending_jobs: Vec<Option<StageJob<'a>>>,
+    giants: Vec<GiantQueueEntry>,
+    remaining_giant_batches: usize,
+    waiters: Vec<Vec<RangeWaiter>>,
+    dl_done: bool,
+    stop: bool,
+}
+
+struct StageQueue<'a> {
+    state: Mutex<StageQueueState<'a>>,
+    ready: Condvar,
+}
+
+impl<'a> StageQueue<'a> {
+    fn unlock_range(&self, range_id: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.stop {
+            return;
+        }
+        let waiters = std::mem::take(&mut state.waiters[range_id]);
+        let mut unlocked_any = false;
+        for waiter in waiters {
+            match waiter {
+                RangeWaiter::Normal(task_id) => {
+                    if state.pending_deps[task_id] > 0 {
+                        state.pending_deps[task_id] -= 1;
+                        if state.pending_deps[task_id] == 0
+                            && let Some(job) = state.pending_jobs[task_id].take()
+                        {
+                            state.materialize_ready.push_back(job);
+                            unlocked_any = true;
+                        }
+                    }
+                }
+                RangeWaiter::Giant {
+                    giant_idx,
+                    batch_idx,
+                } => {
+                    let entry = &mut state.giants[giant_idx];
+                    if entry.batch_deps[batch_idx] > 0 {
+                        entry.batch_deps[batch_idx] -= 1;
+                        if entry.batch_deps[batch_idx] == 0
+                            && batch_idx < entry.window_end
+                            && !entry.dispatched[batch_idx]
+                        {
+                            entry.dispatched[batch_idx] = true;
+                            let is_head = batch_idx == entry.next_write;
+                            let job = StageJob::GiantBatch {
+                                giant_idx,
+                                batch_idx,
+                            };
+                            if is_head {
+                                state.materialize_ready.push_front(job);
+                            } else {
+                                state.materialize_ready.push_back(job);
+                            }
+                            unlocked_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if unlocked_any {
+            self.ready.notify_all();
+        }
+    }
+
+    fn advance_giant_window(
+        &self,
+        giant_idx: usize,
+        written_batches: usize,
+        new_next_write: usize,
+        window_size: usize,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if state.stop {
+            return;
+        }
+        state.remaining_giant_batches = state
+            .remaining_giant_batches
+            .saturating_sub(written_batches);
+        let mut notify = state.dl_done && state.remaining_giant_batches == 0;
+        let (old_end, new_end) = {
+            let entry = &mut state.giants[giant_idx];
+            entry.next_write = new_next_write;
+            let old_end = entry.window_end;
+            let new_end = new_next_write
+                .saturating_add(window_size)
+                .min(entry.batch_deps.len());
+            entry.window_end = new_end;
+            (old_end, new_end)
+        };
+        for batch_idx in old_end..new_end {
+            let ready = {
+                let entry = &mut state.giants[giant_idx];
+                if entry.batch_deps[batch_idx] == 0 && !entry.dispatched[batch_idx] {
+                    entry.dispatched[batch_idx] = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if ready {
+                let job = StageJob::GiantBatch {
+                    giant_idx,
+                    batch_idx,
+                };
+                if batch_idx == new_next_write {
+                    state.materialize_ready.push_front(job);
+                } else {
+                    state.materialize_ready.push_back(job);
+                }
+                notify = true;
+            }
+        }
+        if notify {
+            self.ready.notify_all();
+        }
+    }
+
+    fn mark_downloads_done(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.dl_done = true;
+        self.ready.notify_all();
+    }
+
+    fn signal_stop(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.stop = true;
+        self.ready.notify_all();
+    }
+
+    fn pop_next(&self) -> Option<StageJob<'a>> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.stop {
+                return None;
+            }
+            if let Some(job) = state.materialize_ready.pop_front() {
+                return Some(job);
+            }
+            if let Some(job) = state.copy_ready.pop_front() {
+                return Some(job);
+            }
+            if state.dl_done && state.remaining_giant_batches == 0 {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+}
+
+fn collect_chunk_range_deps(
+    chunks: &[Chunk],
+    manifest: &AuthenticatedManifest,
+    range_index: &RangeIndex,
+    local_chunks: &BTreeMap<u64, LocalChunk>,
+    exempt: &ChunkExemptions,
+) -> Result<Vec<usize>, LauncherError> {
+    let mut deps = Vec::new();
+    for expected in chunks {
+        if exempt.zeros.contains(expected) || local_chunks.contains_key(&expected.id) {
+            continue;
+        }
+        let Some(chunk) = manifest.chunks.get(&expected.id) else {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        };
+        if let Some(range_id) = range_index.lookup_id(chunk)? {
+            deps.push(range_id);
+        }
+    }
+    deps.sort_unstable();
+    deps.dedup();
+    Ok(deps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_pipeline<'a>(
+    paths: &LauncherPaths,
+    manifest: &AuthenticatedManifest,
+    staging: &Path,
+    reusable_files: &[&'a ManagedFile],
+    required: &[&'a ManagedFile],
+    prepared: &PreparedPlan,
     source: &dyn ContentSource,
+    range_store: &RangeStore,
     cancellation: &CancellationToken,
+    materialize_watermark: &mut u64,
     progress: &mut dyn FnMut(OperationProgress),
     download_workers: usize,
-) -> Result<(), LauncherError> {
+) -> Result<(MaterializePass<'a>, Duration, Duration), LauncherError> {
+    let cache = &paths.cache_root;
+    let ranges = &prepared.ranges;
     fs::create_dir_all(cache).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let total = ranges.iter().map(DownloadRange::len).sum::<u64>();
-    let mut completed = ranges.iter().try_fold(0u64, |total, range| {
-        retained_range_bytes(cache, range).and_then(|retained| {
-            total
-                .checked_add(retained)
-                .ok_or(LauncherError::of(FailureCode::InsufficientSpace))
-        })
+
+    let dl_total = ranges.iter().map(DownloadRange::len).sum::<u64>();
+    let mut dl_completed = ranges.iter().try_fold(0u64, |acc, range| {
+        let retained = if range_store.contains(&range.path(cache)) {
+            range.len()
+        } else {
+            retained_range_bytes(cache, range)?
+        };
+        acc.checked_add(retained)
+            .ok_or(LauncherError::of(FailureCode::InsufficientSpace))
     })?;
-    if total > 0 {
+    if dl_total > 0 {
         progress(OperationProgress {
             stage: ProgressStage::Download,
-            completed,
-            total: Some(total),
+            completed: dl_completed,
+            total: Some(dl_total),
         });
     }
-    let queue = Arc::new(Mutex::new(VecDeque::from(ranges.to_vec())));
-    let failed = Arc::new(AtomicBool::new(false));
-    let (sender, receiver) = mpsc::channel();
-    let workers = download_workers.min(ranges.len());
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            let queue = Arc::clone(&queue);
-            let failed = Arc::clone(&failed);
-            let sender = sender.clone();
+
+    // Pre-create all unique staging parent directories once on the main thread.
+    let mut parents = HashSet::new();
+    for file in reusable_files.iter().chain(required.iter()) {
+        cancellation_point(cancellation)?;
+        if let Some(parent) = staging.join(&file.path).parent()
+            && parents.insert(parent.to_path_buf())
+        {
+            fs::create_dir_all(parent).map_err(staging_io)?;
+        }
+    }
+
+    let range_index = RangeIndex::pending(ranges, cache);
+    let sources = MaterializationSources {
+        manifest,
+        ranges: &range_index,
+        local_chunks: &prepared.local_chunks,
+        clone_sources: &prepared.clone_sources,
+        exempt: &prepared.exempt,
+    };
+
+    let mut copy_ready = VecDeque::new();
+    let has_excluded = paths.managed_root.is_dir();
+    if has_excluded {
+        copy_ready.push_back(StageJob::Excluded);
+    }
+    let mut sorted_reusables = reusable_files.to_vec();
+    sorted_reusables.sort_unstable_by_key(|file| std::cmp::Reverse(file.size()));
+    for file in sorted_reusables {
+        copy_ready.push_back(StageJob::CopyReusable(file));
+    }
+
+    let stage_worker_budget = materialize_worker_count();
+    let giant_window = (stage_worker_budget * 2).max(2);
+
+    let mut materialize_ready = VecDeque::new();
+    let mut pending_deps: Vec<usize> = Vec::new();
+    let mut pending_jobs: Vec<Option<StageJob<'a>>> = Vec::new();
+    let mut waiters: Vec<Vec<RangeWaiter>> = vec![Vec::new(); ranges.len()];
+    let mut giant_files: Vec<GiantFileState<'a>> = Vec::new();
+    let mut giant_queues: Vec<GiantQueueEntry> = Vec::new();
+    let mut remaining_giant_batches = 0usize;
+
+    // Track per-file/batch dependency lists so we can prioritize download order for early unlocking.
+    let mut normal_dep_order: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut giant_dep_order: Vec<Vec<usize>> = Vec::new();
+
+    let mut normal_entries: Vec<(usize, &'a ManagedFile)> = Vec::new();
+    for (req_idx, &file) in required.iter().enumerate() {
+        cancellation_point(cancellation)?;
+        if stage_worker_budget > 1
+            && file.size() >= GIANT_MATERIALIZE_BYTES
+            && file.chunks.len() >= GIANT_MATERIALIZE_CHUNKS
+            && !prepared.clone_sources.contains_key(&file.path)
+        {
+            let destination = staging.join(&file.path);
+            let temporary = materialize_temporary(&destination);
+            let output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .map_err(staging_io)?;
+            let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut start = 0usize;
+            while start < file.chunks.len() {
+                let mut bytes = 0u64;
+                let mut end = start;
+                while end < file.chunks.len()
+                    && (end == start || bytes < MATERIALIZE_BATCH_TARGET_BYTES)
+                {
+                    bytes += file.chunks[end].size;
+                    end += 1;
+                }
+                batches.push(start..end);
+                start = end;
+            }
+            let giant_idx = giant_files.len();
+            let batch_count = batches.len();
+            remaining_giant_batches += batch_count;
+            let mut batch_deps = Vec::with_capacity(batch_count);
+            let mut dispatched = vec![false; batch_count];
+            let initial_window = giant_window.min(batch_count);
+            for (batch_idx, chunk_range) in batches.iter().enumerate() {
+                let deps = collect_chunk_range_deps(
+                    &file.chunks[chunk_range.clone()],
+                    manifest,
+                    &range_index,
+                    &prepared.local_chunks,
+                    &prepared.exempt,
+                )?;
+                batch_deps.push(deps.len());
+                if deps.is_empty() {
+                    if batch_idx < initial_window {
+                        dispatched[batch_idx] = true;
+                        materialize_ready.push_back(StageJob::GiantBatch {
+                            giant_idx,
+                            batch_idx,
+                        });
+                    }
+                } else {
+                    for &rid in &deps {
+                        waiters[rid].push(RangeWaiter::Giant {
+                            giant_idx,
+                            batch_idx,
+                        });
+                    }
+                    giant_dep_order.push(deps);
+                }
+            }
+            giant_files.push(GiantFileState {
+                file,
+                batches,
+                destination,
+                temporary,
+                writer: Mutex::new(GiantWriter {
+                    output: Some(BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, output)),
+                    next_write: 0,
+                    completed: BTreeMap::new(),
+                    free_bufs: Vec::new(),
+                }),
+                renamed: AtomicBool::new(false),
+            });
+            giant_queues.push(GiantQueueEntry {
+                batch_deps,
+                dispatched,
+                next_write: 0,
+                window_end: initial_window,
+            });
+        } else {
+            normal_entries.push((req_idx, file));
+        }
+    }
+
+    // LPT order for normal files so large independent files start early.
+    normal_entries.sort_unstable_by_key(|(_, file)| std::cmp::Reverse(file.size()));
+    for (req_idx, file) in normal_entries {
+        let deps = collect_chunk_range_deps(
+            &file.chunks,
+            manifest,
+            &range_index,
+            &prepared.local_chunks,
+            &prepared.exempt,
+        )?;
+        let job = StageJob::MaterializeFile { req_idx, file };
+        if deps.is_empty() {
+            materialize_ready.push_back(job);
+        } else {
+            let task_id = pending_deps.len();
+            pending_deps.push(deps.len());
+            pending_jobs.push(Some(job));
+            for &rid in &deps {
+                waiters[rid].push(RangeWaiter::Normal(task_id));
+            }
+            normal_dep_order.push((deps.len(), deps));
+        }
+    }
+
+    // Build download queue ordered to unlock files with fewest range deps first,
+    // followed by giant-file batches in sequential offset order.
+    normal_dep_order.sort_unstable_by_key(|(count, _)| *count);
+    let mut queued = vec![false; ranges.len()];
+    let mut dl_order = VecDeque::with_capacity(ranges.len());
+    for (_, deps) in normal_dep_order {
+        for rid in deps {
+            if !queued[rid] {
+                queued[rid] = true;
+                dl_order.push_back(rid);
+            }
+        }
+    }
+    for deps in giant_dep_order {
+        for rid in deps {
+            if !queued[rid] {
+                queued[rid] = true;
+                dl_order.push_back(rid);
+            }
+        }
+    }
+    for (rid, was_queued) in queued.into_iter().enumerate() {
+        if !was_queued {
+            dl_order.push_back(rid);
+        }
+    }
+
+    let dl_workers = download_workers.min(ranges.len());
+    let has_stage_work = !materialize_ready.is_empty()
+        || !copy_ready.is_empty()
+        || !pending_jobs.is_empty()
+        || remaining_giant_batches > 0;
+    let stage_workers = if has_stage_work {
+        stage_worker_budget
+    } else {
+        0
+    };
+    if dl_workers == 0 && stage_workers == 0 {
+        return Ok((
+            MaterializePass::Ready(Vec::new()),
+            Duration::ZERO,
+            Duration::ZERO,
+        ));
+    }
+
+    let mat_total: u64 = required.iter().map(|file| file.size()).sum();
+    let stage_queue = StageQueue {
+        state: Mutex::new(StageQueueState {
+            materialize_ready,
+            copy_ready,
+            pending_deps,
+            pending_jobs,
+            giants: giant_queues,
+            remaining_giant_batches,
+            waiters,
+            dl_done: dl_workers == 0,
+            stop: false,
+        }),
+        ready: Condvar::new(),
+    };
+    let dl_queue = Mutex::new(dl_order);
+    let dl_remaining_workers = AtomicUsize::new(dl_workers);
+    let stop = AtomicBool::new(false);
+    let try_reflink = AtomicBool::new(prepared.reflink_supported.unwrap_or(true));
+    let (tx, rx) = mpsc::channel::<PipelineMsg>();
+
+    let started = Instant::now();
+    let mut dl_finished_at: Option<Instant> = (dl_workers == 0).then_some(started);
+    let mut downloads_complete = dl_workers == 0;
+    let mut mat_completed = 0u64;
+    let mut unchecked_clones: Vec<&'a str> = Vec::new();
+    let mut retry = false;
+
+    let run_result: Result<(), LauncherError> = thread::scope(|scope| {
+        for _ in 0..dl_workers {
+            let tx = tx.clone();
+            let dl_queue = &dl_queue;
+            let dl_remaining_workers = &dl_remaining_workers;
+            let range_index = &range_index;
+            let stage_queue = &stage_queue;
+            let stop = &stop;
             scope.spawn(move || {
                 let result = loop {
-                    if failed.load(Ordering::Acquire) {
+                    if stop.load(Ordering::Acquire) {
                         break Ok(());
                     }
-                    let range = match queue.lock() {
-                        Ok(mut queue) => queue.pop_front(),
+                    let range_id = match dl_queue.lock() {
+                        Ok(mut q) => q.pop_front(),
                         Err(_) => break Err(LauncherError::of(FailureCode::Filesystem)),
                     };
-                    let Some(range) = range else { break Ok(()) };
-                    if let Err(error) = obtain_range(cache, &range, source, cancellation, &sender) {
-                        failed.store(true, Ordering::Release);
+                    let Some(range_id) = range_id else {
+                        break Ok(());
+                    };
+                    let range = &ranges[range_id];
+                    if let Err(error) =
+                        obtain_range(cache, range, source, range_store, cancellation, &tx)
+                    {
+                        stop.store(true, Ordering::Release);
+                        stage_queue.signal_stop();
                         break Err(error);
                     }
+                    let bytes = range_store.get(&range_index.entry(range_id).path);
+                    range_index.mark_ready(range_id, bytes);
+                    stage_queue.unlock_range(range_id);
                 };
-                let _ = sender.send(DownloadMessage::Done(result));
+                if dl_remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    stage_queue.mark_downloads_done();
+                }
+                let _ = tx.send(PipelineMsg::DlDone(result));
             });
         }
-        drop(sender);
-        let mut done = 0;
-        let mut error = None;
-        while done < workers {
-            match receiver.recv() {
-                Ok(DownloadMessage::Bytes(bytes)) => {
-                    completed = completed.saturating_add(bytes).min(total);
+
+        for _ in 0..stage_workers {
+            let tx = tx.clone();
+            let stage_queue = &stage_queue;
+            let sources = &sources;
+            let giant_files = &giant_files;
+            let stop = &stop;
+            let try_reflink = &try_reflink;
+            scope.spawn(move || {
+                let outcome = (|| -> Result<(), LauncherError> {
+                    let mut ctx = MaterializeContext::new()?;
+                    while let Some(job) = stage_queue.pop_next() {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        cancellation_point(cancellation)?;
+                        match job {
+                            StageJob::Excluded => {
+                                let mut local_reflink = try_reflink.load(Ordering::Relaxed);
+                                let res = copy_excluded(
+                                    &paths.managed_root,
+                                    staging,
+                                    &mut local_reflink,
+                                    cancellation,
+                                );
+                                if !local_reflink {
+                                    try_reflink.store(false, Ordering::Relaxed);
+                                }
+                                res?;
+                            }
+                            StageJob::CopyReusable(file) => {
+                                let mut local_reflink = try_reflink.load(Ordering::Relaxed);
+                                let res = copy_regular(
+                                    &paths.managed_root.join(&file.path),
+                                    &staging.join(&file.path),
+                                    &mut local_reflink,
+                                );
+                                if !local_reflink {
+                                    try_reflink.store(false, Ordering::Relaxed);
+                                }
+                                res?;
+                            }
+                            StageJob::MaterializeFile { req_idx, file } => {
+                                let mut last = 0u64;
+                                let mut pending = 0u64;
+                                let materialized = materialize_with_store(
+                                    file,
+                                    sources,
+                                    Some(range_store),
+                                    &mut ctx,
+                                    staging,
+                                    cancellation,
+                                    &mut |bytes| {
+                                        let delta = bytes.saturating_sub(last);
+                                        last = bytes;
+                                        pending += delta;
+                                        if pending >= PROGRESS_COALESCE_BYTES {
+                                            let _ = tx.send(PipelineMsg::MatBytes(pending));
+                                            pending = 0;
+                                        }
+                                    },
+                                )?;
+                                let tail = file.size().saturating_sub(last);
+                                pending += tail;
+                                if pending > 0 {
+                                    let _ = tx.send(PipelineMsg::MatBytes(pending));
+                                }
+                                match materialized {
+                                    Materialized::Ready => {}
+                                    Materialized::UncheckedClone => {
+                                        let _ = tx.send(PipelineMsg::UncheckedClone(req_idx));
+                                    }
+                                    Materialized::NeedsVerifiedSources => {
+                                        stop.store(true, Ordering::Release);
+                                        stage_queue.signal_stop();
+                                        let _ = tx.send(PipelineMsg::NeedsRetry);
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            StageJob::GiantBatch {
+                                giant_idx,
+                                batch_idx,
+                            } => {
+                                let giant = &giant_files[giant_idx];
+                                let chunk_range = giant.batches[batch_idx].clone();
+                                let mut batch_buf = giant.take_buf();
+                                for expected in &giant.file.chunks[chunk_range] {
+                                    if stop.load(Ordering::Acquire) {
+                                        return Ok(());
+                                    }
+                                    cancellation_point(cancellation)?;
+                                    if !materialize_chunk_to_sink(
+                                        expected,
+                                        sources,
+                                        Some(range_store),
+                                        &mut ctx,
+                                        &mut batch_buf,
+                                        cancellation,
+                                        &mut |_| {},
+                                    )? {
+                                        stop.store(true, Ordering::Release);
+                                        stage_queue.signal_stop();
+                                        let _ = tx.send(PipelineMsg::NeedsRetry);
+                                        return Ok(());
+                                    }
+                                }
+                                if stop.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let (written_bytes, written_batches, new_next_write) =
+                                    giant.submit_batch(batch_idx, batch_buf, giant_window)?;
+                                if written_bytes > 0 {
+                                    let _ = tx.send(PipelineMsg::MatBytes(written_bytes));
+                                }
+                                if written_batches > 0 {
+                                    stage_queue.advance_giant_window(
+                                        giant_idx,
+                                        written_batches,
+                                        new_next_write,
+                                        giant_window,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if outcome.is_err() {
+                    stop.store(true, Ordering::Release);
+                    stage_queue.signal_stop();
+                }
+                let _ = tx.send(PipelineMsg::StageDone(outcome));
+            });
+        }
+        drop(tx);
+
+        let mut dl_done_count = 0usize;
+        let mut stage_done_count = 0usize;
+        let mut err: Option<LauncherError> = None;
+
+        let emit_mat =
+            |completed: u64, watermark: &mut u64, progress: &mut dyn FnMut(OperationProgress)| {
+                if mat_total > 0 && completed > *watermark {
+                    *watermark = completed;
                     progress(OperationProgress {
-                        stage: ProgressStage::Download,
+                        stage: ProgressStage::Materialize,
                         completed,
-                        total: Some(total),
+                        total: Some(mat_total),
                     });
                 }
-                Ok(DownloadMessage::Done(result)) => {
-                    done += 1;
-                    if let Err(failure) = result
-                        && error.is_none()
+            };
+
+        while dl_done_count < dl_workers || stage_done_count < stage_workers {
+            match rx.recv() {
+                Ok(PipelineMsg::DlBytes(bytes)) => {
+                    dl_completed = dl_completed.saturating_add(bytes).min(dl_total);
+                    if !downloads_complete {
+                        progress(OperationProgress {
+                            stage: ProgressStage::Download,
+                            completed: dl_completed,
+                            total: Some(dl_total),
+                        });
+                    }
+                }
+                Ok(PipelineMsg::DlDone(res)) => {
+                    dl_done_count += 1;
+                    if let Err(failure) = res
+                        && err.is_none()
                     {
-                        error = Some(failure);
+                        err = Some(failure);
+                    }
+                    if dl_done_count == dl_workers && !downloads_complete {
+                        downloads_complete = true;
+                        dl_finished_at = Some(Instant::now());
+                        if err.is_none() && !retry {
+                            if dl_total > 0 && dl_completed < dl_total {
+                                dl_completed = dl_total;
+                                progress(OperationProgress {
+                                    stage: ProgressStage::Download,
+                                    completed: dl_total,
+                                    total: Some(dl_total),
+                                });
+                            }
+                            emit_mat(mat_completed, materialize_watermark, progress);
+                        }
+                    }
+                }
+                Ok(PipelineMsg::MatBytes(delta)) => {
+                    mat_completed = mat_completed.saturating_add(delta).min(mat_total);
+                    if downloads_complete && err.is_none() && !retry {
+                        emit_mat(mat_completed, materialize_watermark, progress);
+                    }
+                }
+                Ok(PipelineMsg::UncheckedClone(req_idx)) => {
+                    unchecked_clones.push(required[req_idx].path.as_str());
+                }
+                Ok(PipelineMsg::NeedsRetry) => {
+                    retry = true;
+                }
+                Ok(PipelineMsg::StageDone(res)) => {
+                    stage_done_count += 1;
+                    if let Err(failure) = res
+                        && err.is_none()
+                    {
+                        err = Some(failure);
                     }
                 }
                 Err(_) => {
-                    error.get_or_insert(LauncherError::of(FailureCode::Filesystem));
+                    err.get_or_insert(LauncherError::of(FailureCode::Filesystem));
                     break;
                 }
             }
         }
-        error.map_or(Ok(()), Err)
-    })
+        err.map_or(Ok(()), Err)
+    });
+
+    if run_result.is_err() || retry {
+        for giant in &giant_files {
+            giant.cleanup_if_incomplete();
+        }
+    }
+    run_result?;
+
+    let finished = Instant::now();
+    let dl_end = dl_finished_at.unwrap_or(finished);
+    let acq_elapsed = dl_end.saturating_duration_since(started);
+    let mat_elapsed = finished.saturating_duration_since(dl_end);
+
+    if retry {
+        Ok((
+            MaterializePass::NeedsVerifiedSources,
+            acq_elapsed,
+            mat_elapsed,
+        ))
+    } else {
+        Ok((
+            MaterializePass::Ready(unchecked_clones),
+            acq_elapsed,
+            mat_elapsed,
+        ))
+    }
 }
 
 fn obtain_range(
     cache: &Path,
     range: &DownloadRange,
     source: &dyn ContentSource,
+    range_store: &RangeStore,
     cancellation: &CancellationToken,
-    progress: &mpsc::Sender<DownloadMessage>,
+    progress: &mpsc::Sender<PipelineMsg>,
 ) -> Result<(), LauncherError> {
     let path = range.path(cache);
     let partial = path.with_extension("range.part");
     reject_symlink(&path)?;
     reject_symlink(&partial)?;
+    if range_store.contains(&path) {
+        return Ok(());
+    }
     if path.is_file() {
         if fs::metadata(&path)
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
@@ -1463,30 +2511,107 @@ fn obtain_range(
         retained = 0;
     }
     cancellation_point(cancellation)?;
+
+    // Fast path: keep bounded transient range artifacts in RAM to avoid writing and re-reading
+    // hundreds of MiB of work-set files on the happy path; spill partials to disk on cancel/error.
+    if range_store.try_reserve(range.len()) {
+        let outcome = (|| -> Result<(), LauncherError> {
+            let mut buf = Vec::with_capacity(range.len() as usize);
+            if retained > 0 {
+                let existing =
+                    fs::read(&partial).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+                if existing.len() as u64 != retained {
+                    return Err(LauncherError::of(FailureCode::Filesystem));
+                }
+                buf.extend_from_slice(&existing);
+            }
+            let request_start = range
+                .start
+                .checked_add(retained)
+                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+            let response = {
+                let mut sink = ProgressWriter {
+                    inner: &mut buf,
+                    progress: progress.clone(),
+                    pending: 0,
+                };
+                let res = source.read_bundle_range(
+                    range.bundle_id,
+                    request_start,
+                    range.end,
+                    &mut sink,
+                    cancellation,
+                    &mut |_| {},
+                );
+                let _ = sink.flush();
+                res
+            };
+            let persist_partial = |bytes: &[u8]| {
+                if bytes.len() as u64 > retained && (bytes.len() as u64) < range.len() {
+                    let _ = fs::write(&partial, bytes);
+                }
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    persist_partial(&buf);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = cancellation_point(cancellation) {
+                persist_partial(&buf);
+                return Err(error);
+            }
+            if response.start != request_start
+                || response.end != range.end
+                || response.total != range.bundle_size
+                || buf.len() as u64 != range.len()
+            {
+                persist_partial(&buf);
+                return Err(LauncherError::of(FailureCode::RetryableNetwork));
+            }
+            if retained > 0 {
+                let _ = fs::remove_file(&partial);
+            }
+            range_store.insert(path, Arc::from(buf));
+            Ok(())
+        })();
+        if outcome.is_err() {
+            range_store.release(range.len());
+        }
+        return outcome;
+    }
+
     if retained < range.len() {
         let request_start = range
             .start
             .checked_add(retained)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        let mut output = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&partial)
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, file);
         let response = {
             let mut sink = ProgressWriter {
                 inner: &mut output,
                 progress: progress.clone(),
+                pending: 0,
             };
-            source.read_bundle_range(
+            let response = source.read_bundle_range(
                 range.bundle_id,
                 request_start,
                 range.end,
                 &mut sink,
                 cancellation,
                 &mut |_| {},
-            )?
+            )?;
+            sink.flush()
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            response
         };
+        drop(output);
         cancellation_point(cancellation)?;
         if response.start != request_start
             || response.end != range.end
@@ -1498,45 +2623,90 @@ fn obtain_range(
         {
             return Err(LauncherError::of(FailureCode::RetryableNetwork));
         }
-        output
-            .sync_all()
-            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     }
-    fs::rename(&partial, &path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    sync_directory(cache)
+    // Range files in `cache/` are transient work-set artifacts deleted after commit and
+    // fully zstd/BLAKE3-verified during materialization; keeping them in page cache avoids
+    // dozens of serialized fsync barriers while preserving resumability across cancellations.
+    fs::rename(&partial, &path).map_err(|_| LauncherError::of(FailureCode::Filesystem))
 }
 
-#[derive(Clone, Debug)]
-struct RangeLocation {
+#[derive(Debug)]
+struct RangeEntry {
+    start: u64,
+    end: u64,
     path: PathBuf,
-    base_offset: u64,
+    bytes: OnceLock<Option<Arc<[u8]>>>,
 }
 
-fn range_paths_by_chunk(
-    manifest: &AuthenticatedManifest,
-    ranges: &[DownloadRange],
-    cache: &Path,
-) -> Result<BTreeMap<u64, RangeLocation>, LauncherError> {
-    let mut result = BTreeMap::new();
-    for (id, chunk) in &manifest.chunks {
+#[derive(Default)]
+struct RangeIndex {
+    entries: Vec<RangeEntry>,
+    by_bundle: HashMap<u64, Vec<(u64, usize)>>,
+}
+
+impl RangeIndex {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new(ranges: &[DownloadRange], cache: &Path, store: Option<&RangeStore>) -> Self {
+        let index = Self::pending(ranges, cache);
+        for (id, entry) in index.entries.iter().enumerate() {
+            let bytes = store.and_then(|s| s.get(&entry.path));
+            index.mark_ready(id, bytes);
+        }
+        index
+    }
+
+    fn pending(ranges: &[DownloadRange], cache: &Path) -> Self {
+        let mut entries = Vec::with_capacity(ranges.len());
+        let mut by_bundle: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
+        for (idx, range) in ranges.iter().enumerate() {
+            entries.push(RangeEntry {
+                start: range.start,
+                end: range.end,
+                path: range.path(cache),
+                bytes: OnceLock::new(),
+            });
+            by_bundle
+                .entry(range.bundle_id)
+                .or_default()
+                .push((range.start, idx));
+        }
+        for list in by_bundle.values_mut() {
+            list.sort_unstable_by_key(|(start, _)| *start);
+        }
+        Self { entries, by_bundle }
+    }
+
+    fn entry(&self, id: usize) -> &RangeEntry {
+        &self.entries[id]
+    }
+
+    fn mark_ready(&self, id: usize, bytes: Option<Arc<[u8]>>) {
+        let _ = self.entries[id].bytes.set(bytes);
+    }
+
+    fn lookup_id(&self, chunk: &RmanChunk) -> Result<Option<usize>, LauncherError> {
+        let Some(list) = self.by_bundle.get(&chunk.bundle_id) else {
+            return Ok(None);
+        };
         let end = chunk
             .offset
             .checked_add(u64::from(chunk.compressed_size))
             .and_then(|end| end.checked_sub(1))
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        if let Some(range) = ranges.iter().find(|range| {
-            range.bundle_id == chunk.bundle_id && range.start <= chunk.offset && range.end >= end
-        }) {
-            result.insert(
-                *id,
-                RangeLocation {
-                    path: range.path(cache),
-                    base_offset: range.start,
-                },
-            );
+        let idx = list.partition_point(|(start, _)| *start <= chunk.offset);
+        if idx > 0 {
+            let entry_id = list[idx - 1].1;
+            let entry = &self.entries[entry_id];
+            if entry.start <= chunk.offset && entry.end >= end {
+                return Ok(Some(entry_id));
+            }
         }
+        Ok(None)
     }
-    Ok(result)
+
+    fn lookup(&self, chunk: &RmanChunk) -> Result<Option<&RangeEntry>, LauncherError> {
+        Ok(self.lookup_id(chunk)?.map(|id| &self.entries[id]))
+    }
 }
 
 fn bundle_id_from_name(name: &std::ffi::OsStr) -> Option<u64> {
@@ -1623,7 +2793,7 @@ fn materialize_temporary(destination: &Path) -> PathBuf {
 
 struct MaterializationSources<'a> {
     manifest: &'a AuthenticatedManifest,
-    ranges: &'a BTreeMap<u64, RangeLocation>,
+    ranges: &'a RangeIndex,
     local_chunks: &'a BTreeMap<u64, LocalChunk>,
     clone_sources: &'a BTreeMap<String, CloneSource>,
     exempt: &'a ChunkExemptions,
@@ -1663,6 +2833,95 @@ impl ClonedDraft<'_> {
     }
 }
 
+const MAX_OPEN_LOCAL_FILES: usize = 32;
+const LOCAL_INPUT_BUFFER: usize = 64 * 1024;
+const MATERIALIZE_WRITE_BUFFER: usize = 256 * 1024;
+
+struct LocalInput {
+    reader: BufReader<File>,
+    len: u64,
+    pos: u64,
+    last_used: u64,
+}
+
+impl LocalInput {
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.pos == offset {
+            return Ok(());
+        }
+        if offset > self.pos {
+            let skip = offset - self.pos;
+            let buffered = self.reader.buffer().len() as u64;
+            if skip <= buffered {
+                self.reader.consume(skip as usize);
+                self.pos = offset;
+                return Ok(());
+            }
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
+    }
+}
+
+struct MaterializeContext {
+    decoder: ChunkDecoder,
+    local_inputs: HashMap<PathBuf, LocalInput>,
+    clock: u64,
+}
+
+impl MaterializeContext {
+    fn new() -> Result<Self, LauncherError> {
+        Ok(Self {
+            decoder: ChunkDecoder::new()?,
+            local_inputs: HashMap::new(),
+            clock: 0,
+        })
+    }
+
+    fn open_local(&mut self, path: &Path) -> Result<&mut LocalInput, LauncherError> {
+        self.clock += 1;
+        let tick = self.clock;
+        if self.local_inputs.contains_key(path) {
+            let entry = self.local_inputs.get_mut(path).unwrap();
+            entry.last_used = tick;
+            return Ok(entry);
+        }
+        if self.local_inputs.len() >= MAX_OPEN_LOCAL_FILES
+            && let Some(oldest) = self
+                .local_inputs
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            self.local_inputs.remove(&oldest);
+        }
+        let file =
+            open_local_file(path)?.ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let len = file
+            .metadata()
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+            .len();
+        let key = path.to_path_buf();
+        self.local_inputs.insert(
+            key.clone(),
+            LocalInput {
+                reader: BufReader::with_capacity(LOCAL_INPUT_BUFFER, file),
+                len,
+                pos: 0,
+                last_used: tick,
+            },
+        );
+        Ok(self.local_inputs.get_mut(&key).unwrap())
+    }
+}
+
+const MAX_MATERIALIZE_WORKERS: usize = 4;
+const GIANT_MATERIALIZE_BYTES: u64 = 16 * 1024 * 1024;
+const GIANT_MATERIALIZE_CHUNKS: usize = 128;
+const MATERIALIZE_BATCH_TARGET_BYTES: u64 = 4 * 1024 * 1024;
+const PROGRESS_COALESCE_BYTES: u64 = 64 * 1024;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Materialized {
     Ready,
@@ -1670,9 +2929,35 @@ enum Materialized {
     NeedsVerifiedSources,
 }
 
+enum MaterializePass<'a> {
+    Ready(Vec<&'a str>),
+    NeedsVerifiedSources,
+}
+
+fn materialize_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, MAX_MATERIALIZE_WORKERS)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn materialize(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
+    ctx: &mut MaterializeContext,
+    staging: &Path,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Materialized, LauncherError> {
+    materialize_with_store(file, sources, None, ctx, staging, cancellation, progress)
+}
+
+fn materialize_with_store(
+    file: &ManagedFile,
+    sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
+    ctx: &mut MaterializeContext,
     staging: &Path,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
@@ -1692,7 +2977,7 @@ fn materialize(
     let result = (|| {
         let defer_readback = !sources.exempt.deferred.is_empty();
         let mut draft = None;
-        let mut output = if let Some(source) = sources.clone_sources.get(&file.path)
+        let raw_output = if let Some(source) = sources.clone_sources.get(&file.path)
             && let Some(output) = try_clone_staging_file(&source.path, &temporary)?
         {
             owns_temporary = true;
@@ -1721,11 +3006,21 @@ fn materialize(
             owns_temporary = true;
             output
         };
-        let Some(retained) =
-            write_materialized_chunks(file, sources, &mut output, draft, cancellation, progress)?
+        let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, raw_output);
+        let Some(retained) = write_materialized_chunks(
+            file,
+            sources,
+            range_store,
+            ctx,
+            &mut output,
+            draft,
+            cancellation,
+            progress,
+        )?
         else {
             return Ok(Materialized::NeedsVerifiedSources);
         };
+        output.flush().map_err(staging_io)?;
         let unchecked = defer_readback && retained > 0;
         if retained > 0 {
             let status = if unchecked { "unchecked" } else { "verified" };
@@ -1752,15 +3047,88 @@ fn materialize(
     result
 }
 
+fn materialize_chunk_to_sink<W: Write>(
+    expected: &Chunk,
+    sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
+    ctx: &mut MaterializeContext,
+    sink: &mut W,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<bool, LauncherError> {
+    if sources.exempt.zeros.contains(expected) {
+        let mut written = 0;
+        while written < expected.size {
+            cancellation_point(cancellation)?;
+            let n = (expected.size - written).min(ZERO_BLOCK.len() as u64) as usize;
+            sink.write_all(&ZERO_BLOCK[..n]).map_err(staging_io)?;
+            written += n as u64;
+            progress(written);
+        }
+        return Ok(true);
+    }
+    if let Some(local) = sources.local_chunks.get(&expected.id) {
+        let input = ctx.open_local(&local.path)?;
+        return copy_local_chunk(local, expected.id, input, sink, cancellation, progress);
+    }
+    let chunk = sources
+        .manifest
+        .chunks
+        .get(&expected.id)
+        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+    let range = match sources.ranges.lookup(chunk)? {
+        Some(range) => range,
+        None if sources.exempt.deferred.contains(&expected.id) => return Ok(false),
+        None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
+    };
+    let decode_res = if let Some(bytes) = range.bytes.get().and_then(Option::as_ref) {
+        ctx.decoder
+            .decode_chunk_from_slice(bytes, range.start, chunk, sink, cancellation, progress)
+    } else {
+        ctx.decoder.decode_chunk_to_at(
+            &range.path,
+            range.start,
+            chunk,
+            sink,
+            cancellation,
+            progress,
+        )
+    };
+    if let Err(error) = decode_res {
+        log::debug!(
+            "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
+            chunk.bundle_id,
+            chunk.id,
+            range.start,
+            error.code()
+        );
+        if matches!(error.classification(), FailureCode::UntrustedRelease) {
+            if let Some(store) = range_store {
+                store.evict(&range.path);
+            }
+            ctx.decoder.evict(&range.path);
+            match fs::remove_file(&range.path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(staging_io(err)),
+            }
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_materialized_chunks(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
-    output: &mut File,
+    range_store: Option<&RangeStore>,
+    ctx: &mut MaterializeContext,
+    output: &mut BufWriter<File>,
     mut draft: Option<ClonedDraft<'_>>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Option<u64>, LauncherError> {
-    let mut local_inputs = BTreeMap::new();
     let mut done = 0u64;
     let mut output_offset = 0u64;
     let mut retained_bytes = 0u64;
@@ -1775,64 +3143,19 @@ fn write_materialized_chunks(
             continue;
         }
         if output_offset != done {
+            output.flush().map_err(staging_io)?;
             output.seek(SeekFrom::Start(done)).map_err(staging_io)?;
         }
-        if sources.exempt.zeros.contains(expected) {
-            let mut written = 0;
-            while written < expected.size {
-                cancellation_point(cancellation)?;
-                let n = (expected.size - written).min(ZERO_BLOCK.len() as u64) as usize;
-                output.write_all(&ZERO_BLOCK[..n]).map_err(staging_io)?;
-                written += n as u64;
-                progress(done + written);
-            }
-        } else if let Some(local) = sources.local_chunks.get(&expected.id) {
-            if !local_inputs.contains_key(&local.path) {
-                let input = open_local_file(&local.path)?
-                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-                local_inputs.insert(local.path.clone(), input);
-            }
-            copy_local_chunk(
-                local,
-                expected.id,
-                local_inputs
-                    .get_mut(&local.path)
-                    .ok_or(LauncherError::of(FailureCode::Filesystem))?,
-                output,
-                cancellation,
-                &mut |bytes| progress(done + bytes),
-            )?;
-        } else {
-            let chunk = sources
-                .manifest
-                .chunks
-                .get(&expected.id)
-                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-            let range = match sources.ranges.get(&expected.id) {
-                Some(range) => range,
-                None if sources.exempt.deferred.contains(&expected.id) => return Ok(None),
-                None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
-            };
-            if let Err(error) = decode_chunk_to_at(
-                &range.path,
-                range.base_offset,
-                chunk,
-                output,
-                cancellation,
-                &mut |bytes| progress(done + bytes),
-            ) {
-                log::debug!(
-                    "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
-                    chunk.bundle_id,
-                    chunk.id,
-                    range.base_offset,
-                    error.code()
-                );
-                if matches!(error.classification(), FailureCode::UntrustedRelease) {
-                    fs::remove_file(&range.path).map_err(staging_io)?;
-                }
-                return Err(error);
-            }
+        if !materialize_chunk_to_sink(
+            expected,
+            sources,
+            range_store,
+            ctx,
+            output,
+            cancellation,
+            &mut |bytes| progress(done + bytes),
+        )? {
+            return Ok(None);
         }
         done += expected.size;
         output_offset = done;
@@ -1925,85 +3248,218 @@ fn try_clone_staging_file(
     Ok(None)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn probe_reflink_support(parent: &Path, source: &Path) -> bool {
+    let Ok(token) = generation() else {
+        return false;
+    };
+    let probe = parent.join(format!(".spatula-reflink-probe-{token}"));
+    let supported = matches!(try_clone_staging_file(source, &probe), Ok(Some(_)));
+    if supported {
+        let _ = fs::remove_file(&probe);
+    }
+    supported
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn probe_reflink_support(_parent: &Path, _source: &Path) -> bool {
+    false
+}
+
+fn handle_local_chunk_mismatch(
+    source: &LocalChunk,
+    input: &LocalInput,
+) -> Result<bool, LauncherError> {
+    if let Some(expected_stamp) = &source.optimistic_stamp {
+        let current_stamp = health::file_stamp(input.reader.get_ref())?;
+        if current_stamp.as_slice() == expected_stamp.as_ref() {
+            // Pre-existing corruption (file unchanged since planning): fall back once
+            // to verified planning so a later copy or CDN download supplies the chunk.
+            return Ok(false);
+        }
+    }
+    Err(LauncherError::of(FailureCode::UntrustedRelease))
+}
+
 fn copy_local_chunk(
     source: &LocalChunk,
     expected_id: u64,
-    input: &mut File,
-    sink: &mut dyn Write,
+    input: &mut LocalInput,
+    sink: &mut impl Write,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
-) -> Result<(), LauncherError> {
-    let metadata = input
-        .metadata()
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+) -> Result<bool, LauncherError> {
     if source
         .offset
         .checked_add(source.size)
-        .is_none_or(|end| end > metadata.len())
+        .is_none_or(|end| end > input.len)
     {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        return handle_local_chunk_mismatch(source, input);
     }
     input
-        .seek(SeekFrom::Start(source.offset))
+        .seek_to(source.offset)
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     let mut remaining = source.size;
     let mut copied = 0u64;
+    // Fast path when the whole chunk fits in the current read-ahead buffer.
+    if remaining > 0 {
+        cancellation_point(cancellation)?;
+        let available = input
+            .reader
+            .fill_buf()
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if available.is_empty() {
+            return handle_local_chunk_mismatch(source, input);
+        }
+        if available.len() as u64 >= remaining {
+            let take = remaining as usize;
+            let slice = &available[..take];
+            let digest = blake3::hash(slice);
+            if u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) != expected_id {
+                input.reader.consume(take);
+                input.pos += remaining;
+                return handle_local_chunk_mismatch(source, input);
+            }
+            sink.write_all(slice)
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            input.reader.consume(take);
+            input.pos += remaining;
+            progress(source.size);
+            return Ok(true);
+        }
+    }
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 64 * 1024];
     while remaining > 0 {
         cancellation_point(cancellation)?;
-        let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-        let read = input
-            .read(&mut buffer[..wanted])
+        let available = input
+            .reader
+            .fill_buf()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        if read == 0 {
-            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        if available.is_empty() {
+            return handle_local_chunk_mismatch(source, input);
         }
-        hasher.update(&buffer[..read]);
-        sink.write_all(&buffer[..read])
+        let take = usize::try_from(remaining.min(available.len() as u64)).unwrap();
+        let slice = &available[..take];
+        hasher.update(slice);
+        sink.write_all(slice)
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        copied += read as u64;
-        remaining -= read as u64;
+        input.reader.consume(take);
+        input.pos += take as u64;
+        copied += take as u64;
+        remaining -= take as u64;
         progress(copied);
     }
     let digest = hasher.finalize();
     if u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) != expected_id {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        return handle_local_chunk_mismatch(source, input);
     }
-    Ok(())
+    Ok(true)
 }
 
 fn verify_tree<'a>(
     root: &Path,
     target: &'a TrustedTarget,
     unchecked_clones: &BTreeMap<&str, &[bool]>,
+    deferred_reusables: &HashSet<String>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
 ) -> Result<Option<health::StagedVerification<'a>>, LauncherError> {
-    let mut clone_mismatches = 0;
+    let mut deferred_mismatches = 0;
     let (report, proof) =
         health::inspect_staging(root, target, cancellation, progress, &mut |path, index| {
             if unchecked_clones
                 .get(path)
                 .and_then(|retained| retained.get(index))
                 == Some(&true)
+                || deferred_reusables.contains(path)
             {
-                clone_mismatches += 1;
+                deferred_mismatches += 1;
             }
         })?;
     if proof.is_some() {
         return Ok(proof);
     }
-    // Retry only a digest mismatch in bytes actually inherited from cloning.
+    // Retry only a digest mismatch in bytes inherited from cloning or a deferred reusable file.
     // Missing/extra files, metadata drift and unrelated bad files fail closed.
-    if clone_mismatches > 0
-        && clone_mismatches == report.damaged.len()
+    if deferred_mismatches > 0
+        && deferred_mismatches == report.damaged.len()
         && report.missing.is_empty()
         && report.obsolete.is_empty()
     {
         return Ok(None);
     }
     Err(LauncherError::of(FailureCode::UntrustedRelease))
+}
+
+fn file_matches_expected_size(path: &Path, expected_size: u64) -> Result<bool, LauncherError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(LauncherError::of(FailureCode::Filesystem)),
+    };
+    Ok(metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == expected_size)
+}
+
+fn verify_files_parallel(
+    root: &Path,
+    candidates: &[(&str, &ManagedFile)],
+    cancellation: &CancellationToken,
+) -> Result<Vec<bool>, LauncherError> {
+    let workers = materialize_worker_count().min(candidates.len());
+    if workers <= 1 {
+        let mut results = Vec::with_capacity(candidates.len());
+        for &(_, file) in candidates {
+            cancellation_point(cancellation)?;
+            results.push(verify_file(&root.join(&file.path), file, cancellation)?);
+        }
+        return Ok(results);
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_unstable_by_key(|&idx| std::cmp::Reverse(candidates[idx].1.size()));
+    let results: Vec<AtomicBool> = (0..candidates.len())
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<LauncherError>> = Mutex::new(None);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let order = &order;
+            let results = &results;
+            let next = &next;
+            let failed = &failed;
+            let first_error = &first_error;
+            scope.spawn(move || {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&slot) = order.get(pos) else {
+                        break;
+                    };
+                    let (_, file) = candidates[slot];
+                    match cancellation_point(cancellation)
+                        .and_then(|()| verify_file(&root.join(&file.path), file, cancellation))
+                    {
+                        Ok(valid) => results[slot].store(valid, Ordering::Relaxed),
+                        Err(err) => {
+                            failed.store(true, Ordering::Release);
+                            let mut guard = first_error.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_error.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(results.into_iter().map(AtomicBool::into_inner).collect())
 }
 
 fn verify_file(
@@ -2016,7 +3472,8 @@ fn verify_file(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(LauncherError::of(FailureCode::Filesystem)),
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != expected.size()
+    {
         return Ok(false);
     }
     let mut input = BufReader::with_capacity(
@@ -2039,7 +3496,11 @@ fn verify_file(
         == 0)
 }
 
-fn copy_regular(source: &Path, destination: &Path) -> Result<(), LauncherError> {
+fn copy_regular(
+    source: &Path,
+    destination: &Path,
+    try_reflink: &mut bool,
+) -> Result<(), LauncherError> {
     let metadata =
         fs::symlink_metadata(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -2048,7 +3509,7 @@ fn copy_regular(source: &Path, destination: &Path) -> Result<(), LauncherError> 
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     }
-    copy_regular_data(source, destination, &metadata)?;
+    copy_regular_data(source, destination, &metadata, try_reflink)?;
     Ok(())
 }
 
@@ -2057,14 +3518,19 @@ fn copy_regular_data(
     source: &Path,
     destination: &Path,
     metadata: &fs::Metadata,
+    try_reflink: &mut bool,
 ) -> Result<(), LauncherError> {
-    let input = File::open(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    if let Some(output) = clone_into_staging(&input, destination)? {
-        if fs::set_permissions(destination, metadata.permissions()).is_ok() {
-            return Ok(());
+    if *try_reflink {
+        let input = File::open(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if let Some(output) = clone_into_staging(&input, destination)? {
+            if fs::set_permissions(destination, metadata.permissions()).is_ok() {
+                return Ok(());
+            }
+            drop(output);
+            fs::remove_file(destination).map_err(staging_io)?;
+        } else {
+            *try_reflink = false;
         }
-        drop(output);
-        fs::remove_file(destination).map_err(staging_io)?;
     }
     fs::copy(source, destination).map_err(staging_io)?;
     Ok(())
@@ -2075,6 +3541,7 @@ fn copy_regular_data(
     source: &Path,
     destination: &Path,
     _metadata: &fs::Metadata,
+    _try_reflink: &mut bool,
 ) -> Result<(), LauncherError> {
     fs::copy(source, destination).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     Ok(())
@@ -2083,12 +3550,13 @@ fn copy_regular_data(
 fn copy_excluded(
     source: &Path,
     staging: &Path,
+    try_reflink: &mut bool,
     cancellation: &CancellationToken,
 ) -> Result<(), LauncherError> {
     for relative in EXCLUDED_PATHS {
         let path = source.join(relative);
         if path.exists() {
-            copy_directory(&path, &staging.join(relative), cancellation)?;
+            copy_directory(&path, &staging.join(relative), try_reflink, cancellation)?;
         }
     }
     Ok(())
@@ -2097,6 +3565,7 @@ fn copy_excluded(
 fn copy_directory(
     source: &Path,
     destination: &Path,
+    try_reflink: &mut bool,
     cancellation: &CancellationToken,
 ) -> Result<(), LauncherError> {
     cancellation_point(cancellation)?;
@@ -2117,10 +3586,15 @@ fn copy_directory(
             copy_directory(
                 &entry.path(),
                 &destination.join(entry.file_name()),
+                try_reflink,
                 cancellation,
             )?;
         } else if metadata.is_file() {
-            copy_regular(&entry.path(), &destination.join(entry.file_name()))?;
+            copy_regular(
+                &entry.path(),
+                &destination.join(entry.file_name()),
+                try_reflink,
+            )?;
         } else {
             return Err(LauncherError::of(FailureCode::UnsafePath));
         }
@@ -2128,23 +3602,88 @@ fn copy_directory(
     Ok(())
 }
 
-fn sync_tree(root: &Path) -> Result<(), LauncherError> {
+fn collect_sync_entries(
+    root: &Path,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<(), LauncherError> {
     for entry in fs::read_dir(root).map_err(|_| LauncherError::of(FailureCode::Filesystem))? {
         let entry = entry.map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        let metadata = fs::symlink_metadata(entry.path())
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        if metadata.is_dir() {
-            sync_tree(&entry.path())?;
-        } else if metadata.is_file() {
-            #[cfg(windows)]
-            let file = OpenOptions::new().write(true).open(entry.path());
-            #[cfg(not(windows))]
-            let file = File::open(entry.path());
-            file.and_then(|file| file.sync_all())
-                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if file_type.is_dir() {
+            collect_sync_entries(&path, files, dirs)?;
+        } else if file_type.is_file() {
+            files.push(path);
         }
     }
-    sync_directory(root)
+    dirs.push(root.to_path_buf());
+    Ok(())
+}
+
+fn sync_one_file(path: &Path) -> Result<(), LauncherError> {
+    #[cfg(windows)]
+    let file = OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    let file = File::open(path);
+    file.and_then(|file| file.sync_all())
+        .map_err(|_| LauncherError::of(FailureCode::Filesystem))
+}
+
+fn sync_tree(root: &Path) -> Result<(), LauncherError> {
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    collect_sync_entries(root, &mut files, &mut dirs)?;
+
+    // Concurrent fsync lets journaling filesystems (e.g. ext4 jbd2) batch multiple file
+    // commits instead of stalling on one serial journal barrier per file.
+    let worker_count = files.len().min(8);
+    if worker_count <= 1 {
+        for path in &files {
+            sync_one_file(path)?;
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_error: Mutex<Option<LauncherError>> = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let files = &files;
+                let next = &next;
+                let failed = &failed;
+                let first_error = &first_error;
+                scope.spawn(move || {
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = files.get(idx) else {
+                            break;
+                        };
+                        if let Err(err) = sync_one_file(path) {
+                            failed.store(true, Ordering::Release);
+                            let mut guard = first_error.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_error.into_inner().unwrap() {
+            return Err(err);
+        }
+    }
+
+    for dir in &dirs {
+        sync_directory(dir)?;
+    }
+    Ok(())
 }
 
 fn tree_bytes(root: &Path) -> Result<u64, LauncherError> {
@@ -2368,6 +3907,29 @@ fn validate_journal_paths(root: &Path, journal: &Journal) -> Result<(), Launcher
         return Err(LauncherError::of(FailureCode::UnresolvedTransaction));
     }
     Ok(())
+}
+
+pub(crate) fn stage_replace(path: &Path, bytes: &[u8]) -> Result<(), LauncherError> {
+    let parent = path
+        .parent()
+        .ok_or(LauncherError::of(FailureCode::UnsafePath))?;
+    fs::create_dir_all(parent).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+    let temporary = path.with_extension(format!("{}.tmp", generation()?));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        file.write_all(bytes)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        drop(file);
+        replace_file(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 pub(crate) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), LauncherError> {
@@ -2609,7 +4171,7 @@ mod tests {
         target: &TrustedTarget,
         cache: &Path,
         payload: &[u8],
-    ) -> (Vec<DownloadRange>, BTreeMap<u64, RangeLocation>) {
+    ) -> (Vec<DownloadRange>, RangeIndex) {
         let ranges = download_ranges(
             manifest,
             target,
@@ -2619,7 +4181,7 @@ mod tests {
         )
         .unwrap();
         write_ranges(cache, &ranges, payload);
-        let paths = range_paths_by_chunk(manifest, &ranges, cache).unwrap();
+        let paths = RangeIndex::new(&ranges, cache, None);
         (ranges, paths)
     }
 
@@ -2636,11 +4198,13 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         for file in &target.files {
             let mut steps = Vec::new();
             materialize(
                 file,
                 &sources,
+                &mut ctx,
                 &staging,
                 &CancellationToken::new(),
                 &mut |bytes| steps.push(bytes),
@@ -2684,9 +4248,11 @@ mod tests {
                 size: 64,
             }],
         );
+        let mut ctx = MaterializeContext::new().unwrap();
         let result = materialize(
             &missing,
             &sources,
+            &mut ctx,
             temporary.path(),
             &CancellationToken::new(),
             &mut |_| {},
@@ -2755,10 +4321,12 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         for file in &target.files {
             materialize(
                 file,
                 &sources,
+                &mut ctx,
                 &staging,
                 &CancellationToken::new(),
                 &mut |_| {},
@@ -2863,16 +4431,18 @@ mod tests {
         };
         let sources = MaterializationSources {
             manifest: &manifest,
-            ranges: &BTreeMap::new(),
+            ranges: &RangeIndex::default(),
             local_chunks: &BTreeMap::new(),
             clone_sources: &clone_sources,
             exempt: &exempt,
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         assert_eq!(
             materialize(
                 file,
                 &sources,
+                &mut ctx,
                 &staging,
                 &CancellationToken::new(),
                 &mut |_| {}
@@ -2901,22 +4471,26 @@ mod tests {
         let prior = [a.clone(), vec![0; 2 * b.len()], a.clone()].concat();
         let path = temporary.path().join("draft.bin");
         fs::write(&path, prior).unwrap();
-        let mut output = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut output = BufWriter::new(OpenOptions::new().write(true).open(&path).unwrap());
         let draft = ClonedDraft {
             retained: &[true, true, false, true],
             input: Some(BufReader::new(File::open(&path).unwrap())),
             offset: Some(0),
         };
         let mut steps = Vec::new();
+        let mut ctx = MaterializeContext::new().unwrap();
         let retained = write_materialized_chunks(
             &expected,
             &sources,
+            None,
+            &mut ctx,
             &mut output,
             Some(draft),
             &CancellationToken::new(),
             &mut |bytes| steps.push(bytes),
         )
         .unwrap();
+        output.flush().unwrap();
         assert_eq!(retained, Some(2 * chunk_a.size));
         assert_eq!(steps.last(), Some(&expected.size()));
         assert!(steps.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -2953,12 +4527,15 @@ mod tests {
             input: None,
             offset: Some(0),
         };
-        let mut output = OpenOptions::new().write(true).open(&three).unwrap();
+        let mut output = BufWriter::new(OpenOptions::new().write(true).open(&three).unwrap());
         let token = CancellationToken::new();
+        let mut ctx = MaterializeContext::new().unwrap();
         assert_eq!(
             write_materialized_chunks(
                 &target.files[1],
                 &sources,
+                None,
+                &mut ctx,
                 &mut output,
                 Some(draft),
                 &token,
@@ -2967,24 +4544,49 @@ mod tests {
             .unwrap(),
             Some(b.len() as u64)
         );
+        output.flush().unwrap();
         drop(output);
         assert_eq!(fs::read(&three).unwrap(), corrupted);
 
         let unchecked = BTreeMap::from([("three.bin", retained.as_slice())]);
+        let no_reusables = HashSet::new();
         assert!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {})
-                .unwrap()
-                .is_none()
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .unwrap()
+            .is_none()
         );
         fs::write(staging.join("extra.bin"), b"unexpected").unwrap();
         assert_eq!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .err(),
             Some(LauncherError::of(FailureCode::UntrustedRelease))
         );
         fs::remove_file(staging.join("extra.bin")).unwrap();
         fs::write(staging.join("one.bin"), vec![0; a.len()]).unwrap();
         assert_eq!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .err(),
             Some(LauncherError::of(FailureCode::UntrustedRelease))
         );
         fs::write(staging.join("one.bin"), &a).unwrap();
@@ -2993,14 +4595,29 @@ mod tests {
         rewritten_bad[b.len()] ^= 1;
         fs::write(&three, rewritten_bad).unwrap();
         assert_eq!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {}).err(),
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .err(),
             Some(LauncherError::of(FailureCode::UntrustedRelease))
         );
         fs::write(three, actual).unwrap();
         assert!(
-            verify_tree(&staging, &target, &unchecked, &token, &mut |_| {})
-                .unwrap()
-                .is_some()
+            verify_tree(
+                &staging,
+                &target,
+                &unchecked,
+                &no_reusables,
+                &token,
+                &mut |_| {}
+            )
+            .unwrap()
+            .is_some()
         );
     }
 
@@ -3025,9 +4642,11 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         materialize(
             file,
             &sources,
+            &mut ctx,
             &staging,
             &CancellationToken::new(),
             &mut |_| {},
@@ -3085,9 +4704,11 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         materialize(
             file,
             &sources,
+            &mut ctx,
             &staging,
             &CancellationToken::new(),
             &mut |_| {},

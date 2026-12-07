@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 #[cfg(debug_assertions)]
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;

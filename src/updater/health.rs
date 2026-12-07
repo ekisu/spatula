@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread;
 
 use crate::channel::ReleaseTrack;
 use crate::error::{FailureCode, LauncherError};
@@ -43,36 +46,13 @@ fn promotion_stamp_supported(metadata: &fs::Metadata) -> bool {
     }
 }
 
-const HASH_BUFFER: usize = 64 * 1024;
-pub(crate) const SEQUENTIAL_BUFFER: usize = 256 * 1024;
+pub(crate) const SEQUENTIAL_BUFFER: usize = 1024 * 1024;
 
-pub(crate) fn hash_chunk(
-    reader: &mut impl Read,
-    len: u64,
-    cancellation: &CancellationToken,
-) -> Result<Option<blake3::Hash>, LauncherError> {
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; HASH_BUFFER];
-    let mut remaining = len;
-    while remaining > 0 {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
-        let want = remaining.min(HASH_BUFFER as u64) as usize;
-        let mut filled = 0;
-        while filled < want {
-            let n = reader
-                .read(&mut buffer[filled..want])
-                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-            if n == 0 {
-                return Ok(None);
-            }
-            filled += n;
-        }
-        hasher.update(&buffer[..want]);
-        remaining -= want as u64;
-    }
-    Ok(Some(hasher.finalize()))
+pub(crate) fn file_stamp(file: &fs::File) -> Result<Vec<u8>, LauncherError> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+    metadata_stamp(file, &metadata)
 }
 
 /// Hash directly from the read-ahead buffer. Only consume this chunk's bytes,
@@ -82,7 +62,29 @@ pub(crate) fn hash_buffered_chunk(
     mut remaining: u64,
     cancellation: &CancellationToken,
 ) -> Result<Option<blake3::Hash>, LauncherError> {
+    if remaining == 0 {
+        return Ok(Some(blake3::hash(&[])));
+    }
+    if cancellation.is_cancelled() {
+        return Err(LauncherError::of(FailureCode::Cancelled));
+    }
+    let available = reader
+        .fill_buf()
+        .map_err(|error| LauncherError::of(FailureCode::Filesystem).caused_by(error))?;
+    if available.is_empty() {
+        return Ok(None);
+    }
+    if available.len() as u64 >= remaining {
+        let take = remaining as usize;
+        let hash = blake3::hash(&available[..take]);
+        reader.consume(take);
+        return Ok(Some(hash));
+    }
     let mut hasher = blake3::Hasher::new();
+    let take = available.len();
+    hasher.update(available);
+    reader.consume(take);
+    remaining -= take as u64;
     while remaining > 0 {
         if cancellation.is_cancelled() {
             return Err(LauncherError::of(FailureCode::Cancelled));
@@ -268,6 +270,12 @@ enum ScanStamps<'a> {
     },
 }
 
+const PARALLEL_VERIFY_MIN_BYTES: u64 = 4 * 1024 * 1024;
+const GIANT_FILE_MIN_BYTES: u64 = 32 * 1024 * 1024;
+const GIANT_FILE_MIN_CHUNKS: usize = 256;
+const GIANT_BATCH_TARGET_BYTES: usize = 2 * 1024 * 1024;
+const MAX_VERIFY_WORKERS: usize = 8;
+
 fn inspect_tree_inner(
     root: &Path,
     target: &TrustedTarget,
@@ -282,13 +290,16 @@ fn inspect_tree_inner(
         .files
         .iter()
         .map(|file| (file.path.to_ascii_lowercase(), file))
-        .collect::<BTreeMap<_, _>>();
+        .collect::<Vec<_>>();
     let mut report = HealthReport::classified(InstallationHealth::Current);
-    let mut completed = 0;
+    let mut completed = 0u64;
     let mut hashed_any = false;
     let total = target.total_bytes();
 
-    for (key, file) in &expected {
+    // Phase 1: check presence and metadata-cache hits sequentially; queue uncached files for hashing.
+    let mut results: Vec<Option<FileVerification>> = (0..expected.len()).map(|_| None).collect();
+    let mut pending_hash: Vec<(usize, &PathBuf, &ManagedFile, u64)> = Vec::new();
+    for (slot, (key, file)) in expected.iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(LauncherError::of(FailureCode::Cancelled));
         }
@@ -299,46 +310,194 @@ fn inspect_tree_inner(
                     ScanStamps::Staging(_) => None,
                     ScanStamps::Active { candidates, .. } => candidates.get(&file.path),
                 };
-                let verified = verify_file(
-                    path,
-                    file,
-                    candidate,
-                    cancellation,
-                    &mut completed,
-                    &mut hashed_any,
-                    total,
-                    progress,
-                )?;
-                match verified {
-                    FileVerification::Verified {
-                        entry,
-                        reused,
-                        promotable,
-                    } => match &mut stamps {
-                        ScanStamps::Staging(entries) if promotable => {
-                            entries.insert(file.path.clone(), entry);
+                if let Some(cached) = candidate {
+                    let expected_size = file.size();
+                    match check_cached_hit(path, expected_size, cached)? {
+                        CacheCheck::Hit(verified) => {
+                            completed += expected_size;
+                            progress(OperationProgress {
+                                stage: if hashed_any {
+                                    ProgressStage::Verify
+                                } else {
+                                    ProgressStage::Inspect
+                                },
+                                completed,
+                                total: Some(total),
+                            });
+                            results[slot] = Some(verified);
                         }
-                        ScanStamps::Staging(_) => {}
-                        ScanStamps::Active {
-                            verified,
-                            reused: count,
-                            ..
-                        } => {
-                            **count += usize::from(reused);
-                            verified.insert(file.path.clone(), entry);
+                        CacheCheck::Damaged => {
+                            results[slot] = Some(FileVerification::Damaged);
                         }
-                    },
-                    FileVerification::ChunkMismatch(index) => {
-                        chunk_mismatch(&file.path, index);
-                        report.damaged.push(file.path.clone());
+                        CacheCheck::Miss => {
+                            hashed_any = true;
+                            pending_hash.push((slot, path, file, expected_size));
+                        }
                     }
-                    FileVerification::Damaged => report.damaged.push(file.path.clone()),
+                } else {
+                    hashed_any = true;
+                    pending_hash.push((slot, path, file, file.size()));
                 }
             }
         }
     }
 
-    let expected_keys = expected.keys().collect::<BTreeSet<_>>();
+    // Phase 2: content-verify uncached files (sequentially for tiny sets, in parallel for real trees).
+    let pending_bytes: u64 = pending_hash.iter().map(|(_, _, _, size)| *size).sum();
+    let workers = thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .clamp(1, MAX_VERIFY_WORKERS);
+
+    if workers <= 1 || pending_bytes < PARALLEL_VERIFY_MIN_BYTES {
+        for (slot, path, file, expected_size) in pending_hash {
+            if cancellation.is_cancelled() {
+                return Err(LauncherError::of(FailureCode::Cancelled));
+            }
+            let verified = verify_file_sequential(
+                path,
+                file,
+                expected_size,
+                cancellation,
+                &mut completed,
+                total,
+                progress,
+            )?;
+            results[slot] = Some(verified);
+        }
+    } else {
+        let mut giant_files = Vec::new();
+        let mut normal_files = Vec::new();
+        for item in pending_hash {
+            if item.3 >= GIANT_FILE_MIN_BYTES && item.2.chunks.len() >= GIANT_FILE_MIN_CHUNKS {
+                giant_files.push(item);
+            } else {
+                normal_files.push(item);
+            }
+        }
+
+        // Giant files (e.g. pakchunk1-WindowsClient.ucas): 1 sequential reader + parallel BLAKE3 workers.
+        for (slot, path, file, expected_size) in giant_files {
+            if cancellation.is_cancelled() {
+                return Err(LauncherError::of(FailureCode::Cancelled));
+            }
+            let verified = verify_giant_file_parallel(
+                path,
+                file,
+                expected_size,
+                workers,
+                cancellation,
+                &mut completed,
+                total,
+                progress,
+            )?;
+            results[slot] = Some(verified);
+        }
+
+        // Remaining files: LPT-scheduled across bounded worker threads.
+        if !normal_files.is_empty() {
+            normal_files.sort_unstable_by_key(|a| std::cmp::Reverse(a.3));
+            let worker_count = workers.min(normal_files.len());
+            let next_index = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let collected: Vec<Mutex<Option<FileVerification>>> =
+                (0..normal_files.len()).map(|_| Mutex::new(None)).collect();
+            let (tx, rx) = mpsc::channel::<VerifyMessage>();
+            let first_error: Result<(), LauncherError> = thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let normal_files = &normal_files;
+                    let next_index = &next_index;
+                    let failed = &failed;
+                    let collected = &collected;
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        let outcome = loop {
+                            if failed.load(Ordering::Acquire) {
+                                break Ok(());
+                            }
+                            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(_, path, file, expected_size)) = normal_files.get(idx)
+                            else {
+                                break Ok(());
+                            };
+                            match verify_file_worker(path, file, expected_size, cancellation, &tx) {
+                                Ok(verified) => {
+                                    *collected[idx].lock().unwrap() = Some(verified);
+                                }
+                                Err(err) => {
+                                    failed.store(true, Ordering::Release);
+                                    break Err(err);
+                                }
+                            }
+                        };
+                        let _ = tx.send(VerifyMessage::Done(outcome));
+                    });
+                }
+                drop(tx);
+                let mut done = 0usize;
+                let mut err: Option<LauncherError> = None;
+                while done < worker_count {
+                    match rx.recv() {
+                        Ok(VerifyMessage::Bytes(delta)) => {
+                            completed = completed.saturating_add(delta).min(total);
+                            progress(OperationProgress {
+                                stage: ProgressStage::Verify,
+                                completed,
+                                total: Some(total),
+                            });
+                        }
+                        Ok(VerifyMessage::Done(res)) => {
+                            done += 1;
+                            if let Err(failure) = res
+                                && err.is_none()
+                            {
+                                err = Some(failure);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                err.map_or(Ok(()), Err)
+            });
+            first_error?;
+            for ((slot, _, _, _), cell) in normal_files.into_iter().zip(collected) {
+                results[slot] = cell.into_inner().unwrap();
+            }
+        }
+    }
+
+    // Phase 3: apply results in deterministic sorted expected order.
+    for ((_, file), verified) in expected.iter().zip(results) {
+        let Some(verified) = verified else {
+            continue;
+        };
+        match verified {
+            FileVerification::Verified {
+                entry,
+                reused,
+                promotable,
+            } => match &mut stamps {
+                ScanStamps::Staging(entries) if promotable => {
+                    entries.insert(file.path.clone(), entry);
+                }
+                ScanStamps::Staging(_) => {}
+                ScanStamps::Active {
+                    verified,
+                    reused: count,
+                    ..
+                } => {
+                    **count += usize::from(reused);
+                    verified.insert(file.path.clone(), entry);
+                }
+            },
+            FileVerification::ChunkMismatch(index) => {
+                chunk_mismatch(&file.path, index);
+                report.damaged.push(file.path.clone());
+            }
+            FileVerification::Damaged => report.damaged.push(file.path.clone()),
+        }
+    }
+
+    let expected_keys = expected.iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
     report.obsolete.extend(
         actual
             .iter()
@@ -356,6 +515,17 @@ fn inspect_tree_inner(
     Ok(report)
 }
 
+enum VerifyMessage {
+    Bytes(u64),
+    Done(Result<(), LauncherError>),
+}
+
+enum CacheCheck {
+    Hit(FileVerification),
+    Miss,
+    Damaged,
+}
+
 enum FileVerification {
     Verified {
         entry: CacheEntry,
@@ -366,17 +536,11 @@ enum FileVerification {
     Damaged,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_file(
+fn open_verified_file(
     path: &Path,
-    expected: &ManagedFile,
-    cached: Option<&CacheEntry>,
-    cancellation: &CancellationToken,
-    completed: &mut u64,
-    hashed_any: &mut bool,
-    total: u64,
-    progress: &mut dyn FnMut(OperationProgress),
-) -> Result<FileVerification, LauncherError> {
+    expected_size: u64,
+) -> Result<Option<(fs::File, CacheEntry)>, LauncherError> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     if fs::symlink_metadata(path)
         .map_err(|source| {
             LauncherError::of(FailureCode::Filesystem)
@@ -396,6 +560,10 @@ fn verify_file(
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|source| {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            return LauncherError::of(FailureCode::UnsafePath);
+        }
         LauncherError::of(FailureCode::Filesystem)
             .caused_by(source)
             .note(format!("opening managed file {}", path.display()))
@@ -405,39 +573,73 @@ fn verify_file(
             .caused_by(source)
             .note(format!("reading metadata of {}", path.display()))
     })?;
-    if !before.is_file() || before.file_type().is_symlink() || before.len() != expected.size() {
-        return Ok(FileVerification::Damaged);
+    if !before.is_file() || before.file_type().is_symlink() || before.len() != expected_size {
+        return Ok(None);
     }
     let stamp = metadata_stamp(&file, &before)?;
     let entry = CacheEntry {
         size: before.len(),
         stamp,
     };
-    if cached == Some(&entry) {
-        *completed += expected.size();
-        progress(OperationProgress {
-            stage: if *hashed_any {
-                ProgressStage::Verify
-            } else {
-                ProgressStage::Inspect
-            },
-            completed: *completed,
-            total: Some(total),
-        });
-        let after = file
-            .metadata()
-            .map_err(|source| LauncherError::of(FailureCode::Filesystem).caused_by(source))?;
-        if metadata_stamp(&file, &after)? != entry.stamp {
-            return Ok(FileVerification::Damaged);
-        }
-        return Ok(FileVerification::Verified {
-            entry,
-            reused: true,
-            promotable: false,
-        });
-    }
+    Ok(Some((file, entry)))
+}
 
-    *hashed_any = true;
+fn check_cached_hit(
+    path: &Path,
+    expected_size: u64,
+    cached: &CacheEntry,
+) -> Result<CacheCheck, LauncherError> {
+    let Some((file, entry)) = open_verified_file(path, expected_size)? else {
+        return Ok(CacheCheck::Damaged);
+    };
+    if cached != &entry {
+        return Ok(CacheCheck::Miss);
+    }
+    let after = file
+        .metadata()
+        .map_err(|source| LauncherError::of(FailureCode::Filesystem).caused_by(source))?;
+    if metadata_stamp(&file, &after)? != entry.stamp {
+        return Ok(CacheCheck::Damaged);
+    }
+    Ok(CacheCheck::Hit(FileVerification::Verified {
+        entry,
+        reused: true,
+        promotable: false,
+    }))
+}
+
+fn finish_verified_file(
+    path: &Path,
+    file: &fs::File,
+    entry: CacheEntry,
+) -> Result<FileVerification, LauncherError> {
+    let after = file.metadata().map_err(|source| {
+        LauncherError::of(FailureCode::Filesystem)
+            .caused_by(source)
+            .note(format!("re-reading metadata of {}", path.display()))
+    })?;
+    if metadata_stamp(file, &after)? != entry.stamp || after.len() != entry.size {
+        return Ok(FileVerification::Damaged);
+    }
+    Ok(FileVerification::Verified {
+        entry,
+        reused: false,
+        promotable: promotion_stamp_supported(&after),
+    })
+}
+
+fn verify_file_sequential(
+    path: &Path,
+    expected: &ManagedFile,
+    expected_size: u64,
+    cancellation: &CancellationToken,
+    completed: &mut u64,
+    total: u64,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<FileVerification, LauncherError> {
+    let Some((file, entry)) = open_verified_file(path, expected_size)? else {
+        return Ok(FileVerification::Damaged);
+    };
     let mut file = BufReader::with_capacity(SEQUENTIAL_BUFFER, file);
     for (index, chunk) in expected.chunks.iter().enumerate() {
         if cancellation.is_cancelled() {
@@ -467,19 +669,226 @@ fn verify_file(
     {
         return Ok(FileVerification::Damaged);
     }
-    let after = file.get_ref().metadata().map_err(|source| {
+    finish_verified_file(path, file.get_ref(), entry)
+}
+
+fn verify_file_worker(
+    path: &Path,
+    expected: &ManagedFile,
+    expected_size: u64,
+    cancellation: &CancellationToken,
+    progress: &mpsc::Sender<VerifyMessage>,
+) -> Result<FileVerification, LauncherError> {
+    let Some((file, entry)) = open_verified_file(path, expected_size)? else {
+        return Ok(FileVerification::Damaged);
+    };
+    let mut file = BufReader::with_capacity(SEQUENTIAL_BUFFER, file);
+    let mut unreported = 0u64;
+    for (index, chunk) in expected.chunks.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            return Err(LauncherError::of(FailureCode::Cancelled));
+        }
+        let digest = match hash_buffered_chunk(&mut file, chunk.size, cancellation)? {
+            Some(digest) => digest,
+            None => return Ok(FileVerification::Damaged),
+        };
+        let actual = u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes"));
+        unreported += chunk.size;
+        if unreported >= 256 * 1024 {
+            let _ = progress.send(VerifyMessage::Bytes(unreported));
+            unreported = 0;
+        }
+        if actual != chunk.id {
+            if unreported > 0 {
+                let _ = progress.send(VerifyMessage::Bytes(unreported));
+            }
+            return Ok(FileVerification::ChunkMismatch(index));
+        }
+    }
+    if unreported > 0 {
+        let _ = progress.send(VerifyMessage::Bytes(unreported));
+    }
+    let mut trailing = [0];
+    if file.read(&mut trailing).map_err(|source| {
         LauncherError::of(FailureCode::Filesystem)
             .caused_by(source)
-            .note(format!("re-reading metadata of {}", path.display()))
-    })?;
-    if metadata_stamp(file.get_ref(), &after)? != entry.stamp || after.len() != entry.size {
+            .note(format!("reading tail of managed file {}", path.display()))
+    })? != 0
+    {
         return Ok(FileVerification::Damaged);
     }
-    Ok(FileVerification::Verified {
-        entry,
-        reused: false,
-        promotable: promotion_stamp_supported(&after),
-    })
+    finish_verified_file(path, file.get_ref(), entry)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_giant_file_parallel(
+    path: &Path,
+    expected: &ManagedFile,
+    expected_size: u64,
+    workers: usize,
+    cancellation: &CancellationToken,
+    completed: &mut u64,
+    total: u64,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<FileVerification, LauncherError> {
+    let Some((mut file, entry)) = open_verified_file(path, expected_size)? else {
+        return Ok(FileVerification::Damaged);
+    };
+    // Partition chunks into contiguous ~2 MiB batches so disk reads stay 100% sequential
+    // while BLAKE3 hashing runs across all worker cores in memory.
+    let mut batches: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < expected.chunks.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < expected.chunks.len() {
+            let csize = usize::try_from(expected.chunks[end].size).unwrap_or(usize::MAX);
+            if end > start && bytes.saturating_add(csize) > GIANT_BATCH_TARGET_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(csize);
+            end += 1;
+            if bytes >= GIANT_BATCH_TARGET_BYTES {
+                break;
+            }
+        }
+        batches.push((start, end, bytes));
+        start = end;
+    }
+
+    let earliest_mismatch = AtomicUsize::new(usize::MAX);
+    let stop = AtomicBool::new(false);
+    let pool_depth = workers * 2;
+    let (job_tx, job_rx) = mpsc::sync_channel::<(usize, usize, Vec<u8>)>(pool_depth);
+    let job_rx = Mutex::new(job_rx);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(pool_depth);
+    for _ in 0..pool_depth {
+        let _ = recycle_tx.send(Vec::with_capacity(GIANT_BATCH_TARGET_BYTES));
+    }
+    let (prog_tx, prog_rx) = mpsc::channel::<u64>();
+
+    let read_outcome: Result<bool, LauncherError> = thread::scope(|scope| {
+        for _ in 0..workers {
+            let job_rx = &job_rx;
+            let recycle_tx = recycle_tx.clone();
+            let prog_tx = prog_tx.clone();
+            let earliest_mismatch = &earliest_mismatch;
+            let stop = &stop;
+            let chunks = &expected.chunks;
+            scope.spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(rx) = job_rx.lock() else { break };
+                        rx.recv().ok()
+                    };
+                    let Some((start_idx, end_idx, buf)) = job else {
+                        break;
+                    };
+                    if stop.load(Ordering::Acquire) || cancellation.is_cancelled() {
+                        let _ = recycle_tx.send(buf);
+                        continue;
+                    }
+                    let mut off = 0usize;
+                    let mut batch_done = 0u64;
+                    for (idx, chunk) in chunks[start_idx..end_idx].iter().enumerate() {
+                        let len = chunk.size as usize;
+                        let digest = blake3::hash(&buf[off..off + len]);
+                        off += len;
+                        batch_done += chunk.size;
+                        let actual = u64::from_le_bytes(
+                            digest.as_bytes()[..8].try_into().expect("eight bytes"),
+                        );
+                        if actual != chunk.id {
+                            earliest_mismatch.fetch_min(start_idx + idx, Ordering::AcqRel);
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    if batch_done > 0 {
+                        let _ = prog_tx.send(batch_done);
+                    }
+                    let _ = recycle_tx.send(buf);
+                }
+            });
+        }
+        drop(prog_tx);
+
+        let mut short_read = false;
+        for (start_idx, end_idx, batch_bytes) in batches {
+            while let Ok(delta) = prog_rx.try_recv() {
+                *completed = completed.saturating_add(delta).min(total);
+                progress(OperationProgress {
+                    stage: ProgressStage::Verify,
+                    completed: *completed,
+                    total: Some(total),
+                });
+            }
+            if cancellation.is_cancelled() {
+                stop.store(true, Ordering::Release);
+                drop(job_tx);
+                return Err(LauncherError::of(FailureCode::Cancelled));
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut buf = recycle_rx
+                .recv()
+                .unwrap_or_else(|_| Vec::with_capacity(batch_bytes));
+            buf.resize(batch_bytes, 0);
+            let mut filled = 0usize;
+            while filled < batch_bytes {
+                let n = file.read(&mut buf[filled..]).map_err(|source| {
+                    LauncherError::of(FailureCode::Filesystem)
+                        .caused_by(source)
+                        .note(format!("reading managed file {}", path.display()))
+                })?;
+                if n == 0 {
+                    short_read = true;
+                    break;
+                }
+                filled += n;
+            }
+            if short_read {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            if job_tx.send((start_idx, end_idx, buf)).is_err() {
+                break;
+            }
+        }
+        drop(job_tx);
+        while let Ok(delta) = prog_rx.recv() {
+            *completed = completed.saturating_add(delta).min(total);
+            progress(OperationProgress {
+                stage: ProgressStage::Verify,
+                completed: *completed,
+                total: Some(total),
+            });
+        }
+        Ok(short_read)
+    });
+
+    if cancellation.is_cancelled() {
+        return Err(LauncherError::of(FailureCode::Cancelled));
+    }
+    let short_read = read_outcome?;
+    if short_read {
+        return Ok(FileVerification::Damaged);
+    }
+    let mismatch = earliest_mismatch.load(Ordering::Acquire);
+    if mismatch != usize::MAX {
+        return Ok(FileVerification::ChunkMismatch(mismatch));
+    }
+    let mut trailing = [0];
+    if file.read(&mut trailing).map_err(|source| {
+        LauncherError::of(FailureCode::Filesystem)
+            .caused_by(source)
+            .note(format!("reading tail of managed file {}", path.display()))
+    })? != 0
+    {
+        return Ok(FileVerification::Damaged);
+    }
+    finish_verified_file(path, &file, entry)
 }
 
 fn inventory(

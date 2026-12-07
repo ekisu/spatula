@@ -103,10 +103,17 @@ impl InstallState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn write(&self, root: &Path) -> Result<(), LauncherError> {
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         super::transaction::durable_replace(&root.join(STATE_FILE), &bytes)
+    }
+
+    pub(crate) fn write_staged(&self, root: &Path) -> Result<(), LauncherError> {
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        super::transaction::stage_replace(&root.join(STATE_FILE), &bytes)
     }
 
     pub(crate) fn generation(&self) -> &str {
@@ -205,9 +212,7 @@ impl InstallState {
         self.matches_track(
             ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
                 .expect("validated target track"),
-        ) && self
-            .release_id
-            .eq_ignore_ascii_case(&format!("{:016x}", target.release_id))
+        ) && u64::from_str_radix(&self.release_id, 16) == Ok(target.release_id)
             && self.release_version == target.release_version
             && self.manifest_sha256 == target.manifest_sha256
             && self.rman_version == target.rman_version
@@ -243,7 +248,7 @@ impl StateFile {
                 .chunks
                 .iter()
                 .zip(&target.chunks)
-                .all(|(id, chunk)| id.eq_ignore_ascii_case(&format!("{:016x}", chunk.id)))
+                .all(|(id, chunk)| u64::from_str_radix(id, 16) == Ok(chunk.id))
             && self.chunk_sizes.as_ref().is_none_or(|sizes| {
                 sizes
                     .iter()

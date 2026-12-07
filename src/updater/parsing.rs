@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use zstd::stream::raw::Operation as _;
 
 use rsa::RsaPublicKey;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
@@ -320,11 +322,54 @@ fn decompress_manifest(encoded: &[u8], expected: usize) -> Result<Vec<u8>, Launc
     }
     let mut cursor = 0;
     let mut result = Vec::with_capacity(expected);
+    let mut raw = zstd::stream::raw::Decoder::new()
+        .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
     for (compressed, output) in entries {
-        result.extend(decode_zstd(&encoded[cursor..cursor + compressed], output)?);
+        decode_zstd_into(
+            &mut raw,
+            &encoded[cursor..cursor + compressed],
+            output,
+            &mut result,
+        )?;
         cursor += compressed;
     }
     Ok(result)
+}
+
+fn decode_zstd_into(
+    raw: &mut zstd::stream::raw::Decoder<'_>,
+    encoded: &[u8],
+    expected: usize,
+    dest: &mut Vec<u8>,
+) -> Result<(), LauncherError> {
+    raw.reinit()
+        .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+    let base = dest.len();
+    dest.resize(base + expected, 0);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    loop {
+        let status = raw
+            .run_on_buffers(
+                &encoded[in_pos..],
+                &mut dest[base + out_pos..base + expected],
+            )
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        in_pos += status.bytes_read;
+        out_pos += status.bytes_written;
+        if status.remaining == 0 {
+            if in_pos != encoded.len() || out_pos != expected {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            return Ok(());
+        }
+        if status.bytes_read == 0 && status.bytes_written == 0 {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        if out_pos == expected && status.remaining > 0 {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+    }
 }
 
 fn decode_zstd(encoded: &[u8], expected: usize) -> Result<Vec<u8>, LauncherError> {
@@ -362,15 +407,20 @@ fn parse_body(
         *target = relative_position(slot, relative, body.len())?;
     }
 
-    let mut bundles = Vec::new();
-    for position in reader.table_positions(offsets[0])? {
-        let fields = reader.fields(position, 2)?;
+    let bundle_count = reader.table_len(offsets[0])?;
+    let mut bundles = Vec::with_capacity(bundle_count);
+    let mut total_chunks = 0usize;
+    for index in 0..bundle_count {
+        let position = reader.table_entry(offsets[0], index)?;
+        let fields = reader.fields::<2>(position)?;
         let bundle_id = reader.required_u64(position, &fields, 0)?;
         let chunks_position = reader.required_relative(position, &fields, 1)?;
-        let mut chunks = Vec::new();
+        let chunk_count = reader.table_len(chunks_position)?;
+        let mut chunks = Vec::with_capacity(chunk_count);
         let mut offset = 0u64;
-        for chunk_position in reader.table_positions(chunks_position)? {
-            let fields = reader.fields(chunk_position, 3)?;
+        for chunk_index in 0..chunk_count {
+            let chunk_position = reader.table_entry(chunks_position, chunk_index)?;
+            let fields = reader.fields::<3>(chunk_position)?;
             let chunk = RmanChunk {
                 id: reader.required_u64(chunk_position, &fields, 0)?,
                 bundle_id,
@@ -383,14 +433,15 @@ fn parse_body(
                 .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
             chunks.push(chunk);
         }
+        total_chunks += chunks.len();
         bundles.push(Bundle {
             id: bundle_id,
             chunks,
         });
     }
-    let mut chunks = BTreeMap::new();
+    let mut chunk_index = HashMap::with_capacity(total_chunks);
     for chunk in bundles.iter().flat_map(|bundle| &bundle.chunks) {
-        if let Some(old) = chunks.insert(chunk.id, *chunk)
+        if let Some(old) = chunk_index.insert(chunk.id, *chunk)
             && (old.compressed_size != chunk.compressed_size
                 || old.uncompressed_size != chunk.uncompressed_size)
         {
@@ -399,7 +450,9 @@ fn parse_body(
     }
 
     let mut flags = BTreeMap::new();
-    for position in reader.table_positions(offsets[1])? {
+    let flag_count = reader.table_len(offsets[1])?;
+    for index in 0..flag_count {
+        let position = reader.table_entry(offsets[1], index)?;
         let id = *body
             .get(position + 7)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
@@ -408,9 +461,11 @@ fn parse_body(
         flags.insert(id, reader.string_at(string_at)?);
     }
 
-    let mut raw_files = Vec::new();
-    for position in reader.table_positions(offsets[2])? {
-        let fields = reader.fields(position, 13)?;
+    let file_count = reader.table_len(offsets[2])?;
+    let mut raw_files = Vec::with_capacity(file_count);
+    for index in 0..file_count {
+        let position = reader.table_entry(offsets[2], index)?;
+        let fields = reader.fields::<13>(position)?;
         let directory = reader.optional_u64(position, &fields, 1)?;
         let name = reader.required_string(position, &fields, 3)?;
         let mask = reader.optional_u64(position, &fields, 4)?.unwrap_or(0);
@@ -420,23 +475,25 @@ fn parse_body(
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         let mut ids = Vec::with_capacity(count);
-        for index in 0..count {
-            ids.push(reader.u64_at(chunks_at + 4 + index * 8)?);
+        for chunk_index in 0..count {
+            ids.push(reader.u64_at(chunks_at + 4 + chunk_index * 8)?);
         }
         let link = reader.optional_string(position, &fields, 9)?;
         raw_files.push((name, directory, mask, ids, link));
     }
 
-    let mut directories = BTreeMap::new();
-    for position in reader.table_positions(offsets[3])? {
-        let fields = reader.fields(position, 3)?;
+    let dir_count = reader.table_len(offsets[3])?;
+    let mut directories = HashMap::with_capacity(dir_count);
+    for index in 0..dir_count {
+        let position = reader.table_entry(offsets[3], index)?;
+        let fields = reader.fields::<3>(position)?;
         let directory_id = reader.optional_u64(position, &fields, 0)?.unwrap_or(0);
         let parent = reader.optional_u64(position, &fields, 1)?;
         let name = reader.required_string(position, &fields, 2)?;
         directories.insert(directory_id, (name, parent));
     }
 
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(raw_files.len());
     for (name, mut directory, mask, chunk_ids, link) in raw_files {
         let mut parts = vec![name];
         let mut visited = BTreeSet::new();
@@ -450,7 +507,10 @@ fn parse_body(
             parts.push(name.clone());
             directory = *parent;
         }
-        if chunk_ids.iter().any(|chunk| !chunks.contains_key(chunk)) {
+        if chunk_ids
+            .iter()
+            .any(|chunk| !chunk_index.contains_key(chunk))
+        {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         let mut file_flags = BTreeSet::new();
@@ -474,6 +534,10 @@ fn parse_body(
     }
     validate_managed_paths(files.iter().map(|file| file.path.as_str()))
         .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+    // Bulk-load BTreeMap from sorted vector (O(N) leaf construction vs O(N log N) random inserts).
+    let mut sorted_chunks: Vec<(u64, RmanChunk)> = chunk_index.into_iter().collect();
+    sorted_chunks.sort_unstable_by_key(|(id, _)| *id);
+    let chunks: BTreeMap<u64, RmanChunk> = sorted_chunks.into_iter().collect();
     Ok(AuthenticatedManifest {
         version,
         id,
@@ -515,34 +579,56 @@ pub fn select_target_for(
     if !selectors.is_subset(&available) {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
-    let mut files = Vec::new();
-    for file in manifest.files.iter().filter(|file| {
-        file.flags.is_empty()
-            || file
-                .flags
-                .iter()
-                .any(|flag| selectors.contains(flag.as_str()))
-    }) {
+    let selected: Vec<&ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|file| {
+            file.flags.is_empty()
+                || file
+                    .flags
+                    .iter()
+                    .any(|flag| selectors.contains(flag.as_str()))
+        })
+        .collect();
+    let total_refs: usize = selected.iter().map(|file| file.chunk_ids.len()).sum();
+    let fast_sizes = (total_refs > 4096 && manifest.chunks.len() > 256).then(|| {
+        manifest
+            .chunks
+            .iter()
+            .map(|(&id, chunk)| (id, chunk.uncompressed_size))
+            .collect::<HashMap<u64, u32>>()
+    });
+    let mut files = Vec::with_capacity(selected.len());
+    for file in selected {
         if file.link.is_some() {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
+        let mut chunks = Vec::with_capacity(file.chunk_ids.len());
+        if let Some(sizes) = &fast_sizes {
+            for &id in &file.chunk_ids {
+                let &size = sizes
+                    .get(&id)
+                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                chunks.push(Chunk {
+                    id,
+                    size: u64::from(size),
+                });
+            }
+        } else {
+            for &id in &file.chunk_ids {
+                let chunk = manifest
+                    .chunks
+                    .get(&id)
+                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                chunks.push(Chunk {
+                    id,
+                    size: u64::from(chunk.uncompressed_size),
+                });
+            }
+        }
         files.push(ManagedFile {
             path: file.path.clone(),
-            chunks: file
-                .chunk_ids
-                .iter()
-                .map(|id| {
-                    // TODO(updater): guard this index - a hand-constructed
-                    // AuthenticatedManifest with a dangling chunk id can panic
-                    // here instead of returning UntrustedRelease. Safe for
-                    // parse_rman output only.
-                    let chunk = manifest.chunks[id];
-                    Chunk {
-                        id: *id,
-                        size: u64::from(chunk.uncompressed_size),
-                    }
-                })
-                .collect(),
+            chunks,
             flags: file.flags.clone(),
         });
     }
@@ -826,110 +912,322 @@ pub fn decode_chunk(bundle: &[u8], chunk: &RmanChunk) -> Result<Vec<u8>, Launche
     Ok(decoded)
 }
 
-pub(crate) fn decode_chunk_to<W: Write>(
-    path: &Path,
-    chunk: &RmanChunk,
-    sink: &mut W,
-    cancellation: &CancellationToken,
-    progress: &mut dyn FnMut(u64),
-) -> Result<(), LauncherError> {
-    decode_chunk_to_at(path, 0, chunk, sink, cancellation, progress)
+const MAX_OPEN_RANGE_FILES: usize = 32;
+const RANGE_READ_BUFFER: usize = 256 * 1024;
+const DECODE_SCRATCH_BUFFER: usize = 1024 * 1024;
+
+struct OpenRangeFile {
+    reader: BufReader<File>,
+    len: u64,
+    pos: u64,
+    last_used: u64,
 }
 
-pub(crate) fn decode_chunk_to_at<W: Write>(
-    path: &Path,
-    base_offset: u64,
-    chunk: &RmanChunk,
-    sink: &mut W,
-    cancellation: &CancellationToken,
-    progress: &mut dyn FnMut(u64),
-) -> Result<(), LauncherError> {
-    let relative = chunk
-        .offset
-        .checked_sub(base_offset)
-        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-    let required = relative
-        .checked_add(u64::from(chunk.compressed_size))
-        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-    let mut file = File::open(path).map_err(|error| {
-        log::debug!(
-            "chunk range open failed: path={} os_error={error} chunk={:016X}",
-            path.display(),
-            chunk.id
-        );
-        LauncherError::of(FailureCode::Filesystem)
-    })?;
-    if file
-        .metadata()
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
-        .len()
-        < required
-    {
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+impl OpenRangeFile {
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.pos == offset {
+            return Ok(());
+        }
+        if offset > self.pos {
+            let skip = offset - self.pos;
+            let buffered = self.reader.buffer().len() as u64;
+            if skip <= buffered {
+                self.reader.consume(skip as usize);
+                self.pos = offset;
+                return Ok(());
+            }
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
     }
-    file.seek(SeekFrom::Start(relative))
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    let compressed = file.take(u64::from(chunk.compressed_size));
-    let mut decoder = zstd::stream::read::Decoder::new(compressed).map_err(|_| {
-        log::debug!("chunk decode rejected zstd frame: chunk={:016X}", chunk.id);
-        LauncherError::of(FailureCode::UntrustedRelease)
-    })?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut decoded_total = 0u64;
-    loop {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
+}
+
+/// Reusable range-file handle cache and zstd decompression context for chunk materialization.
+/// Preserves exact compressed frame boundary, decoded size, and BLAKE3 chunk-ID validation
+/// without per-chunk file opens or zstd context allocations.
+pub(crate) struct ChunkDecoder {
+    raw: zstd::stream::raw::Decoder<'static>,
+    compressed: Vec<u8>,
+    decoded: Vec<u8>,
+    open_files: HashMap<PathBuf, OpenRangeFile>,
+    clock: u64,
+}
+
+impl ChunkDecoder {
+    pub(crate) fn new() -> Result<Self, LauncherError> {
+        let raw = zstd::stream::raw::Decoder::new()
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        Ok(Self {
+            raw,
+            compressed: Vec::with_capacity(64 * 1024),
+            decoded: vec![0u8; DECODE_SCRATCH_BUFFER],
+            open_files: HashMap::new(),
+            clock: 0,
+        })
+    }
+
+    pub(crate) fn evict(&mut self, path: &Path) {
+        self.open_files.remove(path);
+    }
+
+    fn open_range(
+        &mut self,
+        path: &Path,
+        chunk_id: u64,
+    ) -> Result<&mut OpenRangeFile, LauncherError> {
+        self.clock += 1;
+        let tick = self.clock;
+        if self.open_files.contains_key(path) {
+            let entry = self.open_files.get_mut(path).unwrap();
+            entry.last_used = tick;
+            return Ok(entry);
         }
-        let n = decoder.read(&mut buffer).map_err(|_| {
-            log::debug!("chunk decode failed while reading: chunk={:016X}", chunk.id);
-            LauncherError::of(FailureCode::UntrustedRelease)
-        })?;
-        if n == 0 {
-            break;
+        if self.open_files.len() >= MAX_OPEN_RANGE_FILES
+            && let Some(oldest) = self
+                .open_files
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            self.open_files.remove(&oldest);
         }
-        if decoded_total + n as u64 > chunk.uncompressed_size as u64 {
-            return Err(LauncherError::of(FailureCode::UntrustedRelease));
-        }
-        hasher.update(&buffer[..n]);
-        sink.write_all(&buffer[..n]).map_err(|error| {
+        let file = File::open(path).map_err(|error| {
             log::debug!(
-                "chunk sink write failed: os_error={error} chunk={:016X}",
-                chunk.id
+                "chunk range open failed: path={} os_error={error} chunk={:016X}",
+                path.display(),
+                chunk_id
             );
             LauncherError::of(FailureCode::Filesystem)
         })?;
-        decoded_total += n as u64;
-        progress(decoded_total);
-    }
-    if decoded_total != chunk.uncompressed_size as u64 {
-        log::debug!(
-            "chunk decoded size mismatch: chunk={:016X} expected={} actual={}",
-            chunk.id,
-            chunk.uncompressed_size,
-            decoded_total
+        let len = file
+            .metadata()
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+            .len();
+        let key = path.to_path_buf();
+        self.open_files.insert(
+            key.clone(),
+            OpenRangeFile {
+                reader: BufReader::with_capacity(RANGE_READ_BUFFER, file),
+                len,
+                pos: 0,
+                last_used: tick,
+            },
         );
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        Ok(self.open_files.get_mut(&key).unwrap())
     }
-    let position = decoder
-        .finish()
-        .stream_position()
-        .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
-    if position != u64::from(chunk.compressed_size) {
-        log::debug!(
-            "chunk compressed boundary mismatch: chunk={:016X} expected={} actual={}",
-            chunk.id,
-            chunk.compressed_size,
-            position
+
+    pub(crate) fn decode_chunk_to_at<W: Write>(
+        &mut self,
+        path: &Path,
+        base_offset: u64,
+        chunk: &RmanChunk,
+        sink: &mut W,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), LauncherError> {
+        let compressed_len = chunk.compressed_size as usize;
+        let expected_out = chunk.uncompressed_size as usize;
+        let relative = chunk
+            .offset
+            .checked_sub(base_offset)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let required = relative
+            .checked_add(u64::from(chunk.compressed_size))
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let mut compressed = std::mem::take(&mut self.compressed);
+        let read_result = (|| -> Result<(), LauncherError> {
+            let entry = self.open_range(path, chunk.id)?;
+            if entry.len < required {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            entry
+                .seek_to(relative)
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            compressed.resize(compressed_len, 0);
+            entry
+                .reader
+                .read_exact(&mut compressed)
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            entry.pos += compressed_len as u64;
+            Ok(())
+        })();
+        if let Err(error) = read_result {
+            self.compressed = compressed;
+            return Err(error);
+        }
+
+        let decode_result = self.decode_buffer(
+            &compressed,
+            chunk,
+            expected_out,
+            sink,
+            cancellation,
+            progress,
         );
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        self.compressed = compressed;
+        decode_result
     }
-    let digest = hasher.finalize();
-    if u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes")) != chunk.id {
-        log::debug!("chunk digest mismatch: chunk={:016X}", chunk.id);
-        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+
+    pub(crate) fn decode_chunk_from_slice<W: Write>(
+        &mut self,
+        range_bytes: &[u8],
+        base_offset: u64,
+        chunk: &RmanChunk,
+        sink: &mut W,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), LauncherError> {
+        let relative = chunk
+            .offset
+            .checked_sub(base_offset)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let required = relative
+            .checked_add(u64::from(chunk.compressed_size))
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let start = usize::try_from(relative)
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        let end = usize::try_from(required)
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        let compressed = range_bytes
+            .get(start..end)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        self.decode_buffer(
+            compressed,
+            chunk,
+            chunk.uncompressed_size as usize,
+            sink,
+            cancellation,
+            progress,
+        )
     }
-    Ok(())
+
+    fn decode_buffer<W: Write>(
+        &mut self,
+        compressed: &[u8],
+        chunk: &RmanChunk,
+        expected_out: usize,
+        sink: &mut W,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), LauncherError> {
+        if cancellation.is_cancelled() {
+            return Err(LauncherError::of(FailureCode::Cancelled));
+        }
+        self.raw.reinit().map_err(|_| {
+            log::debug!("chunk decode rejected zstd frame: chunk={:016X}", chunk.id);
+            LauncherError::of(FailureCode::UntrustedRelease)
+        })?;
+        // Single-shot fast path for chunks fitting in the reusable 256 KiB scratch buffer.
+        let first = self
+            .raw
+            .run_on_buffers(compressed, &mut self.decoded)
+            .map_err(|_| {
+                log::debug!("chunk decode failed while reading: chunk={:016X}", chunk.id);
+                LauncherError::of(FailureCode::UntrustedRelease)
+            })?;
+        if first.remaining == 0 && first.bytes_read == compressed.len() {
+            if first.bytes_written != expected_out {
+                log::debug!(
+                    "chunk decoded size mismatch: chunk={:016X} expected={} actual={}",
+                    chunk.id,
+                    expected_out,
+                    first.bytes_written
+                );
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            let out = &self.decoded[..first.bytes_written];
+            let digest = blake3::hash(out);
+            if u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes"))
+                != chunk.id
+            {
+                log::debug!("chunk digest mismatch: chunk={:016X}", chunk.id);
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            sink.write_all(out).map_err(|error| {
+                log::debug!(
+                    "chunk sink write failed: os_error={error} chunk={:016X}",
+                    chunk.id
+                );
+                LauncherError::of(FailureCode::Filesystem)
+            })?;
+            progress(expected_out as u64);
+            return Ok(());
+        }
+
+        // Streaming fallback for chunks larger than 256 KiB or multi-frame payloads.
+        let mut hasher = blake3::Hasher::new();
+        let mut in_pos = first.bytes_read;
+        let mut decoded_total = 0u64;
+        let mut last_remaining = first.remaining;
+        if first.bytes_written > 0 {
+            if first.bytes_written as u64 > expected_out as u64 {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            let out = &self.decoded[..first.bytes_written];
+            hasher.update(out);
+            sink.write_all(out).map_err(|error| {
+                log::debug!(
+                    "chunk sink write failed: os_error={error} chunk={:016X}",
+                    chunk.id
+                );
+                LauncherError::of(FailureCode::Filesystem)
+            })?;
+            decoded_total += first.bytes_written as u64;
+            progress(decoded_total);
+        }
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(LauncherError::of(FailureCode::Cancelled));
+            }
+            if last_remaining == 0 && in_pos == compressed.len() {
+                break;
+            }
+            let status = self
+                .raw
+                .run_on_buffers(&compressed[in_pos..], &mut self.decoded)
+                .map_err(|_| {
+                    log::debug!("chunk decode failed while reading: chunk={:016X}", chunk.id);
+                    LauncherError::of(FailureCode::UntrustedRelease)
+                })?;
+            in_pos += status.bytes_read;
+            last_remaining = status.remaining;
+            if status.bytes_written > 0 {
+                if decoded_total + status.bytes_written as u64 > expected_out as u64 {
+                    return Err(LauncherError::of(FailureCode::UntrustedRelease));
+                }
+                let out = &self.decoded[..status.bytes_written];
+                hasher.update(out);
+                sink.write_all(out).map_err(|error| {
+                    log::debug!(
+                        "chunk sink write failed: os_error={error} chunk={:016X}",
+                        chunk.id
+                    );
+                    LauncherError::of(FailureCode::Filesystem)
+                })?;
+                decoded_total += status.bytes_written as u64;
+                progress(decoded_total);
+            } else if status.bytes_read == 0 {
+                // No progress possible: truncated or malformed frame.
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+        }
+        if decoded_total != expected_out as u64 {
+            log::debug!(
+                "chunk decoded size mismatch: chunk={:016X} expected={} actual={}",
+                chunk.id,
+                expected_out,
+                decoded_total
+            );
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        let digest = hasher.finalize();
+        if u64::from_le_bytes(digest.as_bytes()[..8].try_into().expect("eight bytes")) != chunk.id {
+            log::debug!("chunk digest mismatch: chunk={:016X}", chunk.id);
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        Ok(())
+    }
 }
 
 pub fn validate_bundle_file(
@@ -975,8 +1273,9 @@ pub fn validate_bundle_file(
     }
     let mut validated = 0u64;
     let mut discard = io::sink();
+    let mut decoder = ChunkDecoder::new()?;
     for chunk in &bundle.chunks {
-        decode_chunk_to(path, chunk, &mut discard, cancellation, &mut |bytes| {
+        decoder.decode_chunk_to_at(path, 0, chunk, &mut discard, cancellation, &mut |bytes| {
             progress(validated + bytes);
         })?;
         validated += chunk.uncompressed_size as u64;
@@ -1114,7 +1413,7 @@ impl<'a> Reader<'a> {
     fn u64_at(&self, at: usize) -> Result<u64, LauncherError> {
         le_u64(self.data, at)
     }
-    fn table_positions(&self, at: usize) -> Result<Vec<usize>, LauncherError> {
+    fn table_len(&self, at: usize) -> Result<usize, LauncherError> {
         let count = self.i32_at(at)?;
         if count < 0
             || count as usize > MAX_TABLE_ENTRIES
@@ -1122,14 +1421,13 @@ impl<'a> Reader<'a> {
         {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
-        (0..count as usize)
-            .map(|index| {
-                let slot = at + 4 + index * 4;
-                relative_position(slot, self.i32_at(slot)?, self.data.len())
-            })
-            .collect()
+        Ok(count as usize)
     }
-    fn fields(&self, object: usize, wanted: usize) -> Result<Vec<u16>, LauncherError> {
+    fn table_entry(&self, at: usize, index: usize) -> Result<usize, LauncherError> {
+        let slot = at + 4 + index * 4;
+        relative_position(slot, self.i32_at(slot)?, self.data.len())
+    }
+    fn fields<const N: usize>(&self, object: usize) -> Result<[u16; N], LauncherError> {
         let back = self.i32_at(object)?;
         if back == 0 {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
@@ -1163,8 +1461,8 @@ impl<'a> Reader<'a> {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         let count = (vtable_size - 4) / 2;
-        let mut offsets = vec![0; wanted];
-        for (index, offset) in offsets.iter_mut().enumerate().take(count.min(wanted)) {
+        let mut offsets = [0u16; N];
+        for (index, offset) in offsets.iter_mut().enumerate().take(count.min(N)) {
             *offset = u16::from_le_bytes(
                 self.data[table + 4 + index * 2..table + 6 + index * 2]
                     .try_into()

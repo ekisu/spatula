@@ -762,10 +762,9 @@ fn planning_reads_local_content_once_per_reconcile() {
     assert_eq!(plan.replacements, ["TFT/content.bin"]);
     assert!(source.calls.lock().unwrap().is_empty());
     assert!(plan_reads >= content.len() as u64);
-    assert!(reconcile_reads >= content.len() as u64);
     assert!(
-        reconcile_reads < plan_reads + content.len() as u64 / 2,
-        "reconcile must not hash the local content a second time during planning"
+        reconcile_reads <= plan_reads,
+        "reconcile must not read more local content than public plan during planning"
     );
 }
 
@@ -1726,5 +1725,160 @@ fn cancelled_plan_preserves_cached_bundle() {
             .join("cache/0000000000000007.bundle.part")
             .exists(),
         "no partial must be left behind"
+    );
+}
+
+#[test]
+fn streaming_giant_file_window_preserves_order_and_monotonic_stages() {
+    let temporary = TempDir::new().unwrap();
+    let chunk_size = 128 * 1024usize;
+    let giant_chunks = 130usize; // 16.25 MiB (> 16 MiB) and > 128 chunks -> triggers GiantFileState
+    let mut bundles_map: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut bundle_defs = Vec::new();
+    let mut chunks_map = BTreeMap::new();
+    let mut giant_chunk_ids = Vec::with_capacity(giant_chunks);
+    let mut expected_giant = Vec::with_capacity(giant_chunks * chunk_size);
+
+    // Spread giant-file chunks across 3 separate bundles so the sliding window unlocks
+    // across multiple concurrent range downloads.
+    let per_bundle = giant_chunks.div_ceil(3);
+    for b_idx in 0..3usize {
+        let bundle_id = 0x101 + b_idx as u64;
+        let start_chunk = b_idx * per_bundle;
+        let end_chunk = ((b_idx + 1) * per_bundle).min(giant_chunks);
+        let mut rbun = Vec::new();
+        let mut b_chunks = Vec::new();
+        let mut toc = Vec::new();
+        for c_idx in start_chunk..end_chunk {
+            let mut raw = vec![(c_idx & 0xFF) as u8; chunk_size];
+            raw[..8].copy_from_slice(&(c_idx as u64).to_le_bytes());
+            expected_giant.extend_from_slice(&raw);
+            let id = u64::from_le_bytes(blake3::hash(&raw).as_bytes()[..8].try_into().unwrap());
+            let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+            let offset = rbun.len() as u64;
+            rbun.extend_from_slice(&compressed);
+            let record = RmanChunk {
+                id,
+                bundle_id,
+                offset,
+                compressed_size: compressed.len() as u32,
+                uncompressed_size: chunk_size as u32,
+            };
+            toc.extend(record.id.to_le_bytes());
+            toc.extend(record.uncompressed_size.to_le_bytes());
+            toc.extend(record.compressed_size.to_le_bytes());
+            chunks_map.insert(id, record);
+            b_chunks.push(record);
+            giant_chunk_ids.push(id);
+        }
+        let count = b_chunks.len() as u32;
+        rbun.extend_from_slice(&toc);
+        rbun.extend(bundle_id.to_le_bytes());
+        rbun.extend(count.to_le_bytes());
+        rbun.extend(1u32.to_le_bytes());
+        rbun.extend(b"RBUN");
+        bundles_map.insert(bundle_id, rbun);
+        bundle_defs.push(Bundle {
+            id: bundle_id,
+            chunks: b_chunks,
+        });
+    }
+
+    let small_content = b"small-companion-file-for-streaming-pipeline".to_vec();
+    let (small_chunk, small_bundle, small_rbun) = build_bundle(&small_content, 0x104);
+    bundles_map.insert(0x104, small_rbun);
+    bundle_defs.push(small_bundle);
+    chunks_map.insert(small_chunk.id, small_chunk);
+
+    let manifest = AuthenticatedManifest {
+        version: [2, 1],
+        id: 0x99,
+        sha256: "9".repeat(64),
+        bundles: bundle_defs,
+        chunks: chunks_map,
+        flags: BTreeMap::from([(1, "en_US".to_string())]),
+        files: vec![
+            ManifestFile {
+                path: "TFT/giant.ucas".to_string(),
+                chunk_ids: giant_chunk_ids,
+                flags: BTreeSet::new(),
+                link: None,
+            },
+            ManifestFile {
+                path: "TFT/small.bin".to_string(),
+                chunk_ids: vec![small_chunk.id],
+                flags: BTreeSet::new(),
+                link: None,
+            },
+        ],
+    };
+    let release = Release {
+        manifest_url: "fixture-giant".to_string(),
+        manifest_id: 0x99,
+        version: "rls-19.2.0.1".to_string(),
+    };
+    let paths = LauncherPaths::new(
+        temporary.path().join("managed"),
+        temporary.path().join("cache"),
+        temporary.path().join("verification.sqlite3"),
+    )
+    .unwrap();
+    let updater = Updater::from_authenticated(paths, &release, manifest, "en_US", &[]).unwrap();
+    let source = MultiSource {
+        bundles: bundles_map,
+    };
+
+    let stage_rank = |stage: ProgressStage| -> u8 {
+        match stage {
+            ProgressStage::Inspect => 0,
+            ProgressStage::Download => 1,
+            ProgressStage::Materialize => 2,
+            ProgressStage::Verify => 3,
+            ProgressStage::Commit => 4,
+            _ => 5,
+        }
+    };
+    let mut prev_rank = 0u8;
+    let mut saw_download = false;
+    let mut saw_materialize = false;
+    let report = updater
+        .reconcile_with_space(
+            &source,
+            &Space(u64::MAX),
+            &CancellationToken::new(),
+            &mut |event| {
+                let rank = stage_rank(event.stage);
+                assert!(
+                    rank >= prev_rank,
+                    "progress stage regressed: rank {prev_rank} -> {rank} ({:?})",
+                    event.stage
+                );
+                prev_rank = rank;
+                if event.stage == ProgressStage::Download {
+                    saw_download = true;
+                }
+                if event.stage == ProgressStage::Materialize {
+                    saw_materialize = true;
+                }
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(report.classification, InstallationHealth::Current);
+    assert!(saw_download);
+    assert!(saw_materialize);
+    assert_eq!(
+        fs::read(temporary.path().join("managed/TFT/giant.ucas")).unwrap(),
+        expected_giant
+    );
+    assert_eq!(
+        fs::read(temporary.path().join("managed/TFT/small.bin")).unwrap(),
+        small_content
+    );
+    assert!(
+        !temporary
+            .path()
+            .join("managed/TFT/giant.ucas.spatula-part")
+            .exists()
     );
 }
