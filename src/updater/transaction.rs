@@ -1473,20 +1473,41 @@ fn retained_range_bytes(cache: &Path, range: &DownloadRange) -> Result<u64, Laun
     }
 }
 
-struct ProgressWriter<'a> {
-    inner: &'a mut File,
+struct ProgressWriter<'a, W: Write> {
+    inner: &'a mut W,
     progress: mpsc::Sender<DownloadMessage>,
+    pending: u64,
 }
 
-impl Write for ProgressWriter<'_> {
+impl<W: Write> ProgressWriter<'_, W> {
+    fn emit_pending(&mut self) {
+        if self.pending > 0 {
+            let _ = self.progress.send(DownloadMessage::Bytes(self.pending));
+            self.pending = 0;
+        }
+    }
+}
+
+impl<W: Write> Write for ProgressWriter<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(bytes)?;
-        let _ = self.progress.send(DownloadMessage::Bytes(written as u64));
+        self.pending += written as u64;
+        if self.pending >= 64 * 1024 {
+            self.emit_pending();
+        }
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        self.inner.flush()?;
+        self.emit_pending();
+        Ok(())
+    }
+}
+
+impl<W: Write> Drop for ProgressWriter<'_, W> {
+    fn drop(&mut self) {
+        self.emit_pending();
     }
 }
 
@@ -1616,25 +1637,31 @@ fn obtain_range(
             .start
             .checked_add(retained)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        let mut output = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&partial)
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, file);
         let response = {
             let mut sink = ProgressWriter {
                 inner: &mut output,
                 progress: progress.clone(),
+                pending: 0,
             };
-            source.read_bundle_range(
+            let response = source.read_bundle_range(
                 range.bundle_id,
                 request_start,
                 range.end,
                 &mut sink,
                 cancellation,
                 &mut |_| {},
-            )?
+            )?;
+            sink.flush()
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            response
         };
+        drop(output);
         cancellation_point(cancellation)?;
         if response.start != request_start
             || response.end != range.end
@@ -1646,12 +1673,11 @@ fn obtain_range(
         {
             return Err(LauncherError::of(FailureCode::RetryableNetwork));
         }
-        output
-            .sync_all()
-            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     }
-    fs::rename(&partial, &path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-    sync_directory(cache)
+    // Range files in `cache/` are transient work-set artifacts deleted after commit and
+    // fully zstd/BLAKE3-verified during materialization; keeping them in page cache avoids
+    // dozens of serialized fsync barriers while preserving resumability across cancellations.
+    fs::rename(&partial, &path).map_err(|_| LauncherError::of(FailureCode::Filesystem))
 }
 
 #[derive(Clone, Debug)]
