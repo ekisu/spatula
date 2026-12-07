@@ -3632,57 +3632,69 @@ fn sync_one_file(path: &Path) -> Result<(), LauncherError> {
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))
 }
 
+const MAX_SYNC_WORKERS: usize = 32;
+
+fn sync_paths_parallel<F>(
+    paths: &[PathBuf],
+    max_workers: usize,
+    sync_one: F,
+) -> Result<(), LauncherError>
+where
+    F: Fn(&Path) -> Result<(), LauncherError> + Sync,
+{
+    let worker_count = paths.len().min(max_workers);
+    if worker_count <= 1 {
+        for path in paths {
+            sync_one(path)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<LauncherError>> = Mutex::new(None);
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let next = &next;
+            let failed = &failed;
+            let first_error = &first_error;
+            let sync_one = &sync_one;
+            scope.spawn(move || {
+                loop {
+                    if failed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = paths.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = sync_one(path) {
+                        failed.store(true, Ordering::Release);
+                        let mut guard = first_error.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_error.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn sync_tree(root: &Path) -> Result<(), LauncherError> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     collect_sync_entries(root, &mut files, &mut dirs)?;
 
-    // Concurrent fsync lets journaling filesystems (e.g. ext4 jbd2) batch multiple file
-    // commits instead of stalling on one serial journal barrier per file.
-    let worker_count = files.len().min(8);
-    if worker_count <= 1 {
-        for path in &files {
-            sync_one_file(path)?;
-        }
-    } else {
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let first_error: Mutex<Option<LauncherError>> = Mutex::new(None);
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                let files = &files;
-                let next = &next;
-                let failed = &failed;
-                let first_error = &first_error;
-                scope.spawn(move || {
-                    loop {
-                        if failed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(path) = files.get(idx) else {
-                            break;
-                        };
-                        if let Err(err) = sync_one_file(path) {
-                            failed.store(true, Ordering::Release);
-                            let mut guard = first_error.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some(err);
-                            }
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(err) = first_error.into_inner().unwrap() {
-            return Err(err);
-        }
-    }
-
-    for dir in &dirs {
-        sync_directory(dir)?;
-    }
+    // Concurrent fsync lets journaling/COW filesystems (e.g. ext4 jbd2, btrfs log-tree)
+    // coalesce many file and directory commits into far fewer disk flush barriers.
+    // All files are flushed before directories so inode/data durability precedes entries.
+    sync_paths_parallel(&files, MAX_SYNC_WORKERS, sync_one_file)?;
+    sync_paths_parallel(&dirs, MAX_SYNC_WORKERS, sync_directory)?;
     Ok(())
 }
 
@@ -4061,14 +4073,40 @@ mod tests {
     fn sync_tree_flushes_nested_files_without_changing_contents() {
         let temporary = TempDir::new().unwrap();
         let nested = temporary.path().join("nested");
-        fs::create_dir(&nested).unwrap();
+        let deep = nested.join("deep");
+        fs::create_dir_all(&deep).unwrap();
         let path = nested.join("staged.bin");
+        let deep_path = deep.join("more.bin");
         let content = b"staged content";
         fs::write(&path, content).unwrap();
+        fs::write(&deep_path, b"deep content").unwrap();
 
         sync_tree(temporary.path()).unwrap();
 
         assert_eq!(fs::read(path).unwrap(), content);
+        assert_eq!(fs::read(deep_path).unwrap(), b"deep content");
+    }
+
+    #[test]
+    fn sync_paths_parallel_visits_every_path_and_propagates_errors() {
+        let paths: Vec<PathBuf> = (0..64).map(|i| PathBuf::from(format!("f{i}"))).collect();
+        let seen = Mutex::new(BTreeSet::new());
+        sync_paths_parallel(&paths, MAX_SYNC_WORKERS, |path| {
+            seen.lock().unwrap().insert(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen.into_inner().unwrap().len(), paths.len());
+
+        let err = sync_paths_parallel(&paths, MAX_SYNC_WORKERS, |path| {
+            if path == Path::new("f17") {
+                Err(LauncherError::of(FailureCode::Filesystem))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.classification(), FailureCode::Filesystem);
     }
 
     fn encoded_chunk(content: &[u8], bundle_id: u64, offset: u64) -> (RmanChunk, Vec<u8>) {
