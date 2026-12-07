@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -156,19 +156,11 @@ impl<'a> ReleaseInspector<'a> {
         self
     }
 
-    pub fn inspect(
+    fn discover_release(
         &self,
         cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-    ) -> Result<(Release, PublicPolicy, AuthenticatedManifest), LauncherError> {
-        let mut resolved = 0_u64;
-        let mut step = |completed| {
-            progress(OperationProgress {
-                stage: ProgressStage::Inspect,
-                completed,
-                total: Some(3),
-            })
-        };
+        step: &mut dyn FnMut(u64),
+    ) -> Result<(Release, PublicPolicy), LauncherError> {
         cancellation_point(cancellation)?;
         let config = self.source.get(CLIENT_CONFIG_URL, 16 * 1024 * 1024)?;
         cancellation_point(cancellation)?;
@@ -183,8 +175,7 @@ impl<'a> ReleaseInspector<'a> {
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
         let (artifact, policy) = resolve_artifact_for(&config, self.track)?;
         let release_url = sieve_url_for(&artifact, self.track)?;
-        resolved += 1;
-        step(resolved);
+        step(1);
         let releases = self.source.get(&release_url, 16 * 1024 * 1024)?;
         cancellation_point(cancellation)?;
         checked_https(&releases.final_url, SIEVE_HOST)?;
@@ -197,15 +188,38 @@ impl<'a> ReleaseInspector<'a> {
         let releases: Value = serde_json::from_slice(&releases.bytes)
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
         let release = resolve_release(&releases)?;
-        resolved += 1;
-        step(resolved);
+        step(2);
+        Ok((release, policy))
+    }
+
+    pub fn inspect(
+        &self,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(Release, PublicPolicy, AuthenticatedManifest), LauncherError> {
+        let mut step = |completed| {
+            progress(OperationProgress {
+                stage: ProgressStage::Inspect,
+                completed,
+                total: Some(3),
+            })
+        };
+        let (release, policy) = self.discover_release(cancellation, &mut step)?;
         if let Some(cache_dir) = self.manifest_cache_dir
-            && let Some(manifest) =
-                try_load_cached_manifest(cache_dir, release.manifest_id, self.authenticator)?
+            && let Some(cached_bytes) =
+                try_read_cached_manifest_bytes(cache_dir, release.manifest_id)?
         {
-            resolved += 1;
-            step(resolved);
-            return Ok((release, policy, manifest));
+            match parse_rman(&cached_bytes, self.authenticator) {
+                Ok(manifest) if manifest.id == release.manifest_id => {
+                    step(3);
+                    return Ok((release, policy, manifest));
+                }
+                _ => {
+                    let _ = std::fs::remove_file(
+                        cache_dir.join(manifest_cache_filename(release.manifest_id)),
+                    );
+                }
+            }
         }
         let raw = self.source.get(
             &release.manifest_url,
@@ -226,9 +240,79 @@ impl<'a> ReleaseInspector<'a> {
         {
             log::warn!("manifest cache write failed: {}", error.code());
         }
-        resolved += 1;
-        step(resolved);
+        step(3);
         Ok((release, policy, manifest))
+    }
+
+    pub fn inspect_target(
+        &self,
+        locale: &str,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(OperationProgress),
+    ) -> Result<(Release, PublicPolicy, TrustedTarget, Vec<u8>), LauncherError> {
+        let mut step = |completed| {
+            progress(OperationProgress {
+                stage: ProgressStage::Inspect,
+                completed,
+                total: Some(3),
+            })
+        };
+        let (release, policy) = self.discover_release(cancellation, &mut step)?;
+        if !policy
+            .available_locales
+            .iter()
+            .any(|candidate| candidate == locale)
+        {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        if let Some(cache_dir) = self.manifest_cache_dir
+            && let Some(cached_bytes) =
+                try_read_cached_manifest_bytes(cache_dir, release.manifest_id)?
+        {
+            match parse_rman_for_target(
+                &cached_bytes,
+                self.authenticator,
+                self.track,
+                &release,
+                locale,
+                &policy.components,
+            ) {
+                Ok(target) => {
+                    step(3);
+                    return Ok((release, policy, target, cached_bytes));
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(
+                        cache_dir.join(manifest_cache_filename(release.manifest_id)),
+                    );
+                }
+            }
+        }
+        let raw = self.source.get(
+            &release.manifest_url,
+            MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28,
+        )?;
+        cancellation_point(cancellation)?;
+        if raw.final_url != release.manifest_url
+            || raw.bytes.len() > MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28
+        {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        let target = parse_rman_for_target(
+            &raw.bytes,
+            self.authenticator,
+            self.track,
+            &release,
+            locale,
+            &policy.components,
+        )?;
+        if let Some(cache_dir) = self.manifest_cache_dir
+            && let Err(error) = store_cached_manifest(cache_dir, release.manifest_id, &raw.bytes)
+        {
+            log::warn!("manifest cache write failed: {}", error.code());
+        }
+        step(3);
+        Ok((release, policy, target, raw.bytes))
     }
 }
 
@@ -251,11 +335,10 @@ fn check_manifest_cache_dir(cache_dir: &Path) -> Result<bool, LauncherError> {
     }
 }
 
-fn try_load_cached_manifest(
+fn try_read_cached_manifest_bytes(
     cache_dir: &Path,
     manifest_id: u64,
-    authenticator: &dyn ManifestAuthenticator,
-) -> Result<Option<AuthenticatedManifest>, LauncherError> {
+) -> Result<Option<Vec<u8>>, LauncherError> {
     if !check_manifest_cache_dir(cache_dir)? {
         return Ok(None);
     }
@@ -279,13 +362,7 @@ fn try_load_cached_manifest(
         let _ = std::fs::remove_file(&path);
         return Ok(None);
     }
-    match parse_rman(&bytes, authenticator) {
-        Ok(manifest) if manifest.id == manifest_id => Ok(Some(manifest)),
-        _ => {
-            let _ = std::fs::remove_file(&path);
-            Ok(None)
-        }
-    }
+    Ok(Some(bytes))
 }
 
 fn store_cached_manifest(
@@ -381,10 +458,16 @@ impl ManifestAuthenticator for PinnedRmanKey {
     }
 }
 
-pub fn parse_rman(
-    data: &[u8],
-    authenticator: &dyn ManifestAuthenticator,
-) -> Result<AuthenticatedManifest, LauncherError> {
+struct RmanHeader<'a> {
+    version: [u16; 2],
+    id: u64,
+    signed: &'a [u8],
+    signature: &'a [u8],
+    compressed: &'a [u8],
+    body_size: usize,
+}
+
+fn parse_rman_header(data: &[u8]) -> Result<RmanHeader<'_>, LauncherError> {
     if data.len() < 28 + SIGNATURE_SIZE || &data[..4] != b"RMAN" {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
@@ -409,11 +492,55 @@ pub fn parse_rman(
     {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
-    authenticator.authenticate(&data[..end], &data[end..])?;
-    let body = decompress_manifest(&data[offset..end], body_size)?;
-    let mut manifest = parse_body(&body, [major.into(), minor.into()], id)?;
+    Ok(RmanHeader {
+        version: [major.into(), minor.into()],
+        id,
+        signed: &data[..end],
+        signature: &data[end..],
+        compressed: &data[offset..end],
+        body_size,
+    })
+}
+
+pub fn parse_rman(
+    data: &[u8],
+    authenticator: &dyn ManifestAuthenticator,
+) -> Result<AuthenticatedManifest, LauncherError> {
+    let header = parse_rman_header(data)?;
+    authenticator.authenticate(header.signed, header.signature)?;
+    let body = decompress_manifest(header.compressed, header.body_size)?;
+    let mut manifest = parse_body(&body, header.version, header.id)?;
     manifest.sha256 = format!("{:x}", Sha256::digest(data));
     Ok(manifest)
+}
+
+pub fn parse_rman_for_target(
+    data: &[u8],
+    authenticator: &dyn ManifestAuthenticator,
+    track: ReleaseTrack,
+    release: &Release,
+    locale: &str,
+    components: &[String],
+) -> Result<TrustedTarget, LauncherError> {
+    if components.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+    }
+    let header = parse_rman_header(data)?;
+    if header.id != release.manifest_id {
+        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+    }
+    authenticator.authenticate(header.signed, header.signature)?;
+    let body = decompress_manifest(header.compressed, header.body_size)?;
+    let manifest_sha256 = format!("{:x}", Sha256::digest(data));
+    parse_body_for_target(
+        &body,
+        header.version,
+        track,
+        release,
+        locale,
+        components,
+        manifest_sha256,
+    )
 }
 
 fn decompress_manifest(encoded: &[u8], expected: usize) -> Result<Vec<u8>, LauncherError> {
@@ -726,6 +853,210 @@ fn parse_body(
         flags,
         files,
     })
+}
+
+fn parse_body_for_target(
+    body: &[u8],
+    version: [u16; 2],
+    track: ReleaseTrack,
+    release: &Release,
+    locale: &str,
+    components: &[String],
+    manifest_sha256: String,
+) -> Result<TrustedTarget, LauncherError> {
+    let mut reader = Reader::new(body);
+    let header = reader.i32()?;
+    if header < 0 {
+        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+    }
+    reader.skip(header as usize)?;
+    let base = reader.position();
+    let mut offsets = [0usize; 6];
+    for (index, target) in offsets.iter_mut().enumerate() {
+        let slot = base + index * 4;
+        let relative = reader.i32_at(slot)?;
+        *target = relative_position(slot, relative, body.len())?;
+    }
+
+    let bundle_count = reader.table_len(offsets[0])?;
+    let mut bundle_chunks = Vec::with_capacity(bundle_count);
+    let mut total_chunks = 0usize;
+    for index in 0..bundle_count {
+        let position = reader.table_entry(offsets[0], index)?;
+        let fields = reader.fields::<2>(position)?;
+        let _bundle_id = reader.required_u64(position, &fields, 0)?;
+        let chunks_position = reader.required_relative(position, &fields, 1)?;
+        let chunk_count = reader.table_len(chunks_position)?;
+        total_chunks = total_chunks
+            .checked_add(chunk_count)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        bundle_chunks.push((chunks_position, chunk_count));
+    }
+    let mut chunk_sizes: HashMap<u64, (u32, u32), FastU64BuildHasher> =
+        HashMap::with_capacity_and_hasher(total_chunks, FastU64BuildHasher);
+    for (chunks_position, chunk_count) in bundle_chunks {
+        let mut offset = 0u64;
+        for chunk_index in 0..chunk_count {
+            let chunk_position = reader.table_entry(chunks_position, chunk_index)?;
+            let fields = reader.fields::<3>(chunk_position)?;
+            let chunk_id = reader.required_u64(chunk_position, &fields, 0)?;
+            let compressed_size = reader.required_u32(chunk_position, &fields, 1)?;
+            let uncompressed_size = reader.required_u32(chunk_position, &fields, 2)?;
+            offset = offset
+                .checked_add(u64::from(compressed_size))
+                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+            if let Some(old) = chunk_sizes.insert(chunk_id, (compressed_size, uncompressed_size))
+                && old != (compressed_size, uncompressed_size)
+            {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+        }
+    }
+
+    let mut flags = BTreeMap::new();
+    let flag_count = reader.table_len(offsets[1])?;
+    for index in 0..flag_count {
+        let position = reader.table_entry(offsets[1], index)?;
+        let flag_id = *body
+            .get(position + 7)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let relative = reader.i32_at(position + 8)?;
+        let string_at = relative_position(position + 8, relative, body.len())?;
+        flags.insert(flag_id, reader.str_at(string_at)?);
+    }
+    let selectors = std::iter::once(locale)
+        .chain(components.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
+    let available = flags.values().copied().collect::<BTreeSet<_>>();
+    if !selectors.is_subset(&available) {
+        return Err(LauncherError::of(FailureCode::UntrustedRelease));
+    }
+    let mut valid_flag_mask = 0u64;
+    let mut selector_mask = 0u64;
+    for bit in 0..64u8 {
+        if let Some(&name) = flags.get(&(bit + 1)) {
+            valid_flag_mask |= 1_u64 << bit;
+            if selectors.contains(name) {
+                selector_mask |= 1_u64 << bit;
+            }
+        }
+    }
+
+    let dir_count = reader.table_len(offsets[3])?;
+    let mut directories: HashMap<u64, (&str, Option<u64>), FastU64BuildHasher> =
+        HashMap::with_capacity_and_hasher(dir_count, FastU64BuildHasher);
+    for index in 0..dir_count {
+        let position = reader.table_entry(offsets[3], index)?;
+        let fields = reader.fields::<3>(position)?;
+        let directory_id = reader.optional_u64(position, &fields, 0)?.unwrap_or(0);
+        let parent = reader.optional_u64(position, &fields, 1)?;
+        let name = reader.required_str(position, &fields, 2)?;
+        directories.insert(directory_id, (name, parent));
+    }
+
+    let file_count = reader.table_len(offsets[2])?;
+    let mut selected_files = Vec::with_capacity(file_count);
+    let mut unselected_paths = Vec::new();
+    let mut parts: Vec<&str> = Vec::with_capacity(16);
+    let mut visited: HashSet<u64, FastU64BuildHasher> =
+        HashSet::with_capacity_and_hasher(16, FastU64BuildHasher);
+    for index in 0..file_count {
+        let position = reader.table_entry(offsets[2], index)?;
+        let fields = reader.fields::<13>(position)?;
+        let mut directory = reader.optional_u64(position, &fields, 1)?;
+        let name = reader.required_str(position, &fields, 3)?;
+        let mask = reader.optional_u64(position, &fields, 4)?.unwrap_or(0);
+        let chunks_at = reader.required_relative(position, &fields, 7)?;
+        let count = reader.u32_at(chunks_at)? as usize;
+        if count > MAX_TABLE_ENTRIES || count > body.len().saturating_sub(chunks_at + 4) / 8 {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        let ids_start = chunks_at + 4;
+        let ids_slice = &body[ids_start..ids_start + count * 8];
+        let link = reader.optional_str(position, &fields, 9)?;
+
+        if mask & !valid_flag_mask != 0 {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+
+        parts.clear();
+        parts.push(name);
+        visited.clear();
+        while let Some(directory_id) = directory {
+            if !visited.insert(directory_id) {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            let &(dir_name, parent) = directories
+                .get(&directory_id)
+                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+            parts.push(dir_name);
+            directory = parent;
+        }
+        parts.reverse();
+        let path = parts.join("/");
+
+        let is_selected = mask == 0 || (mask & selector_mask) != 0;
+        if is_selected {
+            if link.is_some() {
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            let mut chunks = Vec::with_capacity(count);
+            for &bytes in ids_slice.as_chunks::<8>().0 {
+                let chunk_id = u64::from_le_bytes(bytes);
+                let &(_, uncompressed_size) = chunk_sizes
+                    .get(&chunk_id)
+                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                chunks.push(Chunk {
+                    id: chunk_id,
+                    size: u64::from(uncompressed_size),
+                });
+            }
+            let mut file_flags = BTreeSet::new();
+            let mut rem = mask;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as u8;
+                rem &= rem - 1;
+                let &flag_name = flags
+                    .get(&(bit + 1))
+                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+                file_flags.insert(flag_name.to_owned());
+            }
+            selected_files.push(ManagedFile {
+                path,
+                chunks,
+                flags: file_flags,
+            });
+        } else {
+            for &bytes in ids_slice.as_chunks::<8>().0 {
+                let chunk_id = u64::from_le_bytes(bytes);
+                if !chunk_sizes.contains_key(&chunk_id) {
+                    return Err(LauncherError::of(FailureCode::UntrustedRelease));
+                }
+            }
+            unselected_paths.push(path);
+        }
+    }
+    validate_managed_paths(
+        selected_files
+            .iter()
+            .map(|file| file.path.as_str())
+            .chain(unselected_paths.iter().map(String::as_str)),
+    )
+    .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+    selected_files.sort_by_key(|file| file.path.to_ascii_lowercase());
+    let target = TrustedTarget {
+        channel: track.channel(),
+        version_set: track.version_set(),
+        release_id: release.manifest_id,
+        release_version: release.version.clone(),
+        manifest_sha256,
+        rman_version: version,
+        locale: locale.to_string(),
+        components: components.to_vec(),
+        files: selected_files,
+    };
+    target.validate()?;
+    Ok(target)
 }
 
 pub fn select_target(
@@ -1704,15 +2035,25 @@ impl<'a> Reader<'a> {
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
         relative_position(at, self.i32_at(at)?, self.data.len())
     }
-    fn string_at(&self, at: usize) -> Result<String, LauncherError> {
+    fn str_at(&self, at: usize) -> Result<&'a str, LauncherError> {
         let length = self.u32_at(at)? as usize;
         let bytes = self
             .data
             .get(at + 4..at + 4 + length)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        std::str::from_utf8(bytes)
-            .map(str::to_string)
-            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))
+        std::str::from_utf8(bytes).map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))
+    }
+    fn string_at(&self, at: usize) -> Result<String, LauncherError> {
+        self.str_at(at).map(str::to_string)
+    }
+    fn required_str(
+        &self,
+        object: usize,
+        fields: &[u16],
+        index: usize,
+    ) -> Result<&'a str, LauncherError> {
+        let at = self.required_relative(object, fields, index)?;
+        self.str_at(at)
     }
     fn required_string(
         &self,
@@ -1722,6 +2063,19 @@ impl<'a> Reader<'a> {
     ) -> Result<String, LauncherError> {
         let at = self.required_relative(object, fields, index)?;
         self.string_at(at)
+    }
+    fn optional_str(
+        &self,
+        object: usize,
+        fields: &[u16],
+        index: usize,
+    ) -> Result<Option<&'a str>, LauncherError> {
+        self.field(object, fields, index)
+            .map(|at| {
+                relative_position(at, self.i32_at(at)?, self.data.len())
+                    .and_then(|target| self.str_at(target))
+            })
+            .transpose()
     }
     fn optional_string(
         &self,

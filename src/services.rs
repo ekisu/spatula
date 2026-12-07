@@ -403,22 +403,19 @@ impl TargetResolver for AuthenticatedReleaseResolver {
         let inspector =
             ReleaseInspector::for_track(self.metadata_source.as_ref(), authenticator, self.track)
                 .with_manifest_cache(&self.paths.cache_root);
-        let (release, policy, manifest) = inspector.inspect(cancellation, progress)?;
+        let (_release, policy, target, raw_manifest) =
+            inspector.inspect_target(&self.locale, cancellation, progress)?;
         validate_release_locale(&self.locale, &policy.available_locales)?;
         if cancellation.is_cancelled() {
             return Err(LauncherError::of(FailureCode::Cancelled));
         }
-        let updater = Updater::from_authenticated_for(
-            self.paths.clone(),
-            self.track,
-            &release,
-            manifest,
-            &self.locale,
-            &policy.components,
-        )?;
+        let updater = Updater::from_validated_target(self.paths.clone(), target);
         Ok(Box::new(AuthenticatedUpdateTarget {
             updater,
             source: Arc::clone(&self.content_source),
+            authenticator: self.authenticator.clone(),
+            raw_manifest,
+            manifest: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -426,6 +423,31 @@ impl TargetResolver for AuthenticatedReleaseResolver {
 struct AuthenticatedUpdateTarget {
     updater: Updater,
     source: Arc<dyn ContentSource>,
+    authenticator: Option<Arc<dyn ManifestAuthenticator>>,
+    raw_manifest: Vec<u8>,
+    manifest: std::sync::OnceLock<Arc<crate::updater::AuthenticatedManifest>>,
+}
+
+impl AuthenticatedUpdateTarget {
+    fn updater_with_manifest(&self) -> Result<Updater, LauncherError> {
+        if let Some(manifest) = self.manifest.get() {
+            return Ok(self.updater.with_manifest(Arc::clone(manifest)));
+        }
+        let pinned;
+        let authenticator: &dyn ManifestAuthenticator = match &self.authenticator {
+            Some(auth) => auth.as_ref(),
+            None => {
+                pinned = PinnedRmanKey::load()?;
+                &pinned
+            }
+        };
+        let manifest = Arc::new(crate::updater::parse_rman(
+            &self.raw_manifest,
+            authenticator,
+        )?);
+        let _ = self.manifest.set(Arc::clone(&manifest));
+        Ok(self.updater.with_manifest(manifest))
+    }
 }
 
 impl OperationTarget for AuthenticatedUpdateTarget {
@@ -463,8 +485,12 @@ impl OperationTarget for AuthenticatedUpdateTarget {
         progress: &mut dyn FnMut(OperationProgress),
         timings: Option<&mut ReconcileTimings>,
     ) -> Result<HealthReport, LauncherError> {
-        self.updater
-            .reconcile(self.source.as_ref(), cancellation, progress, timings)
+        self.updater_with_manifest()?.reconcile(
+            self.source.as_ref(),
+            cancellation,
+            progress,
+            timings,
+        )
     }
 
     fn reconcile_with_download_workers(
@@ -474,13 +500,14 @@ impl OperationTarget for AuthenticatedUpdateTarget {
         progress: &mut dyn FnMut(OperationProgress),
         timings: Option<&mut ReconcileTimings>,
     ) -> Result<HealthReport, LauncherError> {
-        self.updater.reconcile_with_download_workers(
-            self.source.as_ref(),
-            download_workers,
-            cancellation,
-            progress,
-            timings,
-        )
+        self.updater_with_manifest()?
+            .reconcile_with_download_workers(
+                self.source.as_ref(),
+                download_workers,
+                cancellation,
+                progress,
+                timings,
+            )
     }
 
     fn verify(

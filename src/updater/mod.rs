@@ -32,8 +32,8 @@ pub use model::{
 pub use parsing::{
     Artifact, AuthenticatedManifest, Bundle, ManifestAuthenticator, ManifestFile, MetadataResponse,
     PinnedRmanKey, PublicMetadataSource, PublicPolicy, Release, ReleaseInspector, RmanChunk,
-    decode_chunk, parse_rman, resolve_artifact, resolve_artifact_for, resolve_release,
-    select_target, select_target_for, sieve_url, sieve_url_for, validate_bundle,
+    decode_chunk, parse_rman, parse_rman_for_target, resolve_artifact, resolve_artifact_for,
+    resolve_release, select_target, select_target_for, sieve_url, sieve_url_for, validate_bundle,
     validate_bundle_file,
 };
 pub use paths::validate_managed_paths;
@@ -154,6 +154,22 @@ impl Updater {
             target: Arc::new(target),
             manifest: Some(Arc::new(manifest)),
         })
+    }
+
+    pub(crate) fn from_validated_target(paths: LauncherPaths, target: TrustedTarget) -> Self {
+        Self {
+            paths,
+            target: Arc::new(target),
+            manifest: None,
+        }
+    }
+
+    pub(crate) fn with_manifest(&self, manifest: Arc<AuthenticatedManifest>) -> Self {
+        Self {
+            paths: self.paths.clone(),
+            target: Arc::clone(&self.target),
+            manifest: Some(manifest),
+        }
     }
 
     pub fn inspect(
