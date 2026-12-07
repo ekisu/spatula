@@ -36,8 +36,9 @@ use crate::runtime::{
     parse_github_latest_release,
 };
 use crate::updater::{
-    ContentSource, HealthReport, MetadataResponse, PinnedRmanKey, PublicMetadataSource,
-    RangeResponse, ReconcileTimings, ReleaseInspector, Updater, inspect_local_install_for,
+    ContentSource, HealthReport, ManifestAuthenticator, MetadataResponse, PinnedRmanKey,
+    PublicMetadataSource, RangeResponse, ReconcileTimings, ReleaseInspector, Updater,
+    inspect_local_install_for,
 };
 
 const BUNDLE_HOST: &str = "teamfighttactics.secure.dyn.riotcdn.net";
@@ -326,7 +327,9 @@ impl ContentSource for UreqSource {
 
 pub struct AuthenticatedReleaseResolver {
     paths: LauncherPaths,
-    source: Arc<UreqSource>,
+    metadata_source: Arc<dyn PublicMetadataSource>,
+    content_source: Arc<dyn ContentSource>,
+    authenticator: Option<Arc<dyn ManifestAuthenticator>>,
     locale: String,
     track: ReleaseTrack,
 }
@@ -341,12 +344,7 @@ impl AuthenticatedReleaseResolver {
         source: Arc<UreqSource>,
         locale: impl Into<String>,
     ) -> Self {
-        Self {
-            paths,
-            source,
-            locale: locale.into(),
-            track: ReleaseTrack::pbe(),
-        }
+        Self::for_track(paths, source, locale, ReleaseTrack::pbe())
     }
 
     pub fn for_track(
@@ -357,7 +355,27 @@ impl AuthenticatedReleaseResolver {
     ) -> Self {
         Self {
             paths,
-            source,
+            metadata_source: source.clone(),
+            content_source: source,
+            authenticator: None,
+            locale: locale.into(),
+            track,
+        }
+    }
+
+    pub fn with_sources(
+        paths: LauncherPaths,
+        metadata_source: Arc<dyn PublicMetadataSource>,
+        content_source: Arc<dyn ContentSource>,
+        authenticator: Arc<dyn ManifestAuthenticator>,
+        locale: impl Into<String>,
+        track: ReleaseTrack,
+    ) -> Self {
+        Self {
+            paths,
+            metadata_source,
+            content_source,
+            authenticator: Some(authenticator),
             locale: locale.into(),
             track,
         }
@@ -374,8 +392,16 @@ impl TargetResolver for AuthenticatedReleaseResolver {
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<Box<dyn OperationTarget>, LauncherError> {
-        let key = PinnedRmanKey::load()?;
-        let inspector = ReleaseInspector::for_track(self.source.as_ref(), &key, self.track);
+        let pinned;
+        let authenticator: &dyn ManifestAuthenticator = match &self.authenticator {
+            Some(auth) => auth.as_ref(),
+            None => {
+                pinned = PinnedRmanKey::load()?;
+                &pinned
+            }
+        };
+        let inspector =
+            ReleaseInspector::for_track(self.metadata_source.as_ref(), authenticator, self.track);
         let (release, policy, manifest) = inspector.inspect(cancellation, progress)?;
         validate_release_locale(&self.locale, &policy.available_locales)?;
         if cancellation.is_cancelled() {
@@ -391,14 +417,14 @@ impl TargetResolver for AuthenticatedReleaseResolver {
         )?;
         Ok(Box::new(AuthenticatedUpdateTarget {
             updater,
-            source: Arc::clone(&self.source),
+            source: Arc::clone(&self.content_source),
         }))
     }
 }
 
 struct AuthenticatedUpdateTarget {
     updater: Updater,
-    source: Arc<UreqSource>,
+    source: Arc<dyn ContentSource>,
 }
 
 impl OperationTarget for AuthenticatedUpdateTarget {
@@ -970,10 +996,13 @@ pub(crate) fn build_account_operation_service(
     build_operation_service_inner(config, track, Some(identity))
 }
 
-fn build_operation_service_inner(
+pub fn build_operation_service_with_components(
     config: &RuntimeConfig,
     track: ReleaseTrack,
     confirmed_account: Option<AccountIdentity>,
+    resolver: Arc<dyn TargetResolver>,
+    authorizer: Arc<dyn OperationAuthorizer>,
+    client: Arc<dyn ClientReadiness>,
 ) -> Result<OperationService, LauncherError> {
     let storage = &config.storage;
     storage
@@ -981,8 +1010,6 @@ fn build_operation_service_inner(
         .map_err(map_preferences_error)?;
     let paths = config.launcher_paths_for(track.channel());
     let local_installation = inspect_local_install_for(&paths.managed_root, track)?;
-    let source = Arc::new(UreqSource::new(HttpTimeouts::default())?);
-    let profile = account_profile(storage)?;
     let account_store = AccountIdentityStore::new(storage.account_identity());
     if let Some(identity) = &confirmed_account
         && let Err(failure) = account_store.save(identity)
@@ -992,14 +1019,35 @@ fn build_operation_service_inner(
             failure.code()
         );
     }
-    let account = confirmed_account.clone().or_else(|| account_store.load());
-    let resolver = Arc::new(AuthenticatedReleaseResolver::for_track(
+    let account = confirmed_account.or_else(|| account_store.load());
+    Ok(
+        OperationService::with_dependencies_and_local_installation_and_account(
+            resolver,
+            authorizer,
+            client,
+            local_installation,
+            account,
+        ),
+    )
+}
+
+fn build_operation_service_inner(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+    confirmed_account: Option<AccountIdentity>,
+) -> Result<OperationService, LauncherError> {
+    let storage = &config.storage;
+    let paths = config.launcher_paths_for(track.channel());
+    let source = Arc::new(UreqSource::new(HttpTimeouts::default())?);
+    let profile = account_profile(storage)?;
+    let account_store = AccountIdentityStore::new(storage.account_identity());
+    let resolver: Arc<dyn TargetResolver> = Arc::new(AuthenticatedReleaseResolver::for_track(
         paths,
         Arc::clone(&source),
         config.preferences.locale(),
         track,
     ));
-    let client = Arc::new(NativeClientAdapter::for_track(
+    let client: Arc<dyn ClientReadiness> = Arc::new(NativeClientAdapter::for_track(
         config,
         Arc::clone(&source),
         track,
@@ -1010,15 +1058,14 @@ fn build_operation_service_inner(
         Duration::from_secs(300),
         account_store,
     );
-    authorizer.expected_account = confirmed_account.map(|identity| (identity, track));
-    Ok(
-        OperationService::with_dependencies_and_local_installation_and_account(
-            resolver,
-            Arc::new(authorizer),
-            client,
-            local_installation,
-            account,
-        ),
+    authorizer.expected_account = confirmed_account.clone().map(|identity| (identity, track));
+    build_operation_service_with_components(
+        config,
+        track,
+        confirmed_account,
+        resolver,
+        Arc::new(authorizer),
+        client,
     )
 }
 
