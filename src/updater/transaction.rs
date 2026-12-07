@@ -114,6 +114,7 @@ struct PreparedPlan {
     exempt: ChunkExemptions,
     deferred_reusables: HashSet<String>,
     has_optimistic_sources: bool,
+    reflink_supported: Option<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +395,7 @@ fn plan_with_old_manifest(
     let mut ranges = Vec::new();
     let mut clone_sources = BTreeMap::new();
     let mut exempt = ChunkExemptions::default();
+    let mut reflink_supported = None;
     if let Some(manifest) = manifest {
         exempt.zeros = ZeroChunks::from_manifest(manifest);
         let reusable = result
@@ -401,7 +403,6 @@ fn plan_with_old_manifest(
             .iter()
             .map(|path| path.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
-        let mut reflink_supported = None;
         if cfg!(any(target_os = "linux", target_os = "macos"))
             && let Some(old) = &old
         {
@@ -472,6 +473,7 @@ fn plan_with_old_manifest(
         exempt,
         deferred_reusables,
         has_optimistic_sources,
+        reflink_supported,
     })
 }
 
@@ -695,42 +697,28 @@ pub(crate) fn reconcile(
         let mut verify_watermark = 0;
         let staged_verification = loop {
             fs::create_dir(&staging).map_err(staging_io)?;
-            let mut try_reflink = true;
-            if paths.managed_root.is_dir() {
-                copy_excluded(
-                    &paths.managed_root,
-                    &staging,
-                    &mut try_reflink,
-                    cancellation,
-                )?;
-            }
             let reusable = prepared
                 .update
                 .reusable
                 .iter()
                 .map(|path| path.to_ascii_lowercase())
                 .collect::<BTreeSet<_>>();
-            for file in target
-                .files
-                .iter()
-                .filter(|file| reusable.contains(&file.path.to_ascii_lowercase()))
-            {
-                cancellation_point(cancellation)?;
-                copy_regular(
-                    &paths.managed_root.join(&file.path),
-                    &staging.join(&file.path),
-                    &mut try_reflink,
-                )?;
+            let mut reusable_files = Vec::new();
+            let mut required = Vec::new();
+            for file in &target.files {
+                if reusable.contains(&file.path.to_ascii_lowercase()) {
+                    reusable_files.push(file);
+                } else {
+                    required.push(file);
+                }
             }
-            let required = target
-                .files
-                .iter()
-                .filter(|file| !reusable.contains(&file.path.to_ascii_lowercase()))
-                .collect::<Vec<_>>();
             timings.plan += plan_started.elapsed();
             let acquisition_started = Instant::now();
-            obtain_ranges(
-                &paths.cache_root,
+            acquire_and_stage_reusables(
+                paths,
+                &staging,
+                &reusable_files,
+                prepared.reflink_supported.unwrap_or(true),
                 &prepared.ranges,
                 resources.source,
                 cancellation,
@@ -1499,14 +1487,19 @@ enum DownloadMessage {
     Done(Result<(), LauncherError>),
 }
 
-fn obtain_ranges(
-    cache: &Path,
+#[allow(clippy::too_many_arguments)]
+fn acquire_and_stage_reusables(
+    paths: &LauncherPaths,
+    staging: &Path,
+    reusable_files: &[&ManagedFile],
+    initial_try_reflink: bool,
     ranges: &[DownloadRange],
     source: &dyn ContentSource,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
     download_workers: usize,
 ) -> Result<(), LauncherError> {
+    let cache = &paths.cache_root;
     fs::create_dir_all(cache).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     let total = ranges.iter().map(DownloadRange::len).sum::<u64>();
     let mut completed = ranges.iter().try_fold(0u64, |total, range| {
@@ -1523,12 +1516,40 @@ fn obtain_ranges(
             total: Some(total),
         });
     }
+
+    // Pre-create unique parent directories for reusable files before spawning copy workers.
+    let mut parents = HashSet::new();
+    for file in reusable_files {
+        cancellation_point(cancellation)?;
+        if let Some(parent) = staging.join(&file.path).parent()
+            && parents.insert(parent.to_path_buf())
+        {
+            fs::create_dir_all(parent).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        }
+    }
+
+    let mut sorted_reusables = reusable_files.to_vec();
+    sorted_reusables.sort_unstable_by_key(|file| std::cmp::Reverse(file.size()));
+
     let queue = Arc::new(Mutex::new(VecDeque::from(ranges.to_vec())));
     let failed = Arc::new(AtomicBool::new(false));
+    let try_reflink = AtomicBool::new(initial_try_reflink);
+    let next_reusable = AtomicUsize::new(0);
     let (sender, receiver) = mpsc::channel();
-    let workers = download_workers.min(ranges.len());
+    let dl_workers = download_workers.min(ranges.len());
+    let has_excluded = paths.managed_root.is_dir();
+    let copy_workers = if sorted_reusables.is_empty() {
+        usize::from(has_excluded)
+    } else {
+        materialize_worker_count().min(sorted_reusables.len())
+    };
+    let total_workers = dl_workers + copy_workers;
+    if total_workers == 0 {
+        return Ok(());
+    }
+
     thread::scope(|scope| {
-        for _ in 0..workers {
+        for _ in 0..dl_workers {
             let queue = Arc::clone(&queue);
             let failed = Arc::clone(&failed);
             let sender = sender.clone();
@@ -1550,10 +1571,61 @@ fn obtain_ranges(
                 let _ = sender.send(DownloadMessage::Done(result));
             });
         }
+        for copy_idx in 0..copy_workers {
+            let failed = Arc::clone(&failed);
+            let sender = sender.clone();
+            let sorted_reusables = &sorted_reusables;
+            let next_reusable = &next_reusable;
+            let try_reflink = &try_reflink;
+            scope.spawn(move || {
+                let result = (|| -> Result<(), LauncherError> {
+                    if copy_idx == 0 && has_excluded {
+                        if failed.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        let mut local_reflink = try_reflink.load(Ordering::Relaxed);
+                        let res = copy_excluded(
+                            &paths.managed_root,
+                            staging,
+                            &mut local_reflink,
+                            cancellation,
+                        );
+                        if !local_reflink {
+                            try_reflink.store(false, Ordering::Relaxed);
+                        }
+                        res?;
+                    }
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        cancellation_point(cancellation)?;
+                        let idx = next_reusable.fetch_add(1, Ordering::Relaxed);
+                        let Some(&file) = sorted_reusables.get(idx) else {
+                            return Ok(());
+                        };
+                        let mut local_reflink = try_reflink.load(Ordering::Relaxed);
+                        let res = copy_regular(
+                            &paths.managed_root.join(&file.path),
+                            &staging.join(&file.path),
+                            &mut local_reflink,
+                        );
+                        if !local_reflink {
+                            try_reflink.store(false, Ordering::Relaxed);
+                        }
+                        res?;
+                    }
+                })();
+                if result.is_err() {
+                    failed.store(true, Ordering::Release);
+                }
+                let _ = sender.send(DownloadMessage::Done(result));
+            });
+        }
         drop(sender);
         let mut done = 0;
         let mut error = None;
-        while done < workers {
+        while done < total_workers {
             match receiver.recv() {
                 Ok(DownloadMessage::Bytes(bytes)) => {
                     completed = completed.saturating_add(bytes).min(total);
