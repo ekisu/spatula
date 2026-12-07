@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -691,6 +691,7 @@ pub(crate) fn reconcile(
     let journal_path = journal_path(&paths.managed_root)?;
     let mut journal = Journal::new(staging.clone(), backup.clone(), generation.clone(), target);
     write_journal(&journal_path, &journal)?;
+    let range_store = RangeStore::new();
     let result: Result<super::model::HealthReport, LauncherError> = (|| {
         let mut plan_started = planning_started;
         let mut materialize_watermark = 0;
@@ -721,12 +722,18 @@ pub(crate) fn reconcile(
                 prepared.reflink_supported.unwrap_or(true),
                 &prepared.ranges,
                 resources.source,
+                &range_store,
                 cancellation,
                 progress,
                 resources.download_workers,
             )?;
             timings.acquisition += acquisition_started.elapsed();
-            let range_paths = range_paths_by_chunk(manifest, &prepared.ranges, &paths.cache_root)?;
+            let range_paths = range_paths_by_chunk_with_store(
+                manifest,
+                &prepared.ranges,
+                &paths.cache_root,
+                Some(&range_store),
+            )?;
             let sources = MaterializationSources {
                 manifest,
                 ranges: &range_paths,
@@ -739,6 +746,7 @@ pub(crate) fn reconcile(
             let retry = match materialize_files(
                 &required,
                 &sources,
+                Some(&range_store),
                 &staging,
                 cancellation,
                 &mut materialize_watermark,
@@ -774,6 +782,8 @@ pub(crate) fn reconcile(
                 )?;
                 timings.staged_verify += verification_started.elapsed();
                 if let Some(verified) = verified {
+                    // Release in-memory range buffers before sync/promotion; staged tree is verified.
+                    range_store.clear();
                     break verified;
                 }
                 log::info!(
@@ -799,6 +809,7 @@ pub(crate) fn reconcile(
                 ClonePlanning::VerifySources,
                 cancellation,
             )?;
+            range_store.retain_ranges(&paths.cache_root, &prepared.ranges);
             purge_work_set(&paths.cache_root, &prepared.ranges)?;
             preflight(paths, &prepared.update, resources.space)?;
         };
@@ -895,6 +906,7 @@ pub(crate) fn reconcile(
     if result.is_err() {
         let committed = matches!(read_journal(&journal_path), Ok(value) if matches!(value.phase, Phase::Commit | Phase::Cleanup));
         if !committed {
+            range_store.spill_to_disk();
             let remove_active = matches!(read_journal(&journal_path), Ok(value) if matches!(value.phase, Phase::Promote | Phase::Validate));
             if rollback(&paths.managed_root, &staging, &backup, remove_active).is_ok() {
                 let _ = fs::remove_file(&journal_path);
@@ -1487,6 +1499,132 @@ enum DownloadMessage {
     Done(Result<(), LauncherError>),
 }
 
+fn memory_range_budget() -> u64 {
+    const MIN_BUDGET: u64 = 128 * 1024 * 1024;
+    const MAX_BUDGET: u64 = 1024 * 1024 * 1024;
+    const DEFAULT_BUDGET: u64 = 512 * 1024 * 1024;
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:")
+                    && let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                {
+                    return ((kb * 1024) / 6).clamp(MIN_BUDGET, MAX_BUDGET);
+                }
+            }
+        }
+    }
+    DEFAULT_BUDGET
+}
+
+struct RangeStore {
+    memory: Mutex<HashMap<PathBuf, Arc<[u8]>>>,
+    reserved: AtomicU64,
+    budget: u64,
+}
+
+impl RangeStore {
+    fn new() -> Self {
+        Self {
+            memory: Mutex::new(HashMap::new()),
+            reserved: AtomicU64::new(0),
+            budget: memory_range_budget(),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.memory.lock().unwrap().contains_key(path)
+    }
+
+    fn get(&self, path: &Path) -> Option<Arc<[u8]>> {
+        self.memory.lock().unwrap().get(path).cloned()
+    }
+
+    fn try_reserve(&self, bytes: u64) -> bool {
+        let mut current = self.reserved.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.budget {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: u64) {
+        self.reserved.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn insert(&self, path: PathBuf, data: Arc<[u8]>) {
+        let mut guard = self.memory.lock().unwrap();
+        if let Some(previous) = guard.insert(path, data) {
+            self.release(previous.len() as u64);
+        }
+    }
+
+    fn evict(&self, path: &Path) {
+        if let Some(removed) = self.memory.lock().unwrap().remove(path) {
+            self.release(removed.len() as u64);
+        }
+    }
+
+    fn retain_ranges(&self, cache: &Path, ranges: &[DownloadRange]) {
+        let keep = ranges
+            .iter()
+            .map(|range| range.path(cache))
+            .collect::<HashSet<_>>();
+        let mut guard = self.memory.lock().unwrap();
+        let mut released = 0u64;
+        guard.retain(|path, data| {
+            let keep_entry = keep.contains(path);
+            if !keep_entry {
+                released += data.len() as u64;
+            }
+            keep_entry
+        });
+        if released > 0 {
+            self.release(released);
+        }
+    }
+
+    fn clear(&self) {
+        let mut guard = self.memory.lock().unwrap();
+        guard.clear();
+        self.reserved.store(0, Ordering::Release);
+    }
+
+    fn spill_to_disk(&self) {
+        let entries = {
+            let mut guard = self.memory.lock().unwrap();
+            self.reserved.store(0, Ordering::Release);
+            std::mem::take(&mut *guard)
+        };
+        for (path, data) in entries {
+            if path.exists() {
+                continue;
+            }
+            let partial = path.with_extension("range.part");
+            if fs::write(&partial, &data).is_ok() {
+                let _ = fs::rename(&partial, &path);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn acquire_and_stage_reusables(
     paths: &LauncherPaths,
@@ -1495,6 +1633,7 @@ fn acquire_and_stage_reusables(
     initial_try_reflink: bool,
     ranges: &[DownloadRange],
     source: &dyn ContentSource,
+    range_store: &RangeStore,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(OperationProgress),
     download_workers: usize,
@@ -1503,11 +1642,14 @@ fn acquire_and_stage_reusables(
     fs::create_dir_all(cache).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     let total = ranges.iter().map(DownloadRange::len).sum::<u64>();
     let mut completed = ranges.iter().try_fold(0u64, |total, range| {
-        retained_range_bytes(cache, range).and_then(|retained| {
-            total
-                .checked_add(retained)
-                .ok_or(LauncherError::of(FailureCode::InsufficientSpace))
-        })
+        let retained = if range_store.contains(&range.path(cache)) {
+            range.len()
+        } else {
+            retained_range_bytes(cache, range)?
+        };
+        total
+            .checked_add(retained)
+            .ok_or(LauncherError::of(FailureCode::InsufficientSpace))
     })?;
     if total > 0 {
         progress(OperationProgress {
@@ -1563,7 +1705,9 @@ fn acquire_and_stage_reusables(
                         Err(_) => break Err(LauncherError::of(FailureCode::Filesystem)),
                     };
                     let Some(range) = range else { break Ok(()) };
-                    if let Err(error) = obtain_range(cache, &range, source, cancellation, &sender) {
+                    if let Err(error) =
+                        obtain_range(cache, &range, source, range_store, cancellation, &sender)
+                    {
                         failed.store(true, Ordering::Release);
                         break Err(error);
                     }
@@ -1657,6 +1801,7 @@ fn obtain_range(
     cache: &Path,
     range: &DownloadRange,
     source: &dyn ContentSource,
+    range_store: &RangeStore,
     cancellation: &CancellationToken,
     progress: &mpsc::Sender<DownloadMessage>,
 ) -> Result<(), LauncherError> {
@@ -1664,6 +1809,9 @@ fn obtain_range(
     let partial = path.with_extension("range.part");
     reject_symlink(&path)?;
     reject_symlink(&partial)?;
+    if range_store.contains(&path) {
+        return Ok(());
+    }
     if path.is_file() {
         if fs::metadata(&path)
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
@@ -1687,6 +1835,77 @@ fn obtain_range(
         retained = 0;
     }
     cancellation_point(cancellation)?;
+
+    // Fast path: keep bounded transient range artifacts in RAM to avoid writing and re-reading
+    // hundreds of MiB of work-set files on the happy path; spill partials to disk on cancel/error.
+    if range_store.try_reserve(range.len()) {
+        let outcome = (|| -> Result<(), LauncherError> {
+            let mut buf = Vec::with_capacity(range.len() as usize);
+            if retained > 0 {
+                let existing =
+                    fs::read(&partial).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+                if existing.len() as u64 != retained {
+                    return Err(LauncherError::of(FailureCode::Filesystem));
+                }
+                buf.extend_from_slice(&existing);
+            }
+            let request_start = range
+                .start
+                .checked_add(retained)
+                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+            let response = {
+                let mut sink = ProgressWriter {
+                    inner: &mut buf,
+                    progress: progress.clone(),
+                    pending: 0,
+                };
+                let res = source.read_bundle_range(
+                    range.bundle_id,
+                    request_start,
+                    range.end,
+                    &mut sink,
+                    cancellation,
+                    &mut |_| {},
+                );
+                let _ = sink.flush();
+                res
+            };
+            let persist_partial = |bytes: &[u8]| {
+                if bytes.len() as u64 > retained && (bytes.len() as u64) < range.len() {
+                    let _ = fs::write(&partial, bytes);
+                }
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    persist_partial(&buf);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = cancellation_point(cancellation) {
+                persist_partial(&buf);
+                return Err(error);
+            }
+            if response.start != request_start
+                || response.end != range.end
+                || response.total != range.bundle_size
+                || buf.len() as u64 != range.len()
+            {
+                persist_partial(&buf);
+                return Err(LauncherError::of(FailureCode::RetryableNetwork));
+            }
+            if retained > 0 {
+                let _ = fs::remove_file(&partial);
+            }
+            range_store.insert(path, Arc::from(buf));
+            Ok(())
+        })();
+        if outcome.is_err() {
+            range_store.release(range.len());
+        }
+        return outcome;
+    }
+
     if retained < range.len() {
         let request_start = range
             .start
@@ -1739,30 +1958,59 @@ fn obtain_range(
 struct RangeLocation {
     path: PathBuf,
     base_offset: u64,
+    bytes: Option<Arc<[u8]>>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn range_paths_by_chunk(
     manifest: &AuthenticatedManifest,
     ranges: &[DownloadRange],
     cache: &Path,
 ) -> Result<BTreeMap<u64, RangeLocation>, LauncherError> {
+    range_paths_by_chunk_with_store(manifest, ranges, cache, None)
+}
+
+fn range_paths_by_chunk_with_store(
+    manifest: &AuthenticatedManifest,
+    ranges: &[DownloadRange],
+    cache: &Path,
+    store: Option<&RangeStore>,
+) -> Result<BTreeMap<u64, RangeLocation>, LauncherError> {
+    let mut by_bundle: HashMap<u64, Vec<(u64, u64, PathBuf, Option<Arc<[u8]>>)>> = HashMap::new();
+    for range in ranges {
+        let path = range.path(cache);
+        let bytes = store.and_then(|s| s.get(&path));
+        by_bundle
+            .entry(range.bundle_id)
+            .or_default()
+            .push((range.start, range.end, path, bytes));
+    }
+    for entries in by_bundle.values_mut() {
+        entries.sort_unstable_by_key(|entry| entry.0);
+    }
     let mut result = BTreeMap::new();
     for (id, chunk) in &manifest.chunks {
+        let Some(entries) = by_bundle.get(&chunk.bundle_id) else {
+            continue;
+        };
         let end = chunk
             .offset
             .checked_add(u64::from(chunk.compressed_size))
             .and_then(|end| end.checked_sub(1))
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        if let Some(range) = ranges.iter().find(|range| {
-            range.bundle_id == chunk.bundle_id && range.start <= chunk.offset && range.end >= end
-        }) {
-            result.insert(
-                *id,
-                RangeLocation {
-                    path: range.path(cache),
-                    base_offset: range.start,
-                },
-            );
+        let idx = entries.partition_point(|entry| entry.0 <= chunk.offset);
+        if idx > 0 {
+            let (start, range_end, path, bytes) = &entries[idx - 1];
+            if *start <= chunk.offset && *range_end >= end {
+                result.insert(
+                    *id,
+                    RangeLocation {
+                        path: path.clone(),
+                        base_offset: *start,
+                        bytes: bytes.clone(),
+                    },
+                );
+            }
         }
     }
     Ok(result)
@@ -2015,6 +2263,7 @@ fn materialize_worker_count() -> usize {
 fn materialize_files<'a>(
     required: &[&'a ManagedFile],
     sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
     staging: &Path,
     cancellation: &CancellationToken,
     watermark: &mut u64,
@@ -2075,6 +2324,7 @@ fn materialize_files<'a>(
         match materialize_giant_file_parallel(
             file,
             sources,
+            range_store,
             staging,
             workers,
             cancellation,
@@ -2098,11 +2348,19 @@ fn materialize_files<'a>(
         for file in normal_files {
             cancellation_point(cancellation)?;
             let mut last = 0u64;
-            let outcome = materialize(file, sources, &mut ctx, staging, cancellation, &mut |b| {
-                let delta = b.saturating_sub(last);
-                last = b;
-                emit_bytes(delta);
-            })?;
+            let outcome = materialize_with_store(
+                file,
+                sources,
+                range_store,
+                &mut ctx,
+                staging,
+                cancellation,
+                &mut |b| {
+                    let delta = b.saturating_sub(last);
+                    last = b;
+                    emit_bytes(delta);
+                },
+            )?;
             let remaining = file.size().saturating_sub(last);
             if remaining > 0 {
                 emit_bytes(remaining);
@@ -2143,9 +2401,10 @@ fn materialize_files<'a>(
                         };
                         let mut last = 0u64;
                         let mut pending = 0u64;
-                        let materialized = materialize(
+                        let materialized = materialize_with_store(
                             file,
                             sources,
+                            range_store,
                             &mut ctx,
                             staging,
                             cancellation,
@@ -2215,6 +2474,7 @@ fn materialize_files<'a>(
 fn materialize_giant_file_parallel(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
     staging: &Path,
     workers: usize,
     cancellation: &CancellationToken,
@@ -2297,6 +2557,7 @@ fn materialize_giant_file_parallel(
                                 if !materialize_chunk_to_sink(
                                     expected,
                                     sources,
+                                    range_store,
                                     &mut ctx,
                                     &mut buf,
                                     cancellation,
@@ -2393,9 +2654,22 @@ fn materialize_giant_file_parallel(
     result
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn materialize(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
+    ctx: &mut MaterializeContext,
+    staging: &Path,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<Materialized, LauncherError> {
+    materialize_with_store(file, sources, None, ctx, staging, cancellation, progress)
+}
+
+fn materialize_with_store(
+    file: &ManagedFile,
+    sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
     ctx: &mut MaterializeContext,
     staging: &Path,
     cancellation: &CancellationToken,
@@ -2449,6 +2723,7 @@ fn materialize(
         let Some(retained) = write_materialized_chunks(
             file,
             sources,
+            range_store,
             ctx,
             &mut output,
             draft,
@@ -2488,6 +2763,7 @@ fn materialize(
 fn materialize_chunk_to_sink<W: Write>(
     expected: &Chunk,
     sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
     ctx: &mut MaterializeContext,
     sink: &mut W,
     cancellation: &CancellationToken,
@@ -2518,14 +2794,26 @@ fn materialize_chunk_to_sink<W: Write>(
         None if sources.exempt.deferred.contains(&expected.id) => return Ok(false),
         None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
     };
-    if let Err(error) = ctx.decoder.decode_chunk_to_at(
-        &range.path,
-        range.base_offset,
-        chunk,
-        sink,
-        cancellation,
-        progress,
-    ) {
+    let decode_res = if let Some(bytes) = &range.bytes {
+        ctx.decoder.decode_chunk_from_slice(
+            bytes,
+            range.base_offset,
+            chunk,
+            sink,
+            cancellation,
+            progress,
+        )
+    } else {
+        ctx.decoder.decode_chunk_to_at(
+            &range.path,
+            range.base_offset,
+            chunk,
+            sink,
+            cancellation,
+            progress,
+        )
+    };
+    if let Err(error) = decode_res {
         log::debug!(
             "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
             chunk.bundle_id,
@@ -2534,6 +2822,9 @@ fn materialize_chunk_to_sink<W: Write>(
             error.code()
         );
         if matches!(error.classification(), FailureCode::UntrustedRelease) {
+            if let Some(store) = range_store {
+                store.evict(&range.path);
+            }
             ctx.decoder.evict(&range.path);
             match fs::remove_file(&range.path) {
                 Ok(()) => {}
@@ -2546,9 +2837,11 @@ fn materialize_chunk_to_sink<W: Write>(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_materialized_chunks(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
+    range_store: Option<&RangeStore>,
     ctx: &mut MaterializeContext,
     output: &mut BufWriter<File>,
     mut draft: Option<ClonedDraft<'_>>,
@@ -2575,6 +2868,7 @@ fn write_materialized_chunks(
         if !materialize_chunk_to_sink(
             expected,
             sources,
+            range_store,
             ctx,
             output,
             cancellation,
@@ -3757,6 +4051,7 @@ mod tests {
         let retained = write_materialized_chunks(
             &expected,
             &sources,
+            None,
             &mut ctx,
             &mut output,
             Some(draft),
@@ -3808,6 +4103,7 @@ mod tests {
             write_materialized_chunks(
                 &target.files[1],
                 &sources,
+                None,
                 &mut ctx,
                 &mut output,
                 Some(draft),

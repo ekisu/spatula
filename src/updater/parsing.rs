@@ -969,9 +969,43 @@ impl ChunkDecoder {
             return Err(error);
         }
 
-        let decode_result = self.decode_buffer(&compressed, chunk, expected_out, sink, cancellation, progress);
+        let decode_result =
+            self.decode_buffer(&compressed, chunk, expected_out, sink, cancellation, progress);
         self.compressed = compressed;
         decode_result
+    }
+
+    pub(crate) fn decode_chunk_from_slice<W: Write>(
+        &mut self,
+        range_bytes: &[u8],
+        base_offset: u64,
+        chunk: &RmanChunk,
+        sink: &mut W,
+        cancellation: &CancellationToken,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<(), LauncherError> {
+        let relative = chunk
+            .offset
+            .checked_sub(base_offset)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let required = relative
+            .checked_add(u64::from(chunk.compressed_size))
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let start = usize::try_from(relative)
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        let end = usize::try_from(required)
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        let compressed = range_bytes
+            .get(start..end)
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        self.decode_buffer(
+            compressed,
+            chunk,
+            chunk.uncompressed_size as usize,
+            sink,
+            cancellation,
+            progress,
+        )
     }
 
     fn decode_buffer<W: Write>(
