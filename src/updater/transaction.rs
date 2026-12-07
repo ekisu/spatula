@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -746,42 +746,25 @@ pub(crate) fn reconcile(
                 clone_sources: &prepared.clone_sources,
                 exempt: &prepared.exempt,
             };
-            let mut completed = 0;
-            let total = required.iter().map(|file| file.size()).sum();
             let materialization_started = Instant::now();
-            let mut ctx = MaterializeContext::new()?;
-            let mut retry = false;
             let mut unchecked_clones = BTreeMap::new();
-            for file in required {
-                cancellation_point(cancellation)?;
-                let outcome =
-                    materialize(file, &sources, &mut ctx, &staging, cancellation, &mut |bytes| {
-                        let next = completed + bytes;
-                        if next > materialize_watermark {
-                            materialize_watermark = next;
-                            progress(OperationProgress {
-                                stage: ProgressStage::Materialize,
-                                completed: next,
-                                total: Some(total),
-                            });
-                        }
-                    })?;
-                match outcome {
-                    Materialized::Ready => {}
-                    Materialized::UncheckedClone => {
-                        unchecked_clones.insert(
-                            file.path.as_str(),
-                            prepared.clone_sources[&file.path].retained.as_slice(),
-                        );
+            let retry = match materialize_files(
+                &required,
+                &sources,
+                &staging,
+                cancellation,
+                &mut materialize_watermark,
+                progress,
+            )? {
+                MaterializePass::Ready(clones) => {
+                    for path in clones {
+                        unchecked_clones
+                            .insert(path, prepared.clone_sources[path].retained.as_slice());
                     }
-                    Materialized::NeedsVerifiedSources => {
-                        retry = true;
-                        break;
-                    }
+                    false
                 }
-                completed += file.size();
-            }
-            drop(ctx);
+                MaterializePass::NeedsVerifiedSources => true,
+            };
             timings.materialize += materialization_started.elapsed();
             if !retry {
                 let verification_started = Instant::now();
@@ -1919,11 +1902,423 @@ impl MaterializeContext {
     }
 }
 
+const MAX_MATERIALIZE_WORKERS: usize = 4;
+const GIANT_MATERIALIZE_BYTES: u64 = 16 * 1024 * 1024;
+const GIANT_MATERIALIZE_CHUNKS: usize = 128;
+const MATERIALIZE_BATCH_TARGET_BYTES: u64 = 4 * 1024 * 1024;
+const PROGRESS_COALESCE_BYTES: u64 = 64 * 1024;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Materialized {
     Ready,
     UncheckedClone,
     NeedsVerifiedSources,
+}
+
+enum MaterializePass<'a> {
+    Ready(Vec<&'a str>),
+    NeedsVerifiedSources,
+}
+
+enum MaterializeMsg<'a> {
+    Bytes(u64),
+    UncheckedClone(&'a str),
+    NeedsRetry,
+    Done(Result<(), LauncherError>),
+}
+
+enum GiantBatchMsg {
+    Batch(usize, Vec<u8>),
+    NeedsRetry,
+    Done(Result<(), LauncherError>),
+}
+
+fn materialize_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .clamp(1, MAX_MATERIALIZE_WORKERS)
+}
+
+fn materialize_files<'a>(
+    required: &[&'a ManagedFile],
+    sources: &MaterializationSources<'_>,
+    staging: &Path,
+    cancellation: &CancellationToken,
+    watermark: &mut u64,
+    progress: &mut dyn FnMut(OperationProgress),
+) -> Result<MaterializePass<'a>, LauncherError> {
+    if required.is_empty() {
+        return Ok(MaterializePass::Ready(Vec::new()));
+    }
+    let total: u64 = required.iter().map(|file| file.size()).sum();
+    let mut completed = 0u64;
+    let mut emit_bytes = |delta: u64| {
+        completed = completed.saturating_add(delta).min(total);
+        if completed > *watermark {
+            *watermark = completed;
+            progress(OperationProgress {
+                stage: ProgressStage::Materialize,
+                completed,
+                total: Some(total),
+            });
+        }
+    };
+
+    // Pre-create unique parent directories once on the main thread before spawning workers.
+    let mut parents = HashSet::new();
+    for file in required {
+        cancellation_point(cancellation)?;
+        if let Some(parent) = staging.join(&file.path).parent()
+            && parents.insert(parent.to_path_buf())
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                log::debug!(
+                    "materialize create_dir_all failed: path={} os_error={error}",
+                    parent.display()
+                );
+                LauncherError::of(FailureCode::Filesystem)
+            })?;
+        }
+    }
+
+    let workers = materialize_worker_count();
+    let mut giant_files = Vec::new();
+    let mut normal_files = Vec::new();
+    for &file in required {
+        if workers > 1
+            && file.size() >= GIANT_MATERIALIZE_BYTES
+            && file.chunks.len() >= GIANT_MATERIALIZE_CHUNKS
+            && !sources.clone_sources.contains_key(&file.path)
+        {
+            giant_files.push(file);
+        } else {
+            normal_files.push(file);
+        }
+    }
+
+    // Phase 1: giant files decoded in parallel chunk batches and written sequentially.
+    for file in giant_files {
+        cancellation_point(cancellation)?;
+        match materialize_giant_file_parallel(
+            file,
+            sources,
+            staging,
+            workers,
+            cancellation,
+            &mut emit_bytes,
+        )? {
+            Materialized::Ready => {}
+            Materialized::NeedsVerifiedSources => return Ok(MaterializePass::NeedsVerifiedSources),
+            Materialized::UncheckedClone => unreachable!("giant parallel path excludes clones"),
+        }
+    }
+
+    if normal_files.is_empty() {
+        return Ok(MaterializePass::Ready(Vec::new()));
+    }
+
+    // Phase 2: remaining files in LPT order (largest first) across bounded workers.
+    normal_files.sort_unstable_by_key(|file| std::cmp::Reverse(file.size()));
+    let mut unchecked_clones = Vec::new();
+    if workers == 1 || normal_files.len() == 1 {
+        let mut ctx = MaterializeContext::new()?;
+        for file in normal_files {
+            cancellation_point(cancellation)?;
+            let mut last = 0u64;
+            let outcome = materialize(file, sources, &mut ctx, staging, cancellation, &mut |b| {
+                let delta = b.saturating_sub(last);
+                last = b;
+                emit_bytes(delta);
+            })?;
+            let remaining = file.size().saturating_sub(last);
+            if remaining > 0 {
+                emit_bytes(remaining);
+            }
+            match outcome {
+                Materialized::Ready => {}
+                Materialized::UncheckedClone => unchecked_clones.push(file.path.as_str()),
+                Materialized::NeedsVerifiedSources => {
+                    return Ok(MaterializePass::NeedsVerifiedSources);
+                }
+            }
+        }
+        return Ok(MaterializePass::Ready(unchecked_clones));
+    }
+
+    let worker_count = workers.min(normal_files.len());
+    let next_index = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = mpsc::channel::<MaterializeMsg<'a>>();
+    let mut retry = false;
+    let first_error: Result<(), LauncherError> = thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let tx = tx.clone();
+            let normal_files = &normal_files;
+            let next_index = &next_index;
+            let stop = &stop;
+            scope.spawn(move || {
+                let outcome = (|| -> Result<(), LauncherError> {
+                    let mut ctx = MaterializeContext::new()?;
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        cancellation_point(cancellation)?;
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        let Some(&file) = normal_files.get(idx) else {
+                            return Ok(());
+                        };
+                        let mut last = 0u64;
+                        let mut pending = 0u64;
+                        let materialized = materialize(
+                            file,
+                            sources,
+                            &mut ctx,
+                            staging,
+                            cancellation,
+                            &mut |bytes| {
+                                let delta = bytes.saturating_sub(last);
+                                last = bytes;
+                                pending += delta;
+                                if pending >= PROGRESS_COALESCE_BYTES {
+                                    let _ = tx.send(MaterializeMsg::Bytes(pending));
+                                    pending = 0;
+                                }
+                            },
+                        )?;
+                        let tail = file.size().saturating_sub(last);
+                        pending += tail;
+                        if pending > 0 {
+                            let _ = tx.send(MaterializeMsg::Bytes(pending));
+                        }
+                        match materialized {
+                            Materialized::Ready => {}
+                            Materialized::UncheckedClone => {
+                                let _ = tx.send(MaterializeMsg::UncheckedClone(file.path.as_str()));
+                            }
+                            Materialized::NeedsVerifiedSources => {
+                                stop.store(true, Ordering::Release);
+                                let _ = tx.send(MaterializeMsg::NeedsRetry);
+                                return Ok(());
+                            }
+                        }
+                    }
+                })();
+                if outcome.is_err() {
+                    stop.store(true, Ordering::Release);
+                }
+                let _ = tx.send(MaterializeMsg::Done(outcome));
+            });
+        }
+        drop(tx);
+        let mut done = 0usize;
+        let mut err: Option<LauncherError> = None;
+        while done < worker_count {
+            match rx.recv() {
+                Ok(MaterializeMsg::Bytes(delta)) => emit_bytes(delta),
+                Ok(MaterializeMsg::UncheckedClone(path)) => unchecked_clones.push(path),
+                Ok(MaterializeMsg::NeedsRetry) => retry = true,
+                Ok(MaterializeMsg::Done(res)) => {
+                    done += 1;
+                    if let Err(failure) = res
+                        && err.is_none()
+                    {
+                        err = Some(failure);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        err.map_or(Ok(()), Err)
+    });
+    first_error?;
+    if retry {
+        Ok(MaterializePass::NeedsVerifiedSources)
+    } else {
+        Ok(MaterializePass::Ready(unchecked_clones))
+    }
+}
+
+fn materialize_giant_file_parallel(
+    file: &ManagedFile,
+    sources: &MaterializationSources<'_>,
+    staging: &Path,
+    workers: usize,
+    cancellation: &CancellationToken,
+    emit_bytes: &mut dyn FnMut(u64),
+) -> Result<Materialized, LauncherError> {
+    let destination = staging.join(&file.path);
+    let temporary = materialize_temporary(&destination);
+    let mut owns_temporary = false;
+    let result = (|| -> Result<Materialized, LauncherError> {
+        let raw_output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(staging_io)?;
+        owns_temporary = true;
+        let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, raw_output);
+
+        // Partition chunks into contiguous ~4 MiB batches for parallel decode.
+        let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut start = 0usize;
+        while start < file.chunks.len() {
+            let mut bytes = 0u64;
+            let mut end = start;
+            while end < file.chunks.len() && (end == start || bytes < MATERIALIZE_BATCH_TARGET_BYTES)
+            {
+                bytes += file.chunks[end].size;
+                end += 1;
+            }
+            batches.push(start..end);
+            start = end;
+        }
+        let worker_count = workers.min(batches.len());
+        let pool_size = worker_count * 2;
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(pool_size);
+        for _ in 0..pool_size {
+            let _ = free_tx.send(Vec::with_capacity(
+                MATERIALIZE_BATCH_TARGET_BYTES as usize + 1024 * 1024,
+            ));
+        }
+        let free_rx = Mutex::new(free_rx);
+        let (done_tx, done_rx) = mpsc::channel::<GiantBatchMsg>();
+        let next_batch = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+
+        let mut retry = false;
+        let outcome: Result<(), LauncherError> = thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let done_tx = done_tx.clone();
+                let free_rx = &free_rx;
+                let batches = &batches;
+                let next_batch = &next_batch;
+                let stop = &stop;
+                scope.spawn(move || {
+                    let res = (|| -> Result<(), LauncherError> {
+                        let mut ctx = MaterializeContext::new()?;
+                        loop {
+                            if stop.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            cancellation_point(cancellation)?;
+                            // Acquire a recycled buffer BEFORE claiming a batch index so the
+                            // worker owning `expected_batch` can never block on buffer recycling.
+                            let mut buf = match free_rx.lock().unwrap().recv() {
+                                Ok(buf) => buf,
+                                Err(_) => return Ok(()),
+                            };
+                            if stop.load(Ordering::Acquire) {
+                                return Ok(());
+                            }
+                            let batch_idx = next_batch.fetch_add(1, Ordering::Relaxed);
+                            let Some(range) = batches.get(batch_idx) else {
+                                return Ok(());
+                            };
+                            buf.clear();
+                            for expected in &file.chunks[range.clone()] {
+                                if stop.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                cancellation_point(cancellation)?;
+                                if !materialize_chunk_to_sink(
+                                    expected,
+                                    sources,
+                                    &mut ctx,
+                                    &mut buf,
+                                    cancellation,
+                                    &mut |_| {},
+                                )? {
+                                    stop.store(true, Ordering::Release);
+                                    let _ = done_tx.send(GiantBatchMsg::NeedsRetry);
+                                    return Ok(());
+                                }
+                            }
+                            if done_tx.send(GiantBatchMsg::Batch(batch_idx, buf)).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    })();
+                    if res.is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    let _ = done_tx.send(GiantBatchMsg::Done(res));
+                });
+            }
+            drop(done_tx);
+
+            let mut free_tx = Some(free_tx);
+            let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+            let mut expected_batch = 0usize;
+            let mut done_workers = 0usize;
+            let mut err: Option<LauncherError> = None;
+
+            while done_workers < worker_count {
+                match done_rx.recv() {
+                    Ok(GiantBatchMsg::Batch(idx, buf)) => {
+                        if err.is_some() || retry {
+                            continue;
+                        }
+                        pending.insert(idx, buf);
+                        while let Some(buf) = pending.remove(&expected_batch) {
+                            if let Err(cancel_err) = cancellation_point(cancellation) {
+                                err = Some(cancel_err);
+                                stop.store(true, Ordering::Release);
+                                free_tx.take();
+                                pending.clear();
+                                break;
+                            }
+                            if let Err(write_err) = output.write_all(&buf).map_err(staging_io) {
+                                err = Some(write_err);
+                                stop.store(true, Ordering::Release);
+                                free_tx.take();
+                                pending.clear();
+                                break;
+                            }
+                            emit_bytes(buf.len() as u64);
+                            expected_batch += 1;
+                            if let Some(tx) = &free_tx {
+                                let _ = tx.send(buf);
+                            }
+                        }
+                    }
+                    Ok(GiantBatchMsg::NeedsRetry) => {
+                        retry = true;
+                        stop.store(true, Ordering::Release);
+                        free_tx.take();
+                        pending.clear();
+                    }
+                    Ok(GiantBatchMsg::Done(res)) => {
+                        done_workers += 1;
+                        if let Err(failure) = res
+                            && err.is_none()
+                        {
+                            err = Some(failure);
+                            stop.store(true, Ordering::Release);
+                            free_tx.take();
+                            pending.clear();
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(free_tx);
+            err.map_or(Ok(()), Err)
+        });
+        outcome?;
+        if retry {
+            return Ok(Materialized::NeedsVerifiedSources);
+        }
+        output.flush().map_err(staging_io)?;
+        drop(output);
+        fs::rename(&temporary, &destination).map_err(staging_io)?;
+        Ok(Materialized::Ready)
+    })();
+    if !matches!(&result, Ok(Materialized::Ready)) && owns_temporary {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn materialize(
@@ -2018,6 +2413,67 @@ fn materialize(
     result
 }
 
+fn materialize_chunk_to_sink<W: Write>(
+    expected: &Chunk,
+    sources: &MaterializationSources<'_>,
+    ctx: &mut MaterializeContext,
+    sink: &mut W,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> Result<bool, LauncherError> {
+    if sources.exempt.zeros.contains(expected) {
+        let mut written = 0;
+        while written < expected.size {
+            cancellation_point(cancellation)?;
+            let n = (expected.size - written).min(ZERO_BLOCK.len() as u64) as usize;
+            sink.write_all(&ZERO_BLOCK[..n]).map_err(staging_io)?;
+            written += n as u64;
+            progress(written);
+        }
+        return Ok(true);
+    }
+    if let Some(local) = sources.local_chunks.get(&expected.id) {
+        let input = ctx.open_local(&local.path)?;
+        return copy_local_chunk(local, expected.id, input, sink, cancellation, progress);
+    }
+    let chunk = sources
+        .manifest
+        .chunks
+        .get(&expected.id)
+        .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+    let range = match sources.ranges.get(&expected.id) {
+        Some(range) => range,
+        None if sources.exempt.deferred.contains(&expected.id) => return Ok(false),
+        None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
+    };
+    if let Err(error) = ctx.decoder.decode_chunk_to_at(
+        &range.path,
+        range.base_offset,
+        chunk,
+        sink,
+        cancellation,
+        progress,
+    ) {
+        log::debug!(
+            "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
+            chunk.bundle_id,
+            chunk.id,
+            range.base_offset,
+            error.code()
+        );
+        if matches!(error.classification(), FailureCode::UntrustedRelease) {
+            ctx.decoder.evict(&range.path);
+            match fs::remove_file(&range.path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(staging_io(err)),
+            }
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
 fn write_materialized_chunks(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
@@ -2044,59 +2500,15 @@ fn write_materialized_chunks(
             output.flush().map_err(staging_io)?;
             output.seek(SeekFrom::Start(done)).map_err(staging_io)?;
         }
-        if sources.exempt.zeros.contains(expected) {
-            let mut written = 0;
-            while written < expected.size {
-                cancellation_point(cancellation)?;
-                let n = (expected.size - written).min(ZERO_BLOCK.len() as u64) as usize;
-                output.write_all(&ZERO_BLOCK[..n]).map_err(staging_io)?;
-                written += n as u64;
-                progress(done + written);
-            }
-        } else if let Some(local) = sources.local_chunks.get(&expected.id) {
-            let input = ctx.open_local(&local.path)?;
-            if !copy_local_chunk(
-                local,
-                expected.id,
-                input,
-                output,
-                cancellation,
-                &mut |bytes| progress(done + bytes),
-            )? {
-                return Ok(None);
-            }
-        } else {
-            let chunk = sources
-                .manifest
-                .chunks
-                .get(&expected.id)
-                .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-            let range = match sources.ranges.get(&expected.id) {
-                Some(range) => range,
-                None if sources.exempt.deferred.contains(&expected.id) => return Ok(None),
-                None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
-            };
-            if let Err(error) = ctx.decoder.decode_chunk_to_at(
-                &range.path,
-                range.base_offset,
-                chunk,
-                output,
-                cancellation,
-                &mut |bytes| progress(done + bytes),
-            ) {
-                log::debug!(
-                    "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
-                    chunk.bundle_id,
-                    chunk.id,
-                    range.base_offset,
-                    error.code()
-                );
-                if matches!(error.classification(), FailureCode::UntrustedRelease) {
-                    ctx.decoder.evict(&range.path);
-                    fs::remove_file(&range.path).map_err(staging_io)?;
-                }
-                return Err(error);
-            }
+        if !materialize_chunk_to_sink(
+            expected,
+            sources,
+            ctx,
+            output,
+            cancellation,
+            &mut |bytes| progress(done + bytes),
+        )? {
+            return Ok(None);
         }
         done += expected.size;
         output_offset = done;
