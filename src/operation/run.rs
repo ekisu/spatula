@@ -348,6 +348,10 @@ impl OperationService {
         self.busy.load(Ordering::Acquire)
     }
 
+    pub(crate) fn seed_completed_snapshot(&self, snapshot: OperationSnapshot) {
+        publish(snapshot, &self.current, &self.subscribers);
+    }
+
     pub fn subscribe(&self) -> mpsc::Receiver<OperationSnapshot> {
         let (sender, receiver) = mpsc::channel();
         let current = self
