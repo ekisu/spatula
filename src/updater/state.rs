@@ -103,10 +103,17 @@ impl InstallState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn write(&self, root: &Path) -> Result<(), LauncherError> {
         let bytes =
             serde_json::to_vec(self).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         super::transaction::durable_replace(&root.join(STATE_FILE), &bytes)
+    }
+
+    pub(crate) fn write_staged(&self, root: &Path) -> Result<(), LauncherError> {
+        let bytes =
+            serde_json::to_vec(self).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        super::transaction::stage_replace(&root.join(STATE_FILE), &bytes)
     }
 
     pub(crate) fn generation(&self) -> &str {

@@ -50,6 +50,9 @@ impl VerificationCache {
                 .caused_by(source)
                 .note(format!("opening verification cache {}", path.display()))
         })?;
+        // Disposable non-authoritative cache: WAL + NORMAL avoids fsync barriers on
+        // every commit while staying crash-safe (and corruption falls back to hashing).
+        let _ = connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
         let version = connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .map_err(|source| {

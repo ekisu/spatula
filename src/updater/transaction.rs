@@ -821,7 +821,7 @@ pub(crate) fn reconcile(
             purge_work_set(&paths.cache_root, &prepared.ranges)?;
             preflight(paths, &prepared.update, resources.space)?;
         };
-        InstallState::for_target(target, generation.clone()).write(&staging)?;
+        InstallState::for_target(target, generation.clone()).write_staged(&staging)?;
         InstallState::load(&staging)?;
         let flushed = Instant::now();
         sync_tree(&staging)?;
@@ -873,8 +873,7 @@ pub(crate) fn reconcile(
             },
         )?;
         timings.deep_verify = active_validation_started.elapsed();
-        journal.phase = Phase::Commit;
-        write_journal(&journal_path, &journal)?;
+        // Active validation succeeded: mark committed/cleanup in one durable journal transition.
         journal.phase = Phase::Cleanup;
         write_journal(&journal_path, &journal)?;
         let cleanup_started = Instant::now();
@@ -3566,6 +3565,29 @@ fn validate_journal_paths(root: &Path, journal: &Journal) -> Result<(), Launcher
         return Err(LauncherError::of(FailureCode::UnresolvedTransaction));
     }
     Ok(())
+}
+
+pub(crate) fn stage_replace(path: &Path, bytes: &[u8]) -> Result<(), LauncherError> {
+    let parent = path
+        .parent()
+        .ok_or(LauncherError::of(FailureCode::UnsafePath))?;
+    fs::create_dir_all(parent).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+    let temporary = path.with_extension(format!("{}.tmp", generation()?));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        file.write_all(bytes)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        drop(file);
+        replace_file(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 pub(crate) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), LauncherError> {
