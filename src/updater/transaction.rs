@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
@@ -19,7 +19,7 @@ use super::health;
 use super::model::{
     Chunk, EXCLUDED_PATHS, InstallationHealth, ManagedFile, TrustedTarget, UpdatePlan,
 };
-use super::parsing::{AuthenticatedManifest, PinnedRmanKey, decode_chunk_to_at, parse_rman};
+use super::parsing::{AuthenticatedManifest, ChunkDecoder, PinnedRmanKey, parse_rman};
 use super::state::{InstallState, StateFileRef};
 
 const MIN_PROMOTION_OVERHEAD: u64 = 64 * 1024 * 1024;
@@ -725,21 +725,23 @@ pub(crate) fn reconcile(
             let mut completed = 0;
             let total = required.iter().map(|file| file.size()).sum();
             let materialization_started = Instant::now();
+            let mut ctx = MaterializeContext::new()?;
             let mut retry = false;
             let mut unchecked_clones = BTreeMap::new();
             for file in required {
                 cancellation_point(cancellation)?;
-                let outcome = materialize(file, &sources, &staging, cancellation, &mut |bytes| {
-                    let next = completed + bytes;
-                    if next > materialize_watermark {
-                        materialize_watermark = next;
-                        progress(OperationProgress {
-                            stage: ProgressStage::Materialize,
-                            completed: next,
-                            total: Some(total),
-                        });
-                    }
-                })?;
+                let outcome =
+                    materialize(file, &sources, &mut ctx, &staging, cancellation, &mut |bytes| {
+                        let next = completed + bytes;
+                        if next > materialize_watermark {
+                            materialize_watermark = next;
+                            progress(OperationProgress {
+                                stage: ProgressStage::Materialize,
+                                completed: next,
+                                total: Some(total),
+                            });
+                        }
+                    })?;
                 match outcome {
                     Materialized::Ready => {}
                     Materialized::UncheckedClone => {
@@ -755,6 +757,7 @@ pub(crate) fn reconcile(
                 }
                 completed += file.size();
             }
+            drop(ctx);
             timings.materialize += materialization_started.elapsed();
             if !retry {
                 let verification_started = Instant::now();
@@ -1680,6 +1683,88 @@ impl ClonedDraft<'_> {
     }
 }
 
+const MAX_OPEN_LOCAL_FILES: usize = 32;
+const MATERIALIZE_WRITE_BUFFER: usize = 256 * 1024;
+
+struct LocalInput {
+    reader: BufReader<File>,
+    len: u64,
+    pos: u64,
+    last_used: u64,
+}
+
+impl LocalInput {
+    fn seek_to(&mut self, offset: u64) -> io::Result<()> {
+        if self.pos == offset {
+            return Ok(());
+        }
+        if offset > self.pos {
+            let skip = offset - self.pos;
+            let buffered = self.reader.buffer().len() as u64;
+            if skip <= buffered {
+                self.reader.consume(skip as usize);
+                self.pos = offset;
+                return Ok(());
+            }
+        }
+        self.reader.seek(SeekFrom::Start(offset))?;
+        self.pos = offset;
+        Ok(())
+    }
+}
+
+struct MaterializeContext {
+    decoder: ChunkDecoder,
+    local_inputs: HashMap<PathBuf, LocalInput>,
+    clock: u64,
+}
+
+impl MaterializeContext {
+    fn new() -> Result<Self, LauncherError> {
+        Ok(Self {
+            decoder: ChunkDecoder::new()?,
+            local_inputs: HashMap::new(),
+            clock: 0,
+        })
+    }
+
+    fn open_local(&mut self, path: &Path) -> Result<&mut LocalInput, LauncherError> {
+        self.clock += 1;
+        let tick = self.clock;
+        if self.local_inputs.contains_key(path) {
+            let entry = self.local_inputs.get_mut(path).unwrap();
+            entry.last_used = tick;
+            return Ok(entry);
+        }
+        if self.local_inputs.len() >= MAX_OPEN_LOCAL_FILES
+            && let Some(oldest) = self
+                .local_inputs
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+        {
+            self.local_inputs.remove(&oldest);
+        }
+        let file = open_local_file(path)?
+            .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
+        let len = file
+            .metadata()
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
+            .len();
+        let key = path.to_path_buf();
+        self.local_inputs.insert(
+            key.clone(),
+            LocalInput {
+                reader: BufReader::with_capacity(health::SEQUENTIAL_BUFFER, file),
+                len,
+                pos: 0,
+                last_used: tick,
+            },
+        );
+        Ok(self.local_inputs.get_mut(&key).unwrap())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Materialized {
     Ready,
@@ -1690,6 +1775,7 @@ enum Materialized {
 fn materialize(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
+    ctx: &mut MaterializeContext,
     staging: &Path,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
@@ -1709,7 +1795,7 @@ fn materialize(
     let result = (|| {
         let defer_readback = !sources.exempt.deferred.is_empty();
         let mut draft = None;
-        let mut output = if let Some(source) = sources.clone_sources.get(&file.path)
+        let raw_output = if let Some(source) = sources.clone_sources.get(&file.path)
             && let Some(output) = try_clone_staging_file(&source.path, &temporary)?
         {
             owns_temporary = true;
@@ -1738,11 +1824,20 @@ fn materialize(
             owns_temporary = true;
             output
         };
-        let Some(retained) =
-            write_materialized_chunks(file, sources, &mut output, draft, cancellation, progress)?
+        let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, raw_output);
+        let Some(retained) = write_materialized_chunks(
+            file,
+            sources,
+            ctx,
+            &mut output,
+            draft,
+            cancellation,
+            progress,
+        )?
         else {
             return Ok(Materialized::NeedsVerifiedSources);
         };
+        output.flush().map_err(staging_io)?;
         let unchecked = defer_readback && retained > 0;
         if retained > 0 {
             let status = if unchecked { "unchecked" } else { "verified" };
@@ -1772,12 +1867,12 @@ fn materialize(
 fn write_materialized_chunks(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,
-    output: &mut File,
+    ctx: &mut MaterializeContext,
+    output: &mut BufWriter<File>,
     mut draft: Option<ClonedDraft<'_>>,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
 ) -> Result<Option<u64>, LauncherError> {
-    let mut local_inputs = BTreeMap::new();
     let mut done = 0u64;
     let mut output_offset = 0u64;
     let mut retained_bytes = 0u64;
@@ -1792,6 +1887,7 @@ fn write_materialized_chunks(
             continue;
         }
         if output_offset != done {
+            output.flush().map_err(staging_io)?;
             output.seek(SeekFrom::Start(done)).map_err(staging_io)?;
         }
         if sources.exempt.zeros.contains(expected) {
@@ -1804,17 +1900,11 @@ fn write_materialized_chunks(
                 progress(done + written);
             }
         } else if let Some(local) = sources.local_chunks.get(&expected.id) {
-            if !local_inputs.contains_key(&local.path) {
-                let input = open_local_file(&local.path)?
-                    .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-                local_inputs.insert(local.path.clone(), input);
-            }
+            let input = ctx.open_local(&local.path)?;
             copy_local_chunk(
                 local,
                 expected.id,
-                local_inputs
-                    .get_mut(&local.path)
-                    .ok_or(LauncherError::of(FailureCode::Filesystem))?,
+                input,
                 output,
                 cancellation,
                 &mut |bytes| progress(done + bytes),
@@ -1830,7 +1920,7 @@ fn write_materialized_chunks(
                 None if sources.exempt.deferred.contains(&expected.id) => return Ok(None),
                 None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
             };
-            if let Err(error) = decode_chunk_to_at(
+            if let Err(error) = ctx.decoder.decode_chunk_to_at(
                 &range.path,
                 range.base_offset,
                 chunk,
@@ -1846,6 +1936,7 @@ fn write_materialized_chunks(
                     error.code()
                 );
                 if matches!(error.classification(), FailureCode::UntrustedRelease) {
+                    ctx.decoder.evict(&range.path);
                     fs::remove_file(&range.path).map_err(staging_io)?;
                 }
                 return Err(error);
@@ -1963,42 +2054,69 @@ fn probe_reflink_support(_parent: &Path, _source: &Path) -> bool {
 fn copy_local_chunk(
     source: &LocalChunk,
     expected_id: u64,
-    input: &mut File,
-    sink: &mut dyn Write,
+    input: &mut LocalInput,
+    sink: &mut impl Write,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), LauncherError> {
-    let metadata = input
-        .metadata()
-        .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     if source
         .offset
         .checked_add(source.size)
-        .is_none_or(|end| end > metadata.len())
+        .is_none_or(|end| end > input.len)
     {
         return Err(LauncherError::of(FailureCode::UntrustedRelease));
     }
     input
-        .seek(SeekFrom::Start(source.offset))
+        .seek_to(source.offset)
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     let mut remaining = source.size;
     let mut copied = 0u64;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 64 * 1024];
-    while remaining > 0 {
+    // Fast path when the whole chunk fits in the current read-ahead buffer.
+    if remaining > 0 {
         cancellation_point(cancellation)?;
-        let wanted = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-        let read = input
-            .read(&mut buffer[..wanted])
+        let available = input
+            .reader
+            .fill_buf()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        if read == 0 {
+        if available.is_empty() {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
-        hasher.update(&buffer[..read]);
-        sink.write_all(&buffer[..read])
+        if available.len() as u64 >= remaining {
+            let take = remaining as usize;
+            let slice = &available[..take];
+            let digest = blake3::hash(slice);
+            if u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) != expected_id {
+                input.reader.consume(take);
+                input.pos += remaining;
+                return Err(LauncherError::of(FailureCode::UntrustedRelease));
+            }
+            sink.write_all(slice)
+                .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+            input.reader.consume(take);
+            input.pos += remaining;
+            progress(source.size);
+            return Ok(());
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    while remaining > 0 {
+        cancellation_point(cancellation)?;
+        let available = input
+            .reader
+            .fill_buf()
             .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        copied += read as u64;
-        remaining -= read as u64;
+        if available.is_empty() {
+            return Err(LauncherError::of(FailureCode::UntrustedRelease));
+        }
+        let take = usize::try_from(remaining.min(available.len() as u64)).unwrap();
+        let slice = &available[..take];
+        hasher.update(slice);
+        sink.write_all(slice)
+            .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        input.reader.consume(take);
+        input.pos += take as u64;
+        copied += take as u64;
+        remaining -= take as u64;
         progress(copied);
     }
     let digest = hasher.finalize();
@@ -2688,11 +2806,13 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         for file in &target.files {
             let mut steps = Vec::new();
             materialize(
                 file,
                 &sources,
+                &mut ctx,
                 &staging,
                 &CancellationToken::new(),
                 &mut |bytes| steps.push(bytes),
@@ -2736,9 +2856,11 @@ mod tests {
                 size: 64,
             }],
         );
+        let mut ctx = MaterializeContext::new().unwrap();
         let result = materialize(
             &missing,
             &sources,
+            &mut ctx,
             temporary.path(),
             &CancellationToken::new(),
             &mut |_| {},
@@ -2807,10 +2929,12 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         for file in &target.files {
             materialize(
                 file,
                 &sources,
+                &mut ctx,
                 &staging,
                 &CancellationToken::new(),
                 &mut |_| {},
@@ -2921,10 +3045,12 @@ mod tests {
             exempt: &exempt,
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         assert_eq!(
             materialize(
                 file,
                 &sources,
+                &mut ctx,
                 &staging,
                 &CancellationToken::new(),
                 &mut |_| {}
@@ -2953,22 +3079,25 @@ mod tests {
         let prior = [a.clone(), vec![0; 2 * b.len()], a.clone()].concat();
         let path = temporary.path().join("draft.bin");
         fs::write(&path, prior).unwrap();
-        let mut output = OpenOptions::new().write(true).open(&path).unwrap();
+        let mut output = BufWriter::new(OpenOptions::new().write(true).open(&path).unwrap());
         let draft = ClonedDraft {
             retained: &[true, true, false, true],
             input: Some(BufReader::new(File::open(&path).unwrap())),
             offset: Some(0),
         };
         let mut steps = Vec::new();
+        let mut ctx = MaterializeContext::new().unwrap();
         let retained = write_materialized_chunks(
             &expected,
             &sources,
+            &mut ctx,
             &mut output,
             Some(draft),
             &CancellationToken::new(),
             &mut |bytes| steps.push(bytes),
         )
         .unwrap();
+        output.flush().unwrap();
         assert_eq!(retained, Some(2 * chunk_a.size));
         assert_eq!(steps.last(), Some(&expected.size()));
         assert!(steps.windows(2).all(|pair| pair[0] <= pair[1]));
@@ -3005,12 +3134,14 @@ mod tests {
             input: None,
             offset: Some(0),
         };
-        let mut output = OpenOptions::new().write(true).open(&three).unwrap();
+        let mut output = BufWriter::new(OpenOptions::new().write(true).open(&three).unwrap());
         let token = CancellationToken::new();
+        let mut ctx = MaterializeContext::new().unwrap();
         assert_eq!(
             write_materialized_chunks(
                 &target.files[1],
                 &sources,
+                &mut ctx,
                 &mut output,
                 Some(draft),
                 &token,
@@ -3019,6 +3150,7 @@ mod tests {
             .unwrap(),
             Some(b.len() as u64)
         );
+        output.flush().unwrap();
         drop(output);
         assert_eq!(fs::read(&three).unwrap(), corrupted);
 
@@ -3077,9 +3209,11 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         materialize(
             file,
             &sources,
+            &mut ctx,
             &staging,
             &CancellationToken::new(),
             &mut |_| {},
@@ -3137,9 +3271,11 @@ mod tests {
             exempt: &ChunkExemptions::default(),
         };
         let staging = temporary.path().join("staging");
+        let mut ctx = MaterializeContext::new().unwrap();
         materialize(
             file,
             &sources,
+            &mut ctx,
             &staging,
             &CancellationToken::new(),
             &mut |_| {},
