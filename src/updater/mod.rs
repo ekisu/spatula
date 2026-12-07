@@ -69,7 +69,7 @@ pub fn inspect_local_install_for(
     };
 
     let loaded_state = if root.join(model::STATE_FILE).is_file() {
-        match state::InstallState::load(root) {
+        match state::InstallState::load_summary(root) {
             Ok(state) => Some(state),
             Err(failure)
                 if matches!(

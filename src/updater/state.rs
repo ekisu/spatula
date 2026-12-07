@@ -304,6 +304,64 @@ impl<'a> FastJson<'a> {
             }
         }
     }
+
+    fn skip_hex_u64_array(&mut self) -> Option<usize> {
+        if !self.eat(b"[") {
+            return None;
+        }
+        if self.eat(b"]") {
+            return Some(0);
+        }
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        let mut count = 0usize;
+        loop {
+            if pos + 18 >= len || bytes[pos] != b'"' || bytes[pos + 17] != b'"' {
+                return None;
+            }
+            let mut bad = 0u8;
+            let chunk = &bytes[pos + 1..pos + 17];
+            for &b in chunk {
+                bad |= HEX_LUT[b as usize];
+            }
+            if bad & 0xF0 != 0 {
+                return None;
+            }
+            count += 1;
+            pos += 18;
+            match bytes[pos] {
+                b',' => pos += 1,
+                b']' => {
+                    self.pos = pos + 1;
+                    return Some(count);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn skip_u64_array(&mut self) -> Option<usize> {
+        if !self.eat(b"[") {
+            return None;
+        }
+        if self.eat(b"]") {
+            return Some(0);
+        }
+        let mut count = 0usize;
+        loop {
+            self.read_u64()?;
+            count += 1;
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(count);
+                }
+                _ => return None,
+            }
+        }
+    }
 }
 
 fn try_parse_fast_state(bytes: &[u8]) -> Option<InstallState> {
@@ -423,11 +481,196 @@ fn try_parse_fast_state(bytes: &[u8]) -> Option<InstallState> {
     })
 }
 
+pub(crate) struct InstallStateSummary {
+    product: String,
+    patchline: String,
+    version_set: Option<String>,
+    release_version: String,
+}
+
+impl InstallStateSummary {
+    pub(crate) fn matches_track(&self, expected: ReleaseTrack) -> bool {
+        self.product == "teamfighttactics"
+            && ReleaseTrack::from_state(&self.patchline, self.version_set.as_deref())
+                == Some(expected)
+    }
+
+    pub(crate) fn release_version(&self) -> &str {
+        &self.release_version
+    }
+}
+
+fn try_parse_fast_state_summary(bytes: &[u8]) -> Option<InstallStateSummary> {
+    let mut r = FastJson::new(bytes);
+    if !r.eat(b"{\"schema\":") {
+        return None;
+    }
+    let schema = u32::try_from(r.read_u64()?).ok()?;
+    if !r.eat(b",\"product\":") {
+        return None;
+    }
+    let product = r.read_plain_string()?;
+    if !r.eat(b",\"patchline\":") {
+        return None;
+    }
+    let patchline = r.read_plain_string()?;
+    let version_set = if r.eat(b",\"version_set\":") {
+        Some(r.read_plain_string()?)
+    } else {
+        None
+    };
+    if !r.eat(b",\"release_id\":") {
+        return None;
+    }
+    let release_id = r.read_plain_string()?;
+    if !r.eat(b",\"release_version\":") {
+        return None;
+    }
+    let release_version = r.read_plain_string()?;
+    if !r.eat(b",\"manifest_sha256\":") {
+        return None;
+    }
+    let manifest_sha256 = r.read_plain_string()?;
+    if !r.eat(b",\"rman_version\":[") {
+        return None;
+    }
+    let rman_major = u16::try_from(r.read_u64()?).ok()?;
+    if !r.eat(b",") {
+        return None;
+    }
+    let rman_minor = u16::try_from(r.read_u64()?).ok()?;
+    if !r.eat(b"],\"selectors\":{\"locale\":") {
+        return None;
+    }
+    let locale = r.read_plain_string()?;
+    if !r.eat(b",\"components\":") {
+        return None;
+    }
+    let components = r.read_string_array()?;
+    if !r.eat(b"},\"excluded_paths\":") {
+        return None;
+    }
+    let excluded_paths = r.read_string_array()?;
+    if !r.eat(b",\"generation\":") {
+        return None;
+    }
+    let generation = r.read_plain_string()?;
+    if !r.eat(b",\"managed_files\":[") {
+        return None;
+    }
+
+    let track = ReleaseTrack::from_state(&patchline, version_set.as_deref());
+    let schema_matches_track = match schema {
+        1 | 2 => patchline == "pbe" && version_set.is_none(),
+        3 => version_set.is_some(),
+        _ => false,
+    };
+    if !schema_matches_track
+        || product != "teamfighttactics"
+        || track.is_none()
+        || !is_hex(&release_id, 16)
+        || release_version.is_empty()
+        || !is_lower_hex(&manifest_sha256, 64)
+        || rman_major != 2
+        || !matches!(rman_minor, 0 | 1)
+        || locale.is_empty()
+        || !strictly_sorted(&components)
+        || excluded_paths != EXCLUDED_PATHS
+        || !is_lower_hex(&generation, 32)
+    {
+        return None;
+    }
+
+    let mut paths = Vec::new();
+    if !r.eat(b"]") {
+        loop {
+            if !r.eat(b"{\"path\":") {
+                return None;
+            }
+            let path = r.read_plain_string()?;
+            if !r.eat(b",\"chunks\":") {
+                return None;
+            }
+            let chunks_len = r.skip_hex_u64_array()?;
+            if chunks_len == 0 {
+                return None;
+            }
+            let chunk_sizes_len = if r.eat(b",\"chunk_sizes\":") {
+                Some(r.skip_u64_array()?)
+            } else {
+                None
+            };
+            let sizes_ok = match (chunk_sizes_len, schema) {
+                (None, 1) => true,
+                (Some(sizes_len), 2 | 3) => sizes_len == chunks_len,
+                _ => false,
+            };
+            if !sizes_ok {
+                return None;
+            }
+            if !r.eat(b",\"flags\":") {
+                return None;
+            }
+            let flags = r.read_string_array()?;
+            if !strictly_sorted(&flags) || !r.eat(b",\"link\":null}") {
+                return None;
+            }
+            paths.push(path);
+            match r.peek()? {
+                b',' => r.pos += 1,
+                b']' => {
+                    r.pos += 1;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    if !r.eat(b"}") || r.pos != bytes.len() {
+        return None;
+    }
+    validate_managed_paths(paths.iter().map(String::as_str)).ok()?;
+    if !paths
+        .windows(2)
+        .all(|pair| pair[0].to_ascii_lowercase() < pair[1].to_ascii_lowercase())
+    {
+        return None;
+    }
+    Some(InstallStateSummary {
+        product,
+        patchline,
+        version_set,
+        release_version,
+    })
+}
+
 pub(crate) struct StateFileRef<'a> {
     file: &'a StateFile,
 }
 
 impl InstallState {
+    pub(crate) fn load_summary(root: &Path) -> Result<InstallStateSummary, LauncherError> {
+        let path = root.join(STATE_FILE);
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Err(LauncherError::of(FailureCode::UnsafePath));
+        }
+        let bytes = fs::read(path).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
+        if let Some(summary) = try_parse_fast_state_summary(&bytes) {
+            return Ok(summary);
+        }
+        let state: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
+        state.validate()?;
+        Ok(InstallStateSummary {
+            product: state.product,
+            patchline: state.patchline,
+            version_set: state.version_set,
+            release_version: state.release_version,
+        })
+    }
+
     pub(crate) fn load(root: &Path) -> Result<Self, LauncherError> {
         let path = root.join(STATE_FILE);
         let metadata =
@@ -790,5 +1033,48 @@ mod tests {
             .replace("0000000000000001", "000000000000000Z");
         assert!(try_parse_fast_state(bad_hex.as_bytes()).is_none());
         assert!(serde_json::from_slice::<InstallState>(bad_hex.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn summary_loader_matches_full_validation_fail_closed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let state = InstallState::for_target(&target(), "b".repeat(32));
+        let canonical = serde_json::to_vec(&state).unwrap();
+        let summary =
+            try_parse_fast_state_summary(&canonical).expect("canonical state takes fast summary");
+        assert!(summary.matches_track(ReleaseTrack::pbe()));
+        assert_eq!(summary.release_version(), "rls-1.2.3.4");
+
+        // Pretty-printed JSON falls back to serde_json + full validate
+        let pretty = serde_json::to_vec_pretty(&state).unwrap();
+        assert!(try_parse_fast_state_summary(&pretty).is_none());
+        fs::write(temp.path().join(STATE_FILE), &pretty).unwrap();
+        let loaded = InstallState::load_summary(temp.path()).unwrap();
+        assert!(loaded.matches_track(ReleaseTrack::pbe()));
+        assert_eq!(loaded.release_version(), "rls-1.2.3.4");
+
+        // Corrupt chunk hex rejected fail-closed
+        let bad_hex = String::from_utf8(canonical.clone())
+            .unwrap()
+            .replace("0000000000000001", "000000000000000Z");
+        fs::write(temp.path().join(STATE_FILE), bad_hex.as_bytes()).unwrap();
+        assert_eq!(
+            InstallState::load_summary(temp.path())
+                .err()
+                .map(|e| e.classification()),
+            Some(FailureCode::UntrustedRelease)
+        );
+
+        // Mismatched chunk_sizes length rejected fail-closed
+        let bad_sizes = String::from_utf8(canonical)
+            .unwrap()
+            .replace("[10,20]", "[10]");
+        fs::write(temp.path().join(STATE_FILE), bad_sizes.as_bytes()).unwrap();
+        assert_eq!(
+            InstallState::load_summary(temp.path())
+                .err()
+                .map(|e| e.classification()),
+            Some(FailureCode::UntrustedRelease)
+        );
     }
 }
