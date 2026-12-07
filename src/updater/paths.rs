@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use crate::error::{FailureCode, LauncherError};
@@ -11,30 +11,21 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
 pub fn validate_managed_paths<'a>(
     paths: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), LauncherError> {
-    let mut files = BTreeSet::new();
+    let mut files = HashSet::new();
 
     for raw in paths {
         validate_relative_path(raw)?;
         let folded = raw.to_ascii_lowercase();
-        if !files.insert(folded.clone()) {
+        if !files.insert(folded) {
             return Err(LauncherError::of(FailureCode::UnsafePath));
         }
+    }
 
-        let mut prefix = String::new();
-        for part in folded.split('/').take(folded.split('/').count() - 1) {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            if files.contains(&prefix) {
+    for folded in &files {
+        for (idx, byte) in folded.bytes().enumerate() {
+            if byte == b'/' && files.contains(&folded[..idx]) {
                 return Err(LauncherError::of(FailureCode::UnsafePath));
             }
-        }
-        if files
-            .iter()
-            .any(|existing| existing.starts_with(&(folded.clone() + "/")))
-        {
-            return Err(LauncherError::of(FailureCode::UnsafePath));
         }
     }
 

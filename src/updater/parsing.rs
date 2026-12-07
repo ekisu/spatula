@@ -830,7 +830,7 @@ pub fn decode_chunk(bundle: &[u8], chunk: &RmanChunk) -> Result<Vec<u8>, Launche
 
 const MAX_OPEN_RANGE_FILES: usize = 32;
 const RANGE_READ_BUFFER: usize = 256 * 1024;
-const DECODE_SCRATCH_BUFFER: usize = 256 * 1024;
+const DECODE_SCRATCH_BUFFER: usize = 1024 * 1024;
 
 struct OpenRangeFile {
     reader: BufReader<File>,

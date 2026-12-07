@@ -19,7 +19,7 @@ use super::health;
 use super::model::{
     Chunk, EXCLUDED_PATHS, InstallationHealth, ManagedFile, TrustedTarget, UpdatePlan,
 };
-use super::parsing::{AuthenticatedManifest, ChunkDecoder, PinnedRmanKey, parse_rman};
+use super::parsing::{AuthenticatedManifest, ChunkDecoder, PinnedRmanKey, RmanChunk, parse_rman};
 use super::state::{InstallState, StateFileRef};
 
 const MIN_PROMOTION_OVERHEAD: u64 = 64 * 1024 * 1024;
@@ -271,6 +271,7 @@ pub(crate) fn plan(
         target,
         manifest,
         None,
+        None,
         ClonePlanning::VerifySources,
         cancellation,
     )
@@ -284,11 +285,17 @@ pub(crate) fn plan_with_source(
     source: &dyn ContentSource,
     cancellation: &CancellationToken,
 ) -> Result<UpdatePlan, LauncherError> {
-    let old_manifest = load_installed_manifest(paths, source, cancellation)?;
+    let old_state = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
+        Some(InstallState::load(&paths.managed_root)?)
+    } else {
+        None
+    };
+    let old_manifest = load_installed_manifest(old_state.as_ref(), source, cancellation)?;
     plan_with_old_manifest(
         paths,
         target,
         manifest,
+        old_state.as_ref(),
         old_manifest.as_ref(),
         ClonePlanning::VerifySources,
         cancellation,
@@ -300,16 +307,21 @@ fn plan_with_old_manifest(
     paths: &LauncherPaths,
     target: &TrustedTarget,
     manifest: Option<&AuthenticatedManifest>,
+    preloaded_state: Option<&InstallState>,
     old_manifest: Option<&AuthenticatedManifest>,
     clone_planning: ClonePlanning,
     cancellation: &CancellationToken,
 ) -> Result<PreparedPlan, LauncherError> {
-    let old = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
-        Some(InstallState::load(&paths.managed_root)?)
-    } else {
-        None
+    let loaded_state;
+    let old = match preloaded_state {
+        Some(state) => Some(state),
+        None if paths.managed_root.join(super::model::STATE_FILE).is_file() => {
+            loaded_state = InstallState::load(&paths.managed_root)?;
+            Some(&loaded_state)
+        }
+        None => None,
     };
-    if old.as_ref().is_some_and(|state| {
+    if old.is_some_and(|state| {
         let target_track =
             ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
                 .expect("trusted target has a validated release track");
@@ -628,7 +640,7 @@ pub(crate) fn reconcile(
     if current.classification == InstallationHealth::Foreign {
         return Err(LauncherError::of(FailureCode::ForeignInstall));
     }
-    if paths.managed_root.join(super::model::STATE_FILE).is_file() {
+    let installed_state = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
         let installed = InstallState::load(&paths.managed_root)?;
         if !installed.matches_identity(target)
             && release_order(&target.release_version)
@@ -637,12 +649,16 @@ pub(crate) fn reconcile(
         {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
-    }
-    let old_manifest = load_installed_manifest(paths, resources.source, cancellation)?;
+        Some(installed)
+    } else {
+        None
+    };
+    let old_manifest = load_installed_manifest(installed_state.as_ref(), resources.source, cancellation)?;
     let mut prepared = plan_with_old_manifest(
         paths,
         target,
         Some(manifest),
+        installed_state.as_ref(),
         old_manifest.as_ref(),
         if current.classification == InstallationHealth::Outdated {
             ClonePlanning::DeferToStaging
@@ -675,13 +691,9 @@ pub(crate) fn reconcile(
     let staging = paths
         .managed_root
         .with_file_name(format!(".{root_name}.staging-{generation}"));
-    let backup_generation = if paths.managed_root.join(super::model::STATE_FILE).is_file() {
-        InstallState::load(&paths.managed_root)?
-            .generation()
-            .to_string()
-    } else {
-        generation.clone()
-    };
+    let backup_generation = installed_state
+        .as_ref()
+        .map_or_else(|| generation.clone(), |state| state.generation().to_string());
     let backup = paths
         .managed_root
         .with_file_name(format!(".{root_name}.backup-{backup_generation}"));
@@ -728,15 +740,10 @@ pub(crate) fn reconcile(
                 resources.download_workers,
             )?;
             timings.acquisition += acquisition_started.elapsed();
-            let range_paths = range_paths_by_chunk_with_store(
-                manifest,
-                &prepared.ranges,
-                &paths.cache_root,
-                Some(&range_store),
-            )?;
+            let range_index = RangeIndex::new(&prepared.ranges, &paths.cache_root, Some(&range_store));
             let sources = MaterializationSources {
                 manifest,
-                ranges: &range_paths,
+                ranges: &range_index,
                 local_chunks: &prepared.local_chunks,
                 clone_sources: &prepared.clone_sources,
                 exempt: &prepared.exempt,
@@ -805,6 +812,7 @@ pub(crate) fn reconcile(
                 paths,
                 target,
                 Some(manifest),
+                installed_state.as_ref(),
                 old_manifest.as_ref(),
                 ClonePlanning::VerifySources,
                 cancellation,
@@ -1280,21 +1288,20 @@ fn open_buffered_local_file(path: &Path) -> Result<Option<BufferedLocalFile>, La
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))?
         .len();
     Ok(Some(BufferedLocalFile {
-        reader: BufReader::with_capacity(health::SEQUENTIAL_BUFFER, file),
+        reader: BufReader::with_capacity(LOCAL_INPUT_BUFFER, file),
         len,
         pos: 0,
     }))
 }
 
 fn load_installed_manifest(
-    paths: &LauncherPaths,
+    state: Option<&InstallState>,
     source: &dyn ContentSource,
     cancellation: &CancellationToken,
 ) -> Result<Option<AuthenticatedManifest>, LauncherError> {
-    if !paths.managed_root.join(super::model::STATE_FILE).is_file() {
+    let Some(state) = state else {
         return Ok(None);
-    }
-    let state = InstallState::load(&paths.managed_root)?;
+    };
     if state
         .file_records()
         .all(|record| record.chunk_sizes().is_some())
@@ -1358,11 +1365,15 @@ fn download_ranges(
     local_chunks: &BTreeMap<u64, LocalChunk>,
     exempt: &ChunkExemptions,
 ) -> Result<Vec<DownloadRange>, LauncherError> {
-    let bundles = manifest
+    let bundle_sizes = manifest
         .bundles
         .iter()
-        .map(|bundle| (bundle.id, bundle))
-        .collect::<BTreeMap<_, _>>();
+        .map(|bundle| {
+            let payload = bundle.payload_size();
+            let total = payload + bundle.chunks.len() as u64 * 16 + 20;
+            (bundle.id, (payload, total))
+        })
+        .collect::<HashMap<_, _>>();
     let missing = target
         .files
         .iter()
@@ -1378,7 +1389,7 @@ fn download_ranges(
             .chunks
             .get(&id)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        let bundle = bundles
+        let &(payload_size, _) = bundle_sizes
             .get(&chunk.bundle_id)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
         let end = chunk
@@ -1386,7 +1397,7 @@ fn download_ranges(
             .checked_add(u64::from(chunk.compressed_size))
             .and_then(|end| end.checked_sub(1))
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        if end >= bundle.payload_size() {
+        if end >= payload_size {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         by_bundle
@@ -1398,7 +1409,7 @@ fn download_ranges(
     let mut result = Vec::new();
     for (bundle_id, mut chunks) in by_bundle {
         chunks.sort_unstable();
-        let bundle = bundles[&bundle_id];
+        let (_, bundle_size) = bundle_sizes[&bundle_id];
         let mut current: Option<(u64, u64)> = None;
         for (start, end) in chunks {
             match current {
@@ -1410,7 +1421,7 @@ fn download_ranges(
                 Some((old_start, old_end)) => {
                     result.push(DownloadRange {
                         bundle_id,
-                        bundle_size: bundle.size(),
+                        bundle_size,
                         start: old_start,
                         end: old_end,
                     });
@@ -1422,7 +1433,7 @@ fn download_ranges(
         if let Some((start, end)) = current {
             result.push(DownloadRange {
                 bundle_id,
-                bundle_size: bundle.size(),
+                bundle_size,
                 start,
                 end,
             });
@@ -1955,65 +1966,55 @@ fn obtain_range(
 }
 
 #[derive(Clone, Debug)]
-struct RangeLocation {
+struct RangeEntry {
+    start: u64,
+    end: u64,
     path: PathBuf,
-    base_offset: u64,
     bytes: Option<Arc<[u8]>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn range_paths_by_chunk(
-    manifest: &AuthenticatedManifest,
-    ranges: &[DownloadRange],
-    cache: &Path,
-) -> Result<BTreeMap<u64, RangeLocation>, LauncherError> {
-    range_paths_by_chunk_with_store(manifest, ranges, cache, None)
+#[derive(Default)]
+struct RangeIndex {
+    by_bundle: HashMap<u64, Vec<RangeEntry>>,
 }
 
-fn range_paths_by_chunk_with_store(
-    manifest: &AuthenticatedManifest,
-    ranges: &[DownloadRange],
-    cache: &Path,
-    store: Option<&RangeStore>,
-) -> Result<BTreeMap<u64, RangeLocation>, LauncherError> {
-    let mut by_bundle: HashMap<u64, Vec<(u64, u64, PathBuf, Option<Arc<[u8]>>)>> = HashMap::new();
-    for range in ranges {
-        let path = range.path(cache);
-        let bytes = store.and_then(|s| s.get(&path));
-        by_bundle
-            .entry(range.bundle_id)
-            .or_default()
-            .push((range.start, range.end, path, bytes));
+impl RangeIndex {
+    fn new(ranges: &[DownloadRange], cache: &Path, store: Option<&RangeStore>) -> Self {
+        let mut by_bundle: HashMap<u64, Vec<RangeEntry>> = HashMap::new();
+        for range in ranges {
+            let path = range.path(cache);
+            let bytes = store.and_then(|s| s.get(&path));
+            by_bundle.entry(range.bundle_id).or_default().push(RangeEntry {
+                start: range.start,
+                end: range.end,
+                path,
+                bytes,
+            });
+        }
+        for entries in by_bundle.values_mut() {
+            entries.sort_unstable_by_key(|entry| entry.start);
+        }
+        Self { by_bundle }
     }
-    for entries in by_bundle.values_mut() {
-        entries.sort_unstable_by_key(|entry| entry.0);
-    }
-    let mut result = BTreeMap::new();
-    for (id, chunk) in &manifest.chunks {
-        let Some(entries) = by_bundle.get(&chunk.bundle_id) else {
-            continue;
+
+    fn lookup(&self, chunk: &RmanChunk) -> Result<Option<&RangeEntry>, LauncherError> {
+        let Some(entries) = self.by_bundle.get(&chunk.bundle_id) else {
+            return Ok(None);
         };
         let end = chunk
             .offset
             .checked_add(u64::from(chunk.compressed_size))
             .and_then(|end| end.checked_sub(1))
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-        let idx = entries.partition_point(|entry| entry.0 <= chunk.offset);
+        let idx = entries.partition_point(|entry| entry.start <= chunk.offset);
         if idx > 0 {
-            let (start, range_end, path, bytes) = &entries[idx - 1];
-            if *start <= chunk.offset && *range_end >= end {
-                result.insert(
-                    *id,
-                    RangeLocation {
-                        path: path.clone(),
-                        base_offset: *start,
-                        bytes: bytes.clone(),
-                    },
-                );
+            let entry = &entries[idx - 1];
+            if entry.start <= chunk.offset && entry.end >= end {
+                return Ok(Some(entry));
             }
         }
+        Ok(None)
     }
-    Ok(result)
 }
 
 fn bundle_id_from_name(name: &std::ffi::OsStr) -> Option<u64> {
@@ -2100,7 +2101,7 @@ fn materialize_temporary(destination: &Path) -> PathBuf {
 
 struct MaterializationSources<'a> {
     manifest: &'a AuthenticatedManifest,
-    ranges: &'a BTreeMap<u64, RangeLocation>,
+    ranges: &'a RangeIndex,
     local_chunks: &'a BTreeMap<u64, LocalChunk>,
     clone_sources: &'a BTreeMap<String, CloneSource>,
     exempt: &'a ChunkExemptions,
@@ -2141,6 +2142,7 @@ impl ClonedDraft<'_> {
 }
 
 const MAX_OPEN_LOCAL_FILES: usize = 32;
+const LOCAL_INPUT_BUFFER: usize = 64 * 1024;
 const MATERIALIZE_WRITE_BUFFER: usize = 256 * 1024;
 
 struct LocalInput {
@@ -2212,7 +2214,7 @@ impl MaterializeContext {
         self.local_inputs.insert(
             key.clone(),
             LocalInput {
-                reader: BufReader::with_capacity(health::SEQUENTIAL_BUFFER, file),
+                reader: BufReader::with_capacity(LOCAL_INPUT_BUFFER, file),
                 len,
                 pos: 0,
                 last_used: tick,
@@ -2789,7 +2791,7 @@ fn materialize_chunk_to_sink<W: Write>(
         .chunks
         .get(&expected.id)
         .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
-    let range = match sources.ranges.get(&expected.id) {
+    let range = match sources.ranges.lookup(chunk)? {
         Some(range) => range,
         None if sources.exempt.deferred.contains(&expected.id) => return Ok(false),
         None => return Err(LauncherError::of(FailureCode::UntrustedRelease)),
@@ -2797,7 +2799,7 @@ fn materialize_chunk_to_sink<W: Write>(
     let decode_res = if let Some(bytes) = &range.bytes {
         ctx.decoder.decode_chunk_from_slice(
             bytes,
-            range.base_offset,
+            range.start,
             chunk,
             sink,
             cancellation,
@@ -2806,7 +2808,7 @@ fn materialize_chunk_to_sink<W: Write>(
     } else {
         ctx.decoder.decode_chunk_to_at(
             &range.path,
-            range.base_offset,
+            range.start,
             chunk,
             sink,
             cancellation,
@@ -2818,7 +2820,7 @@ fn materialize_chunk_to_sink<W: Write>(
             "range decode failed: bundle={:016X} chunk={:016X} range_base={} code={}",
             chunk.bundle_id,
             chunk.id,
-            range.base_offset,
+            range.start,
             error.code()
         );
         if matches!(error.classification(), FailureCode::UntrustedRelease) {
@@ -3805,7 +3807,7 @@ mod tests {
         target: &TrustedTarget,
         cache: &Path,
         payload: &[u8],
-    ) -> (Vec<DownloadRange>, BTreeMap<u64, RangeLocation>) {
+    ) -> (Vec<DownloadRange>, RangeIndex) {
         let ranges = download_ranges(
             manifest,
             target,
@@ -3815,7 +3817,7 @@ mod tests {
         )
         .unwrap();
         write_ranges(cache, &ranges, payload);
-        let paths = range_paths_by_chunk(manifest, &ranges, cache).unwrap();
+        let paths = RangeIndex::new(&ranges, cache, None);
         (ranges, paths)
     }
 
@@ -4065,7 +4067,7 @@ mod tests {
         };
         let sources = MaterializationSources {
             manifest: &manifest,
-            ranges: &BTreeMap::new(),
+            ranges: &RangeIndex::default(),
             local_chunks: &BTreeMap::new(),
             clone_sources: &clone_sources,
             exempt: &exempt,

@@ -46,7 +46,7 @@ fn promotion_stamp_supported(metadata: &fs::Metadata) -> bool {
     }
 }
 
-pub(crate) const SEQUENTIAL_BUFFER: usize = 256 * 1024;
+pub(crate) const SEQUENTIAL_BUFFER: usize = 1024 * 1024;
 
 pub(crate) fn file_stamp(file: &fs::File) -> Result<Vec<u8>, LauncherError> {
     let metadata = file
