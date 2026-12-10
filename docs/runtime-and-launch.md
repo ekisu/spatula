@@ -129,19 +129,3 @@ systemd-run --user --scope --quiet --collect --slice=app.slice \
 - The `WINEPREFIX` scan of `/proc/*/environ` remains only as a pre-launch guard
   against processes the launcher did not start in the scope (for example a
   lingering `wineboot` from prefix preparation). It never stops processes.
-
-## Opt-In Windows Client-Config Proxy
-
-Build with `--features windows-client-config-proxy` (off by default) to reuse
-the same four-key player-policy proxy on native Windows for testing. Upstream
-HTTPS checks, routing, limits, and Windows platform-default keypair settings
-remain unchanged.
-
-- The helper holds the shared launch lease, rejects reparse paths before cache
-  reset, watches exact bootstrap/shipping images in the managed PBE and Live
-  roots, survives handoff, and never owns or kills the game. Uncertain image
-  queries keep the listener/lease alive.
-- Before testing, provision the dedicated client directory with an inherited
-  ACL restricted to the test user, `SYSTEM`, and administrators (current
-  Windows config helpers do not enforce this ACL). Do not point tests at
-  unrelated profiles or log authenticated traffic.

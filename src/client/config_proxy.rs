@@ -1,10 +1,7 @@
 use std::fs::File;
-#[cfg(target_os = "linux")]
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path};
 use std::process::{Child, Command, Stdio};
@@ -12,7 +9,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
 use fs2::FileExt;
 use serde_json::Value;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -22,21 +18,12 @@ use crate::channel::TftChannel;
 
 use super::CLIENT_CONFIG_URL;
 
-#[cfg(windows)]
-mod windows;
-
 const PROXY_MODE: &str = "--spatula-client-config-proxy";
 const CONFLICT_MARKER: &str = "conflict";
 const PLAYER_PATH: &str = "/api/v1/config/player";
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_START_GRACE: Duration = Duration::from_secs(180);
-// On Linux the session scope's cgroup is exact (wineserver included), so the
-// lease is released as soon as it empties. Windows polls process images.
-#[cfg(target_os = "linux")]
-const CLIENT_EXIT_GRACE: Duration = Duration::ZERO;
-#[cfg(windows)]
-const CLIENT_EXIT_GRACE: Duration = Duration::from_secs(3);
 const PLAYER_POLICY_KEYS: [&str; 4] = [
     "tft.client_settings.vanguard.required",
     "tft.client_settings.vanguard.netrequired",
@@ -116,7 +103,6 @@ impl ClientConfigProxy {
         // CLI handoff can end the launcher process (and its session) as soon as
         // the shipping client is detected. Detach the proxy before spawning so
         // terminal/session cleanup cannot send it SIGHUP and close its listener.
-        #[cfg(target_os = "linux")]
         unsafe {
             command.pre_exec(|| {
                 // A freshly spawned child is not a process-group leader, so setsid
@@ -127,8 +113,6 @@ impl ClientConfigProxy {
                 Ok(())
             });
         }
-        #[cfg(windows)]
-        windows::detach(&mut command);
         let mut child = command.spawn().map_err(|_| ProxyError::Start)?;
         let stdout = child.stdout.take().ok_or(ProxyError::Start)?;
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -185,7 +169,6 @@ impl ClientConfigProxy {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn reset_persistence(path: &Path) -> Result<(), ProxyError> {
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
@@ -199,16 +182,6 @@ impl ClientConfigProxy {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|_| ProxyError::Persistence)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn managed_installations_in_use(installs: &Path) -> Result<bool, ProxyError> {
-        windows::managed_installations_in_use(installs)
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn reset_persistence(path: &Path) -> Result<(), ProxyError> {
-        windows::reset_persistence(path)
     }
 }
 
@@ -273,39 +246,24 @@ fn run_proxy(prefix: &Path, lease_path: &Path, channel: TftChannel) -> i32 {
         return 1;
     }
 
-    #[cfg(target_os = "linux")]
     let Ok(scope) = crate::platform::GameScope::for_prefix(prefix) else {
         return 1;
     };
     let agent = proxy_agent();
     let started = Instant::now();
     let mut client_seen = false;
-    let mut empty_since = None;
     loop {
         match server.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(request)) => handle(request, &agent, channel),
             Ok(None) => {}
             Err(_) => return 1,
         }
-        #[cfg(target_os = "linux")]
-        let in_use = scope.is_populated();
-        #[cfg(windows)]
-        let in_use = match ClientConfigProxy::managed_installations_in_use(prefix) {
-            Ok(in_use) => in_use,
-            Err(_) => {
-                // An unresolved matching image must not release the shared lease.
-                empty_since = None;
-                continue;
-            }
-        };
-        if in_use {
+        // The session scope's cgroup covers every Wine process (wineserver
+        // included), so the lease is released as soon as it empties.
+        if scope.is_populated() {
             client_seen = true;
-            empty_since = None;
         } else if client_seen {
-            let empty = empty_since.get_or_insert_with(Instant::now);
-            if empty.elapsed() >= CLIENT_EXIT_GRACE {
-                return 0;
-            }
+            return 0;
         } else if started.elapsed() >= CLIENT_START_GRACE {
             return 1;
         }
@@ -499,7 +457,6 @@ fn valid_managed_path(path: &Path) -> bool {
 ///
 /// On Linux the probe reads `/proc/locks` instead of taking the lock, so it can
 /// never make a concurrent launch observe a false conflict.
-#[cfg(target_os = "linux")]
 pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(metadata) = fs::metadata(path) else {
@@ -520,12 +477,6 @@ pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
     })
 }
 
-#[cfg(windows)]
-pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
-    !matches!(open_launch_lease(path), Err(ProxyError::Conflict))
-}
-
-#[cfg(target_os = "linux")]
 fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
     let file = OpenOptions::new()
         .read(true)
@@ -548,11 +499,6 @@ fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| ProxyError::Start)?;
     Ok(file)
-}
-
-#[cfg(windows)]
-fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
-    windows::open_launch_lease(path)
 }
 
 fn stop_child(child: &mut Child) {
@@ -640,7 +586,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn persistence_reset_removes_stale_cache_and_recreates_private_directory() {
         let temporary = TempDir::new().unwrap();
@@ -659,7 +604,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn persistence_reset_refuses_a_symlink() {
         use std::os::unix::fs::symlink;

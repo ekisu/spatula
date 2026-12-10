@@ -1,22 +1,12 @@
-#[cfg(any(
-    target_os = "linux",
-    all(windows, feature = "windows-client-config-proxy")
-))]
+#[cfg(target_os = "linux")]
 mod config_proxy;
 mod settings;
 mod supervisor;
 
-#[cfg(any(
-    target_os = "linux",
-    all(windows, feature = "windows-client-config-proxy")
-))]
-pub(crate) use config_proxy::launch_lease_is_free;
+#[cfg(target_os = "linux")]
 pub use config_proxy::run_client_config_proxy_if_invoked;
-#[cfg(any(
-    target_os = "linux",
-    all(windows, feature = "windows-client-config-proxy")
-))]
-pub(crate) use config_proxy::{ClientConfigProxy, ProxyError};
+#[cfg(target_os = "linux")]
+pub(crate) use config_proxy::{ClientConfigProxy, ProxyError, launch_lease_is_free};
 pub(crate) use settings::CLIENT_CONFIG_URL;
 pub(crate) use settings::KeyPairPolicy;
 pub use settings::{

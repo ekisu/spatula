@@ -9,7 +9,6 @@ license = "MIT OR Apache-2.0"
 
 [features]
 inspection = ["rune/tooling"]
-windows-client-config-proxy = []
 
 [dependencies]
 base64 = "0.22"
@@ -45,7 +44,6 @@ x11-dl = "=2.21.0"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-tiny_http = "0.12"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Globalization",

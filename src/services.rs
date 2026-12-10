@@ -16,10 +16,7 @@ use crate::client::{
     CLIENT_CONFIG_URL, ClientError, ClientFailure, ClientSettingsPaths, KeyPairPolicy,
     RiotGamesApiSettings, StartupPlatform, start_and_supervise,
 };
-#[cfg(any(
-    target_os = "linux",
-    all(windows, feature = "windows-client-config-proxy")
-))]
+#[cfg(target_os = "linux")]
 use crate::client::{ClientConfigProxy, ProxyError};
 use crate::config::{
     LauncherPaths, LauncherPreferences, PreferencesFailure, RuntimeConfig, StorageLayout,
@@ -815,13 +812,11 @@ pub fn is_managed_game_running(config: &RuntimeConfig, track: ReleaseTrack) -> b
 /// process remains in it and the client-config proxy dropped the launch lease.
 /// Until then a new launch would fail with a process conflict.
 pub fn is_managed_game_session_drained(config: &RuntimeConfig, track: ReleaseTrack) -> bool {
-    if !crate::client::launch_lease_is_free(&config.storage.client_launch_lease()) {
-        return false;
-    }
     #[cfg(target_os = "linux")]
     {
         let _ = track;
-        crate::platform::is_managed_prefix_idle(&config.storage.wine_prefix())
+        crate::client::launch_lease_is_free(&config.storage.client_launch_lease())
+            && crate::platform::is_managed_prefix_idle(&config.storage.wine_prefix())
     }
     #[cfg(windows)]
     {
@@ -1228,12 +1223,7 @@ impl ClientReadiness for NativeClientAdapter {
         #[cfg(target_os = "linux")]
         crate::platform::GameScope::for_prefix(&proxy_runtime)
             .map_err(|_| client_failure(ClientFailure::SessionTrackingUnavailable))?;
-        #[cfg(all(windows, feature = "windows-client-config-proxy"))]
-        let proxy_runtime = self.storage.installs();
-        #[cfg(any(
-            target_os = "linux",
-            all(windows, feature = "windows-client-config-proxy")
-        ))]
+        #[cfg(target_os = "linux")]
         let proxy = ClientConfigProxy::start(
             &proxy_runtime,
             &self.storage.client_launch_lease(),
@@ -1251,24 +1241,12 @@ impl ClientReadiness for NativeClientAdapter {
         {
             return Err(client_failure(ClientFailure::ProcessConflict));
         }
-        #[cfg(all(windows, feature = "windows-client-config-proxy"))]
-        if ClientConfigProxy::managed_installations_in_use(&proxy_runtime)
-            .map_err(|_| client_failure(ClientFailure::ProcessConflict))?
-        {
-            return Err(client_failure(ClientFailure::ProcessConflict));
-        }
-        #[cfg(any(
-            target_os = "linux",
-            all(windows, feature = "windows-client-config-proxy")
-        ))]
+        #[cfg(target_os = "linux")]
         ClientConfigProxy::reset_persistence(&self.settings_paths.persistence)
             .map_err(|_| client_failure(ClientFailure::ProcessStart))?;
-        #[cfg(any(
-            target_os = "linux",
-            all(windows, feature = "windows-client-config-proxy")
-        ))]
+        #[cfg(target_os = "linux")]
         let client_config_url = proxy.url();
-        #[cfg(all(windows, not(feature = "windows-client-config-proxy")))]
+        #[cfg(windows)]
         let client_config_url = CLIENT_CONFIG_URL;
         let result = launch_with_platform(
             &mut platform,
@@ -1285,10 +1263,7 @@ impl ClientReadiness for NativeClientAdapter {
             cancellation,
             supervising,
         );
-        #[cfg(any(
-            target_os = "linux",
-            all(windows, feature = "windows-client-config-proxy")
-        ))]
+        #[cfg(target_os = "linux")]
         if result.is_ok() {
             proxy.handoff();
         }
