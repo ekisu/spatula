@@ -51,7 +51,6 @@ Development and CLI environments can opt into an explicit read-only adapter:
 - `SPATULA_DATA_ROOT`
 - optional `SPATULA_LOCALE` (defaults to `en_US`)
 - optional `SPATULA_EVIDENCE_LOG`
-- Linux development only: optional `SPATULA_WINE_BINARY`
 
 Legacy independent managed, cache, profile, and prefix roots are not read. In
 environment mode Settings reports that configuration is externally controlled.
@@ -86,13 +85,13 @@ and sign in again; the PBE and Live installations are left in place.
 
 ## Platform Strategy
 
-- **Linux (primary focus):** The app runs through the eframe/egui windowed
-  renderer on Linux today. Linux client compatibility (Wine prefix, DXVK/VKD3D,
-  Client Config proxy, and handoff) is documented in
-  `docs/runtime-and-launch.md`. The managed runtime core supports
-  bounded artifact download, SHA-256 verification, safe staged `tar.gz`
-  extraction, strict runtime state, and managed Wine path validation. An
-  external Wine binary remains a development-only override. Product runtime
+- **Linux (primary focus):** The app renders in a native Rune window. Linux
+  client compatibility (Wine prefix, DXVK/VKD3D, Client Config proxy, session
+  scope, and handoff) is documented in `docs/runtime-and-launch.md`. Launching
+  requires a systemd user session on a cgroup v2 host. The managed runtime core
+  supports bounded artifact download, SHA-256 verification, safe staged
+  `tar.gz` extraction, strict runtime state, and managed Wine path validation.
+  Launches always use the managed runtime and prefix. Product runtime
   acquisition uses the approved `teamfight-tactics-nix` GitHub latest-release
   endpoint used by the historical launcher, with bounded metadata and checksum
   parsing.
@@ -127,9 +126,9 @@ Run the complete local quality gate with:
 check
 ```
 
-Rust follows the nightly channel resolved by devenv. eframe/egui is
-pinned to `0.35.0`; the app renders with the native eframe window rather than a
-system webview.
+Rust follows the nightly channel resolved by devenv. Rune is pinned to an
+explicit Git revision in `Cargo.toml`; the app renders in Rune's native GPU
+window rather than a system webview.
 
 Launcher logs go to stderr. Set `RUST_LOG` to tune verbosity (default `info`);
 `RUST_LOG=debug` shows per-variable configuration resolution and operation phase

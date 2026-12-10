@@ -14,7 +14,7 @@ launch boundaries are in `docs/runtime-and-launch.md`.
 
 ## Product in one paragraph
 
-Spatula is a Rust desktop launcher (eframe/egui, cross-platform Windows+Linux,
+Spatula is a Rust desktop launcher (Rune, cross-platform Windows+Linux,
 Linux-first) for the standalone Teamfight Tactics client. It owns
 everything up to TFTClient's shipping process: a launcher-managed installation chosen
 from a pinned root, install/update/verify/repair of a trusted release, embedded
@@ -118,8 +118,13 @@ this glossary.
   client does not raise `VAN-83` under Wine. Public Client Config responses are
   untouched, and RiotGamesApi persistence is reset before each Linux launch so
   stale cached player policy cannot bypass the route. A
-  cross-process launch lease stays with the proxy until the managed Wine prefix
-  exits, preventing concurrent launchers from resetting shared client state.
+  cross-process launch lease stays with the proxy until the session scope
+  empties, preventing concurrent launchers from resetting shared client state.
+- **Session scope** - on Linux the client runs inside a transient systemd user
+  scope (`spatula-tft-<prefix hash>.scope`). Its cgroup holds every Wine
+  process of the session, including ones that leave the bootstrap's process
+  group, and is the source of truth for "the game session is over", Stop, and
+  launch conflicts. A systemd user session is required; there is no fallback.
 - **Account presentation record** - `<data-root>/account.json`, containing only
   the Riot account id (`sub`), game name, and tagline read through the dedicated
   auth flow. It is persisted solely for account display/reuse across launcher
@@ -160,7 +165,9 @@ this glossary.
 - **steam-run / stub-ld** - on NixOS, Wine must run inside the `steam-run`
   FHS sandbox. `steam-run` is a symlink into the Nix store, so presence checks
   must follow symlinks (`Path::is_file`, not `symlink_metadata`). Without it,
-  Wine runs through the `stub-ld` loader and aborts.
+  Wine runs through the `stub-ld` loader and aborts. Each invocation gets a
+  private `/tmp` (it shares the host PID namespace), so `wineserver` commands
+  must run in the same invocation as the Wine process they target.
 - **DXVK/VKD3D payload** - the graphics DLLs shipped inside the managed Wine
   runtime (`share/dxvk` x64/x32 and `share/vkd3d-proton` x64). Prefix
   provisioning installs them byte-verified into `system32`/`syswow64` and
@@ -194,7 +201,7 @@ on authorization rejection.
 Spatula is a single Cargo crate (modular monolith). Dependency direction is
 one-way: `main` wires `app` and `platform`; `app` calls `operation` and never
 owns domain/IO/secret state; `operation` composes `updater`, `auth`, `client`,
-`runtime`, and `config`, which never call each other or depend on `app`/egui.
+`runtime`, and `config`, which never call each other or depend on `app`/Rune.
 
 ## Invariants a change must preserve
 

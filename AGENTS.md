@@ -43,24 +43,20 @@ UI, matchmaking, or gameplay inside TFTClient.
 
 ## Linux Test Environment
 
-- Start with `docs/runtime-and-launch.md` for the Wine prefix recipe, launch
-  environment, compatibility boundaries, and supervision rules.
-- Host-specific Wine binaries, prefixes, and display settings belong in the
-  ignored `AGENTS.local.md`, when present.
-- Graphics-matched clean-prefix experiments use Wine 11.4 Staging with the
-  prefix's own DXVK 2.7.1 and VKD3D-Proton 3.0.1 DLLs. Do not open that prefix
-  with another Wine build.
-- Launch the graphics-matched prefix with `WINEESYNC=1`, its `dxvk-cache`
-  directory as `DXVK_STATE_CACHE_PATH`, and native overrides for `d3d9`,
-  `d3d10core`, `d3d11`, `dxgi`, `d3d12`, and `d3d12core` in addition to the
-  `mscoree` and `mshtml` suppression used during prefix setup.
-- Launch the standalone client at
-  `drive_c/Riot Games/Teamfight Tactics/PBE/TFTClient.exe` directly; never reuse
-  the old `league-no-vgk` wrapper or its broad public Client Config rewrite.
-  Spatula's narrow Linux player-policy proxy is a separate validated boundary.
-- Use the Wine version configured for the prefix. Do not probe an existing
-  prefix with another Wine build because Wine may migrate it before launching
-  the requested command.
+- The launcher acquires its own Wine runtime and prefix under
+  `<data-root>/wine/`; `docs/runtime-and-launch.md` documents the recipe,
+  launch environment, session scope, compatibility boundaries, and supervision
+  rules. Host-specific paths (data root, scratch parents) belong in the ignored
+  `AGENTS.local.md`, when present.
+- Launching requires a systemd user session on a cgroup v2 host. The game
+  session is the `spatula-tft-*.scope` unit; to end a stray session use
+  `systemctl --user stop <unit>` rather than signalling processes by name.
+- Only run the managed prefix with the managed runtime's `wine`/`wineserver`,
+  inside `steam-run` when it is on `PATH` (its private `/tmp` holds the
+  server socket). Another Wine build may migrate the prefix.
+- Never reuse the old `league-no-vgk` wrapper or its broad public Client Config
+  rewrite. Spatula's narrow Linux player-policy proxy is a separate validated
+  boundary.
 - Keep live authentication tests explicit, interactive, bounded, and scoped to
   processes started by the test. Do not infer successful authentication from
   process creation alone.
@@ -135,9 +131,9 @@ UI, matchmaking, or gameplay inside TFTClient.
 
 ## Commands
 
-The agent session already runs inside `devenv shell` (the devenv profile is
-active and the named scripts are on `PATH`). Call the scripts directly; do not
-prefix them with `devenv shell` or open a nested shell:
+These scripts come from `devenv.nix`. Call them directly when they are on
+`PATH` (inside `devenv shell`); otherwise run them as
+`devenv shell -- bash -c '<script> …'`:
 
 ```text
 dev            # run the native-rendered desktop app
@@ -165,6 +161,15 @@ builds do not enable `inspection`.
   for the element/accessibility JSON dump).
 - Verify visual changes at both the `1100x720` default and `700x640` minimum
   sizes and back interactive flows with `rune::Runtime` unit tests.
+- Drive a live window with `dev --inspect-socket <path>`: a newline-delimited
+  JSON-RPC 2.0 Unix socket (`hello`, `windows`, `tree`, `snap`, `input`,
+  `wait`, `clock`). Click by element key, e.g.
+  `{"method":"input","params":{"key":"primary-cta","type":"click"}}`. The
+  reference is the "Agent tooling" section of `crates/rune/README.md` and
+  `crates/rune/src/tooling/inspect_socket/protocol.rs` at the pinned Rune
+  revision. A window hidden to the tray stops rendering, so its tree is stale;
+  re-show it through the tray item's `org.kde.StatusNotifierItem.Activate`
+  and wait for the target key before clicking.
 - Stopping a live running app must never match the agent shell itself: use the
   exact process name match only (`for p in $(pgrep -x spatula); do kill "$p"; done`),
   never `pkill -f spatula`.
