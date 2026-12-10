@@ -35,10 +35,6 @@ pub fn decode_fallback() -> DecodedArtwork {
     decode_image_bytes(FALLBACK_ARTWORK_BYTES).expect("embedded fallback artwork must decode")
 }
 
-pub fn load_cached_or_fallback(cache_path: &Path) -> DecodedArtwork {
-    load_cached(cache_path).unwrap_or_else(decode_fallback)
-}
-
 pub fn load_cached(cache_path: &Path) -> Option<DecodedArtwork> {
     let metadata = fs::symlink_metadata(cache_path).ok()?;
     if metadata.file_type().is_symlink()

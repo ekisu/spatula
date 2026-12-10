@@ -2645,7 +2645,7 @@ struct RangeIndex {
 }
 
 impl RangeIndex {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn new(ranges: &[DownloadRange], cache: &Path, store: Option<&RangeStore>) -> Self {
         let index = Self::pending(ranges, cache);
         for (id, entry) in index.entries.iter().enumerate() {
@@ -2941,7 +2941,7 @@ fn materialize_worker_count() -> usize {
         .clamp(1, MAX_MATERIALIZE_WORKERS)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn materialize(
     file: &ManagedFile,
     sources: &MaterializationSources<'_>,

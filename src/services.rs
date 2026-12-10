@@ -728,11 +728,6 @@ pub fn runtime_config_from_environment() -> Result<RuntimeConfig, LauncherError>
     RuntimeConfig::from_environment(preferences).map_err(map_preferences_error)
 }
 
-pub fn operation_service_from_environment() -> Result<OperationService, LauncherError> {
-    let config = runtime_config_from_environment()?;
-    build_operation_service(&config)
-}
-
 pub fn operation_service_for_track_from_environment(
     track: ReleaseTrack,
 ) -> Result<OperationService, LauncherError> {

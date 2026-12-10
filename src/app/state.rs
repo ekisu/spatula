@@ -190,7 +190,6 @@ fn wait_for_session_drain(
 #[derive(Clone, Debug)]
 pub struct RunningGame {
     pub started_at: Instant,
-    pub elapsed_minutes: u64,
     pub waiting_for_window: bool,
     pub stopping: bool,
     pub monitor_generation: u64,
@@ -554,7 +553,6 @@ impl LauncherState {
         let launch_started_at = self.launch_started_at.unwrap_or_else(SystemTime::now);
         self.running_game = Some(RunningGame {
             started_at: Instant::now(),
-            elapsed_minutes: 0,
             waiting_for_window,
             stopping: false,
             monitor_generation: monitor_gen,
@@ -632,13 +630,8 @@ impl LauncherState {
                     let mins = started.elapsed().as_secs() / 60;
                     if mins != last_minutes {
                         last_minutes = mins;
-                        handle.update(move |state, _| {
-                            if let Some(game) = state.running_game.as_mut()
-                                && game.monitor_generation == monitor_gen
-                            {
-                                game.elapsed_minutes = mins;
-                            }
-                        });
+                        // The label derives from `started_at`; this only redraws it.
+                        handle.update(|_, _| {});
                     }
                 }
             })
@@ -1065,7 +1058,7 @@ impl LauncherState {
         self.running_game
             .as_ref()
             .filter(|g| !g.waiting_for_window)
-            .map(|g| g.elapsed_minutes)
+            .map(|g| g.started_at.elapsed().as_secs() / 60)
     }
 
     pub fn is_stopping_game(&self) -> bool {

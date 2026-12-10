@@ -721,13 +721,6 @@ impl InstallState {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn write(&self, root: &Path) -> Result<(), LauncherError> {
-        let bytes =
-            serde_json::to_vec(self).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
-        super::transaction::durable_replace(&root.join(STATE_FILE), &bytes)
-    }
-
     pub(crate) fn write_staged(&self, root: &Path) -> Result<(), LauncherError> {
         let bytes =
             serde_json::to_vec(self).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
@@ -742,27 +735,18 @@ impl InstallState {
         &self.release_version
     }
 
-    #[allow(dead_code)]
     pub(crate) fn release_id(&self) -> u64 {
         u64::from_str_radix(&self.release_id, 16).expect("validated release ID")
     }
 
-    #[allow(dead_code)]
     pub(crate) fn manifest_sha256(&self) -> &str {
         &self.manifest_sha256
     }
 
-    #[allow(dead_code)]
     pub(crate) fn rman_version(&self) -> [u16; 2] {
         self.rman_version
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn selectors(&self) -> (&str, &[String]) {
-        (&self.selectors.locale, &self.selectors.components)
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn file_records(&self) -> impl Iterator<Item = StateFileRef<'_>> {
         self.managed_files.iter().map(|file| StateFileRef { file })
     }
@@ -868,7 +852,6 @@ impl StateFile {
     }
 }
 
-#[allow(dead_code)]
 impl StateFileRef<'_> {
     pub(crate) fn path(&self) -> &str {
         &self.file.path
@@ -882,6 +865,7 @@ impl StateFileRef<'_> {
         self.file.chunk_sizes.as_deref()
     }
 
+    #[cfg(test)]
     pub(crate) fn flags(&self) -> &[String] {
         &self.file.flags
     }

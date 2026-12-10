@@ -68,21 +68,6 @@ impl ChannelStatus {
         }
     }
 
-    pub fn state_label(&self) -> &'static str {
-        match self.state {
-            ChannelState::Unknown => "Not checked",
-            ChannelState::Absent => "Not installed",
-            ChannelState::Installed => "Installed, not checked",
-            ChannelState::Current => "Current",
-            ChannelState::Outdated => "Update available",
-            ChannelState::Damaged => "Damaged",
-            ChannelState::Interrupted => "Update interrupted",
-            ChannelState::Foreign => "Not managed by Spatula",
-            ChannelState::Checking => "Checking for updates",
-            ChannelState::Offline => "Offline",
-        }
-    }
-
     pub fn primary_request(&self) -> Option<OperationRequest> {
         self.primary_request_for(TftChannel::Pbe)
     }

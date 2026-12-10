@@ -493,9 +493,34 @@ fn valid_managed_path(path: &Path) -> bool {
             .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
-/// Whether no proxy currently holds the shared launch lease. The probe takes and
-/// immediately releases the lease; an unusable lease path counts as free so this
-/// read-only hint never blocks the UI (the launch itself still acquires it).
+/// Whether no proxy currently holds the shared launch lease. A read-only hint:
+/// an unusable lease path counts as free because the launch itself still
+/// acquires the lease.
+///
+/// On Linux the probe reads `/proc/locks` instead of taking the lock, so it can
+/// never make a concurrent launch observe a false conflict.
+#[cfg(target_os = "linux")]
+pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(metadata) = fs::metadata(path) else {
+        return true;
+    };
+    let Ok(locks) = fs::read_to_string("/proc/locks") else {
+        return true;
+    };
+    // Match the inode only: on btrfs, `st_dev` names the subvolume while
+    // /proc/locks reports the superblock device. A coincidental inode on another
+    // filesystem only delays the UI hint; it never blocks a launch.
+    let inode = metadata.ino().to_string();
+    !locks.lines().any(|line| {
+        line.split_whitespace()
+            .nth(5)
+            .and_then(|identity| identity.rsplit(':').next())
+            == Some(inode.as_str())
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
     !matches!(open_launch_lease(path), Err(ProxyError::Conflict))
 }
