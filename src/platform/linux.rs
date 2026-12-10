@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-#[cfg(debug_assertions)]
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -24,18 +22,6 @@ const DLL_OVERRIDES: &str = "mscoree,mshtml=;d3d9,d3d10core,d3d11,dxgi,d3d12,d3d
 const MAX_LOG_READ: u64 = 4 * 1024 * 1024;
 const SHIPPING_EXECUTABLE: &str = "TFTClient-Win64-Shipping.exe";
 const GAME_LOG_RELATIVE: &str = "AppData/Local/TFT/Saved/Logs/TFT.log";
-#[cfg(debug_assertions)]
-const UNREAL_EXPERIMENT_ENVIRONMENT: &str = "SPATULA_UNREAL_EXPERIMENT";
-#[cfg(debug_assertions)]
-const URO_TWO_FRAME_ARGUMENT: &str =
-    "-ExecCmds=a.URO.Enable 1,a.URO.ForceAnimRate 2,a.URO.ForceInterpolation 1";
-#[cfg(debug_assertions)]
-const URO_TEN_FRAME_ARGUMENT: &str =
-    "-ExecCmds=a.URO.Enable 1,a.URO.ForceAnimRate 10,a.URO.ForceInterpolation 1";
-#[cfg(debug_assertions)]
-const SKELETAL_LOD_ONE_ARGUMENT: &str = "-ExecCmds=r.SkeletalMeshLODBias 1";
-#[cfg(debug_assertions)]
-const ANIMATION_BUDGET_ONE_MS_ARGUMENT: &str = "-ExecCmds=a.Budget.Enabled 1,a.Budget.BudgetMs 1.0";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct NativeProcess {
@@ -128,30 +114,8 @@ impl NativePlatform {
             // Errors only: never enable relay/argument or authenticated-network traces.
             command.env("WINEDEBUG", "-all,err+module,err+seh");
         }
-        #[cfg(debug_assertions)]
-        if let Some(argument) =
-            unreal_experiment_argument(std::env::var_os(UNREAL_EXPERIMENT_ENVIRONMENT).as_deref())?
-        {
-            command.arg(argument);
-        }
         command.process_group(0);
         Ok(command)
-    }
-}
-
-#[cfg(debug_assertions)]
-fn unreal_experiment_argument(
-    value: Option<&OsStr>,
-) -> Result<Option<&'static str>, PlatformError> {
-    match value {
-        None => Ok(None),
-        Some(value) if value == "uro-2" => Ok(Some(URO_TWO_FRAME_ARGUMENT)),
-        Some(value) if value == "uro-10" => Ok(Some(URO_TEN_FRAME_ARGUMENT)),
-        Some(value) if value == "skeletal-lod-1" => Ok(Some(SKELETAL_LOD_ONE_ARGUMENT)),
-        Some(value) if value == "animation-budget-1ms" => {
-            Ok(Some(ANIMATION_BUDGET_ONE_MS_ARGUMENT))
-        }
-        Some(_) => Err(PlatformError),
     }
 }
 
@@ -907,28 +871,6 @@ mod tests {
         assert_eq!(rendered[offset], executable.to_string_lossy());
         assert!(rendered[offset + 1].starts_with("-riotgamesapi-settings="));
         assert_eq!(rendered[offset + 2], "-riotgamesapi-patchline-id=PBE1");
-    }
-
-    #[test]
-    fn unreal_experiment_is_narrowly_allowlisted() {
-        assert_eq!(unreal_experiment_argument(None).unwrap(), None);
-        assert_eq!(
-            unreal_experiment_argument(Some(OsStr::new("uro-2"))).unwrap(),
-            Some(URO_TWO_FRAME_ARGUMENT)
-        );
-        assert_eq!(
-            unreal_experiment_argument(Some(OsStr::new("skeletal-lod-1"))).unwrap(),
-            Some(SKELETAL_LOD_ONE_ARGUMENT)
-        );
-        assert_eq!(
-            unreal_experiment_argument(Some(OsStr::new("uro-10"))).unwrap(),
-            Some(URO_TEN_FRAME_ARGUMENT)
-        );
-        assert_eq!(
-            unreal_experiment_argument(Some(OsStr::new("animation-budget-1ms"))).unwrap(),
-            Some(ANIMATION_BUDGET_ONE_MS_ARGUMENT)
-        );
-        assert!(unreal_experiment_argument(Some(OsStr::new("custom"))).is_err());
     }
 
     #[test]
