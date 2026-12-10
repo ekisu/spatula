@@ -641,7 +641,6 @@ pub struct NativeClientAdapter {
     storage: StorageLayout,
     runtime: RuntimeManager,
     source: Arc<UreqSource>,
-    external_wine_binary: Option<PathBuf>,
     evidence_log: PathBuf,
     settings_paths: ClientSettingsPaths,
     locale: String,
@@ -660,10 +659,6 @@ impl NativeClientAdapter {
     pub fn for_track(config: &RuntimeConfig, source: Arc<UreqSource>, track: ReleaseTrack) -> Self {
         let storage = config.storage.clone();
         Self {
-            external_wine_binary: config
-                .capabilities
-                .external_wine_binary()
-                .map(PathBuf::from),
             runtime: RuntimeManager::new(storage.clone()),
             source,
             evidence_log: config
@@ -1156,13 +1151,10 @@ fn validate_release_locale(locale: &str, available: &[String]) -> Result<(), Lau
 fn native_launch_configuration(
     client: &NativeClientAdapter,
 ) -> Result<LaunchConfiguration, ClientError> {
-    let binary = match &client.external_wine_binary {
-        Some(binary) => binary.clone(),
-        None => client
-            .runtime
-            .wine_binary()
-            .map_err(|_| client_failure(ClientFailure::RuntimeUnavailable))?,
-    };
+    let binary = client
+        .runtime
+        .wine_binary()
+        .map_err(|_| client_failure(ClientFailure::RuntimeUnavailable))?;
     Ok(LaunchConfiguration::linux_wine(
         binary,
         client.storage.wine_prefix(),
@@ -1185,15 +1177,13 @@ impl ClientReadiness for NativeClientAdapter {
     ) -> Result<(), LauncherError> {
         #[cfg(target_os = "linux")]
         {
-            if self.external_wine_binary.is_none() {
-                self.runtime.ensure_latest(
-                    self.source.as_ref(),
-                    self.source.as_ref(),
-                    cancellation,
-                    progress,
-                    None,
-                )?;
-            }
+            self.runtime.ensure_latest(
+                self.source.as_ref(),
+                self.source.as_ref(),
+                cancellation,
+                progress,
+                None,
+            )?;
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1209,9 +1199,7 @@ impl ClientReadiness for NativeClientAdapter {
     ) -> Result<(), LauncherError> {
         #[cfg(target_os = "linux")]
         {
-            if self.external_wine_binary.is_none() {
-                self.runtime.ensure_prefix(cancellation, progress, None)?;
-            }
+            self.runtime.ensure_prefix(cancellation, progress, None)?;
         }
         #[cfg(not(target_os = "linux"))]
         {

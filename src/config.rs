@@ -534,34 +534,20 @@ pub enum ConfigurationSource {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CapabilitySources {
-    external_wine_binary: Option<PathBuf>,
     launch_evidence: Option<PathBuf>,
 }
 
 impl CapabilitySources {
-    pub fn new(
-        external_wine_binary: Option<PathBuf>,
-        launch_evidence: Option<PathBuf>,
-    ) -> Result<Self, PreferencesFailure> {
-        for path in external_wine_binary.iter().chain(launch_evidence.iter()) {
+    pub fn new(launch_evidence: Option<PathBuf>) -> Result<Self, PreferencesFailure> {
+        if let Some(path) = &launch_evidence {
             validate_unicode_path(path)?;
             validate_root(path).map_err(|_| PreferencesFailure::UnsafePath)?;
         }
-        Ok(Self {
-            external_wine_binary,
-            launch_evidence,
-        })
+        Ok(Self { launch_evidence })
     }
 
     pub fn from_environment() -> Result<Self, PreferencesFailure> {
-        Self::new(
-            optional_environment_path("SPATULA_WINE_BINARY")?,
-            optional_environment_path("SPATULA_EVIDENCE_LOG")?,
-        )
-    }
-
-    pub fn external_wine_binary(&self) -> Option<&Path> {
-        self.external_wine_binary.as_deref()
+        Self::new(optional_environment_path("SPATULA_EVIDENCE_LOG")?)
     }
 
     pub fn launch_evidence(&self) -> Option<&Path> {

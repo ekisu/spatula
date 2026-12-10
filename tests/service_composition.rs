@@ -130,11 +130,8 @@ fn environment_adapter_requires_the_explicit_marker_and_one_data_root() {
             "SPATULA_INSTALL_ROOT",
             temporary.path().join("shared-installs"),
         );
-        std::env::set_var(
-            "SPATULA_WINE_BINARY",
-            temporary.path().join("external-wine/bin/wine"),
-        );
         for name in [
+            "SPATULA_WINE_BINARY",
             "SPATULA_MANAGED_ROOT",
             "SPATULA_CACHE_ROOT",
             "SPATULA_AUTH_PROFILE",
@@ -151,10 +148,6 @@ fn environment_adapter_requires_the_explicit_marker_and_one_data_root() {
         temporary.path().join("shared-installs")
     );
     assert_eq!(config.preferences.locale(), "pt_BR");
-    assert_eq!(
-        config.capabilities.external_wine_binary(),
-        Some(temporary.path().join("external-wine/bin/wine").as_path())
-    );
 
     unsafe {
         std::env::remove_var("SPATULA_LOCALE");

@@ -292,11 +292,8 @@ fn runtime_config_keeps_sources_inert_and_paths_consistent() {
     let temporary = TempDir::new().unwrap();
     let root = selected_root(&temporary);
     let preferences = LauncherPreferences::new(&root, "en_US").unwrap();
-    let capabilities = CapabilitySources::new(
-        Some(temporary.path().join("wine/bin/wine")),
-        Some(temporary.path().join("evidence/log.txt")),
-    )
-    .unwrap();
+    let capabilities =
+        CapabilitySources::new(Some(temporary.path().join("evidence/log.txt"))).unwrap();
     let config = RuntimeConfig::new(
         ConfigurationSource::Environment,
         preferences.clone(),
