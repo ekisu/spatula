@@ -82,7 +82,10 @@ Two narrow Linux/Wine-only compatibility settings are applied when starting
    The proxy never logs headers, query values, or bodies (starting before normal
    logger initialization), fails closed on unexpected responses or non-Boolean
    values, holds a cross-process launch lease, survives launcher handoff, and
-   exits once no processes remain in the managed prefix. Do not reintroduce
+   exits as soon as the session scope (below) is empty. After the game exits or
+   is stopped, the launcher stays in `Stopping…` until the prefix is idle and
+   the lease is free (bounded at 20 s), so an immediate relaunch does not hit a
+   process conflict. Do not reintroduce
    public Client Config rewrites or Vanguard emulation.
 
 ## Startup Supervision And Handoff
@@ -99,11 +102,33 @@ and exits.
 - If the bootstrap exits before a shipping process appears, supervision waits a
   30 s grace period (`BOOTSTRAP_HANDOFF_GRACE`) before failing.
 - Before handoff, timeout, cancellation, or failure terminates only the
-  operation-owned process tree. On Linux, `terminate_tree` signals the
-  bootstrap process group and processes with `WINEPREFIX=<managed-prefix>` in
-  `/proc/*/environ` (`SIGTERM`, 5 s drain, then `SIGKILL`) rather than calling
-  `wineserver -k` (which cannot see the server socket across `steam-run`'s
-  private `/tmp`).
+  operation-owned process tree (`SIGTERM`, 5 s drain, then `SIGKILL`).
+
+### Linux Session Scope
+
+Wine moves the shipping client, its CEF helpers, and wineserver out of the
+bootstrap's process group and session, so a process group cannot describe the
+game. On Linux the launch therefore runs inside a transient systemd user scope:
+
+```text
+systemd-run --user --scope --quiet --collect --slice=app.slice \
+  --unit=spatula-tft-<sha256(prefix)[..8]>.scope -- [steam-run] <wine> TFTClient.exe …
+```
+
+- `--scope` registers its own PID before `exec`, so every descendant, including
+  daemonized or `setsid` ones, stays in the scope's cgroup v2.
+- The unit name is derived from the managed prefix, so systemd refuses a second
+  concurrent session for that prefix; an empty scope is garbage-collected.
+- `cgroup.events` (`populated`) is the session's liveness: it drives the
+  client-config proxy's exit, the UI's `Stopping…` drain, and launch conflicts.
+  `Stop` and pre-handoff cleanup signal `cgroup.procs` and finish with
+  `cgroup.kill`. `wineserver -k` is not used because `steam-run`'s private
+  `/tmp` hides the server socket from other invocations.
+- A systemd user manager on a cgroup v2 host is required. Without it the launch
+  fails with `session_tracking_unavailable`; there is no fallback.
+- The `WINEPREFIX` scan of `/proc/*/environ` remains only as a pre-launch guard
+  against processes the launcher did not start in the scope (for example a
+  lingering `wineboot` from prefix preparation). It never stops processes.
 
 ## Opt-In Windows Client-Config Proxy
 

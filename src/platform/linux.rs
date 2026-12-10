@@ -17,6 +17,9 @@ use super::{
     HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport, validate_start_paths,
 };
 
+mod scope;
+pub use scope::{GameScope, ScopeUnavailable};
+
 const DLL_OVERRIDES: &str = "mscoree,mshtml=;d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n";
 const MAX_LOG_READ: u64 = 4 * 1024 * 1024;
 const SHIPPING_EXECUTABLE: &str = "TFTClient-Win64-Shipping.exe";
@@ -45,6 +48,7 @@ pub struct NativePlatform {
     started_at: Instant,
     children: BTreeMap<u32, Child>,
     preexisting_shipping: BTreeMap<u32, ()>,
+    scope: Option<GameScope>,
     handed_off: bool,
 }
 
@@ -65,6 +69,7 @@ impl NativePlatform {
             started_at: Instant::now(),
             children: BTreeMap::new(),
             preexisting_shipping: BTreeMap::new(),
+            scope: None,
             handed_off: false,
         })
     }
@@ -75,6 +80,7 @@ impl NativePlatform {
 
     fn command(
         &self,
+        scope: &GameScope,
         executable: &Path,
         working_directory: &Path,
         arguments: &LaunchArguments,
@@ -99,7 +105,7 @@ impl NativePlatform {
             return Err(PlatformError);
         }
 
-        let mut command = managed_wine_command(binary);
+        let mut command = managed_wine_command(scope, binary);
         command
             .arg(executable)
             .args(
@@ -159,14 +165,13 @@ fn client_stderr() -> Result<Stdio, PlatformError> {
     }
 }
 
-fn managed_wine_command(binary: &Path) -> Command {
+fn managed_wine_command(scope: &GameScope, binary: &Path) -> Command {
+    let mut command = scope.command();
     if program_on_path("steam-run") {
-        let mut command = Command::new("steam-run");
-        command.arg(binary);
-        command
-    } else {
-        Command::new(binary)
+        command.arg("steam-run");
     }
+    command.arg(binary);
+    command
 }
 
 fn program_on_path(program: &str) -> bool {
@@ -204,8 +209,16 @@ impl StartupPlatform for NativePlatform {
                 .into_iter()
                 .map(|pid| (pid, ()))
                 .collect();
+        let scope = GameScope::for_prefix(prefix).map_err(|error| {
+            log::error!("managed Wine client cannot be tracked: {error}");
+            PlatformError
+        })?;
+        if scope.is_populated() {
+            log::error!("managed Wine session scope is still active");
+            return Err(PlatformError);
+        }
         let child = self
-            .command(executable, working_directory, arguments)?
+            .command(&scope, executable, working_directory, arguments)?
             .spawn()
             .map_err(|error| {
                 log::error!("managed Wine client spawn failed: {error}");
@@ -213,6 +226,7 @@ impl StartupPlatform for NativePlatform {
             })?;
         let process = NativeProcess { pid: child.id() };
         self.children.insert(process.pid, child);
+        self.scope = Some(scope);
         Ok(process)
     }
 
@@ -277,37 +291,25 @@ impl StartupPlatform for NativePlatform {
 
     fn terminate_tree(&mut self, process: &Self::Process) -> Result<(), PlatformError> {
         let mut child = self.children.remove(&process.pid).ok_or(PlatformError)?;
-        let prefix = match &self.configuration.runtime {
-            LaunchRuntime::Wine { prefix, .. } => prefix.clone(),
-            LaunchRuntime::Native => return Err(PlatformError),
-        };
-        // The bootstrap's process group only covers the wine wrapper; Wine runs
-        // the shipping client and its CEF helpers in their own sessions. Lutris
-        // asks the prefix's wineserver to shut down every Wine process it owns,
-        // but `wineserver -k` finds its server socket under the sandbox's
-        // private /tmp and cannot reach a prefix launched by another steam-run
-        // invocation, so instead every process whose environment names this
-        // prefix is signalled directly.
+        let scope = self.scope.clone().ok_or(PlatformError)?;
+        // The bootstrap's process group only covers the systemd-run/wine
+        // wrapper; Wine runs the shipping client, its CEF helpers and
+        // wineserver in their own sessions. They all stay in the session's
+        // cgroup scope, which is signalled as a whole.
         let group = process.pid as i32;
         if unsafe { libc::kill(-group, libc::SIGTERM) } != 0 {
             log::debug!("terminate_tree: bootstrap group {group} not present");
         }
-        for pid in prefix_process_ids(&prefix) {
-            if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
-                log::debug!("terminate_tree: prefix process {pid} not present");
-            }
-        }
+        scope.signal(libc::SIGTERM);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let bootstrap_done = child.try_wait().map_err(|_| PlatformError)?.is_some();
-            if bootstrap_done && prefix_process_ids(&prefix).is_empty() {
+            if bootstrap_done && !scope.is_populated() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 let _ = unsafe { libc::kill(-group, libc::SIGKILL) };
-                for pid in prefix_process_ids(&prefix) {
-                    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-                }
+                scope.kill();
                 thread::Builder::new()
                     .name("spatula-process-reaper".to_string())
                     .spawn(move || {
@@ -352,21 +354,32 @@ impl Drop for NativePlatform {
         if self.handed_off || self.children.is_empty() {
             return;
         }
-        let prefix = match &self.configuration.runtime {
-            LaunchRuntime::Wine { prefix, .. } => prefix.clone(),
-            LaunchRuntime::Native => return,
-        };
         for pid in self.children.keys().copied() {
             let _ = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
         }
-        for pid in prefix_process_ids(&prefix) {
-            let _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if let Some(scope) = &self.scope {
+            scope.signal(libc::SIGTERM);
         }
     }
 }
 
 pub fn is_managed_prefix_running(prefix: &Path) -> bool {
     !shipping_process_ids(Path::new("/proc"), prefix, &launch_environment()).is_empty()
+}
+
+/// Whether anything still uses `prefix`: the launcher's session scope (game,
+/// CEF helpers, wineserver, Wine services) or any other process naming the
+/// prefix, such as a lingering `wineboot` from prefix preparation. A new launch
+/// must not share the prefix with either.
+pub fn managed_prefix_in_use(prefix: &Path) -> Result<bool, ScopeUnavailable> {
+    let scope = GameScope::for_prefix(prefix)?;
+    Ok(scope.is_populated() || !prefix_process_ids(prefix).is_empty())
+}
+
+/// Read-only hint for the UI; an untrackable host counts as idle because the
+/// launch itself reports that failure.
+pub fn is_managed_prefix_idle(prefix: &Path) -> bool {
+    !managed_prefix_in_use(prefix).unwrap_or(false)
 }
 
 /// Best-effort hint for whether a visible TFT window belonging to `prefix` has
@@ -543,7 +556,7 @@ fn x11_has_visible_tft_window(prefix_pids: &[u32]) -> bool {
             }
         }
 
-        // 2. Check WM_CLASS (works inside steam-run PID namespaces where _NET_WM_PID is local)
+        // 2. Check WM_CLASS (works when _NET_WM_PID is missing or does not match a host PID)
         let mut class_hint: xlib::XClassHint = unsafe { std::mem::zeroed() };
         let (mut res_name, mut res_class) = (String::new(), String::new());
         if unsafe { (xlib.XGetClassHint)(display, win, &mut class_hint) } != 0 {
@@ -623,30 +636,12 @@ fn window_matches_tft(res_name: &str, res_class: &str, title: &str) -> bool {
     class_hit || title_hit
 }
 
+/// Stops the launcher-started session: every process in its scope.
 pub fn stop_managed_prefix(prefix: &Path) -> Result<(), PlatformError> {
-    let pids = prefix_process_ids(prefix);
-    if pids.is_empty() {
-        return Ok(());
-    }
-    for pid in pids {
-        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
-            log::debug!("stop_managed_prefix: process {pid} not present");
-        }
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let remaining = prefix_process_ids(prefix);
-        if remaining.is_empty() {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            for pid in remaining {
-                let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            }
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    GameScope::for_prefix(prefix)
+        .map_err(|_| PlatformError)?
+        .terminate();
+    Ok(())
 }
 
 fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
@@ -865,16 +860,11 @@ mod tests {
         .unwrap()
         .into_launch_arguments();
 
-        let command = platform.command(&executable, &root, &arguments).unwrap();
-        let wrapped = program_on_path("steam-run");
-        assert_eq!(
-            command.get_program(),
-            if wrapped {
-                std::ffi::OsStr::new("steam-run")
-            } else {
-                wine.as_os_str()
-            }
-        );
+        let scope = scope::scope_at(&prefix, temporary.path(), "/manager");
+        let command = platform
+            .command(&scope, &executable, &root, &arguments)
+            .unwrap();
+        assert_eq!(command.get_program(), "systemd-run");
         let env = command
             .get_envs()
             .map(|(key, value)| {
@@ -900,7 +890,20 @@ mod tests {
             .get_args()
             .map(|value| value.to_string_lossy())
             .collect::<Vec<_>>();
-        let offset = usize::from(wrapped);
+        let separator = rendered.iter().position(|arg| arg == "--").unwrap();
+        assert!(rendered[..separator].contains(&"--scope".into()));
+        assert!(
+            rendered[..separator]
+                .iter()
+                .any(|arg| arg.starts_with("--unit=spatula-tft-"))
+        );
+        let mut offset = separator + 1;
+        if program_on_path("steam-run") {
+            assert_eq!(rendered[offset], "steam-run");
+            offset += 1;
+        }
+        assert_eq!(rendered[offset], wine.to_string_lossy());
+        offset += 1;
         assert_eq!(rendered[offset], executable.to_string_lossy());
         assert!(rendered[offset + 1].starts_with("-riotgamesapi-settings="));
         assert_eq!(rendered[offset + 2], "-riotgamesapi-patchline-id=PBE1");
@@ -939,6 +942,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let outside = temporary.path().join("TFTClient.exe");
         fs::write(&outside, b"client").unwrap();
+        let prefix_for_scope = prefix.clone();
         let platform = NativePlatform::new(LaunchConfiguration::linux_wine(
             wine,
             prefix,
@@ -957,7 +961,12 @@ mod tests {
         )
         .unwrap()
         .into_launch_arguments();
-        assert!(platform.command(&outside, &root, &arguments).is_err());
+        let scope = scope::scope_at(&prefix_for_scope, temporary.path(), "/manager");
+        assert!(
+            platform
+                .command(&scope, &outside, &root, &arguments)
+                .is_err()
+        );
     }
 
     #[test]

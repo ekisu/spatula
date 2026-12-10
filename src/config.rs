@@ -446,6 +446,10 @@ impl StorageLayout {
         self.data_root.join("client")
     }
 
+    pub fn client_launch_lease(&self) -> PathBuf {
+        self.client().join(".launch.lock")
+    }
+
     pub fn client_persistence(&self) -> PathBuf {
         self.client().join("persistence")
     }

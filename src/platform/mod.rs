@@ -9,7 +9,8 @@ mod windows;
 pub use browser::{EmbeddedBrowserBroker, is_embedded_browser_invocation, run_embedded_browser};
 #[cfg(target_os = "linux")]
 pub use linux::{
-    NativePlatform, NativeProcess, is_managed_prefix_running, is_managed_prefix_window_visible,
+    GameScope, NativePlatform, NativeProcess, ScopeUnavailable, is_managed_prefix_idle,
+    is_managed_prefix_running, is_managed_prefix_window_visible, managed_prefix_in_use,
     stop_managed_prefix,
 };
 #[cfg(windows)]

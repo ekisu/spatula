@@ -821,6 +821,24 @@ pub fn is_managed_game_running(config: &RuntimeConfig, track: ReleaseTrack) -> b
     }
 }
 
+/// Whether the previous game session fully released the managed runtime: no
+/// process remains in it and the client-config proxy dropped the launch lease.
+/// Until then a new launch would fail with a process conflict.
+pub fn is_managed_game_session_drained(config: &RuntimeConfig, track: ReleaseTrack) -> bool {
+    if !crate::client::launch_lease_is_free(&config.storage.client_launch_lease()) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = track;
+        crate::platform::is_managed_prefix_idle(&config.storage.wine_prefix())
+    }
+    #[cfg(windows)]
+    {
+        !is_managed_game_running(config, track)
+    }
+}
+
 pub fn is_managed_game_window_visible(config: &RuntimeConfig, track: ReleaseTrack) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1222,6 +1240,11 @@ impl ClientReadiness for NativeClientAdapter {
         }
         #[cfg(target_os = "linux")]
         let proxy_runtime = self.storage.wine_prefix();
+        // Without a systemd user scope the client cannot be tracked or stopped
+        // as a whole; refuse before starting the proxy.
+        #[cfg(target_os = "linux")]
+        crate::platform::GameScope::for_prefix(&proxy_runtime)
+            .map_err(|_| client_failure(ClientFailure::SessionTrackingUnavailable))?;
         #[cfg(all(windows, feature = "windows-client-config-proxy"))]
         let proxy_runtime = self.storage.installs();
         #[cfg(any(
@@ -1230,7 +1253,7 @@ impl ClientReadiness for NativeClientAdapter {
         ))]
         let proxy = ClientConfigProxy::start(
             &proxy_runtime,
-            &self.storage.client().join(".launch.lock"),
+            &self.storage.client_launch_lease(),
             self.track.channel(),
         )
         .map_err(|failure| match failure {
@@ -1240,7 +1263,9 @@ impl ClientReadiness for NativeClientAdapter {
             }
         })?;
         #[cfg(target_os = "linux")]
-        if ClientConfigProxy::prefix_in_use(&proxy_runtime) {
+        if crate::platform::managed_prefix_in_use(&proxy_runtime)
+            .map_err(|_| client_failure(ClientFailure::SessionTrackingUnavailable))?
+        {
             return Err(client_failure(ClientFailure::ProcessConflict));
         }
         #[cfg(all(windows, feature = "windows-client-config-proxy"))]

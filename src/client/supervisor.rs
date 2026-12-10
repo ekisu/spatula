@@ -80,6 +80,8 @@ pub enum ClientFailure {
     RuntimeUnavailable,
     #[error("Another client is already using the managed runtime.")]
     ProcessConflict,
+    #[error("A systemd user session is required to run the TFT client on Linux.")]
+    SessionTrackingUnavailable,
     #[error("The managed installation is not current.")]
     InstallationNotCurrent,
     #[error("An unfinished install transaction needs recovery.")]

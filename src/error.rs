@@ -46,6 +46,8 @@ pub enum FailureCode {
     MissingPrerequisite,
     #[error("The client runtime is not available.")]
     RuntimeUnavailable,
+    #[error("A systemd user session is required to run TFT on Linux.")]
+    SessionTrackingUnavailable,
     #[error("Another launcher operation is already running.")]
     ProcessConflict,
     #[error("The managed installation is not current.")]
@@ -68,6 +70,7 @@ impl FailureCode {
             Self::Filesystem => "filesystem_failure",
             Self::MissingPrerequisite => "missing_prerequisite",
             Self::RuntimeUnavailable => "runtime_unavailable",
+            Self::SessionTrackingUnavailable => "session_tracking_unavailable",
             Self::ProcessConflict => "process_conflict",
             Self::InstallationNotCurrent => "installation_not_current",
             Self::Startup => "startup_failure",
@@ -85,7 +88,9 @@ impl FailureCode {
             Self::Authentication => RecoveryAction::SignInAgain,
             Self::Filesystem => RecoveryAction::CheckFilesystem,
             Self::MissingPrerequisite => RecoveryAction::InstallPrerequisite,
-            Self::RuntimeUnavailable => RecoveryAction::InstallPrerequisite,
+            Self::RuntimeUnavailable | Self::SessionTrackingUnavailable => {
+                RecoveryAction::InstallPrerequisite
+            }
             Self::ProcessConflict => RecoveryAction::CloseConflictingProcess,
             Self::InstallationNotCurrent => RecoveryAction::RecoverInstallation,
             Self::Startup => RecoveryAction::RestartClient,

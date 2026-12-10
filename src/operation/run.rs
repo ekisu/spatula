@@ -1565,6 +1565,7 @@ fn map_client_error(error: ClientError) -> LauncherError {
     let code = match error.failure {
         ClientFailure::Cancelled => FailureCode::Cancelled,
         ClientFailure::RuntimeUnavailable => FailureCode::RuntimeUnavailable,
+        ClientFailure::SessionTrackingUnavailable => FailureCode::SessionTrackingUnavailable,
         ClientFailure::ProcessConflict => FailureCode::ProcessConflict,
         ClientFailure::InstallationNotCurrent => FailureCode::InstallationNotCurrent,
         ClientFailure::UnresolvedTransaction => FailureCode::UnresolvedTransaction,

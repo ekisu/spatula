@@ -21,7 +21,8 @@ use crate::operation::{
 use crate::services::{
     build_account_operation_service, build_account_setup_service, client_log_directory,
     has_game_window_opened_in_log, has_saved_session, is_managed_game_running,
-    is_managed_game_window_visible, runtime_config_from_environment, stop_managed_game,
+    is_managed_game_session_drained, is_managed_game_window_visible,
+    runtime_config_from_environment, stop_managed_game,
 };
 use crate::updater::{
     HealthReport, InstallationHealth, LocalInstallInspection, LocalInstallStatus,
@@ -149,6 +150,41 @@ pub enum AccountSetup {
         cancellation: CancellationToken,
     },
     Confirmed,
+}
+
+/// Upper bound for waiting on Wine shutdown plus the proxy's exit grace after
+/// the game is gone; past it the launcher returns to idle and a launch reports
+/// the conflict as before.
+const SESSION_DRAIN_LIMIT: Duration = Duration::from_secs(20);
+const SESSION_DRAIN_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainOutcome {
+    Drained,
+    TimedOut,
+    Resumed,
+}
+
+/// Blocks (off the UI thread) until the previous session released the managed
+/// runtime. With `watch_resume`, returns early if the game process reappears.
+fn wait_for_session_drain(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+    watch_resume: bool,
+) -> DrainOutcome {
+    let deadline = Instant::now() + SESSION_DRAIN_LIMIT;
+    loop {
+        if is_managed_game_session_drained(config, track) {
+            return DrainOutcome::Drained;
+        }
+        if watch_resume && is_managed_game_running(config, track) {
+            return DrainOutcome::Resumed;
+        }
+        if Instant::now() >= deadline {
+            return DrainOutcome::TimedOut;
+        }
+        std::thread::sleep(SESSION_DRAIN_POLL);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -548,6 +584,27 @@ impl LauncherState {
                     std::thread::sleep(poll);
                     let running = is_managed_game_running(&config, track);
                     if !running && Instant::now() >= grace_until {
+                        // The game closed, but Wine and the client-config proxy
+                        // still hold the managed runtime for a few seconds. Stay
+                        // in "Stopping…" until it is released so Play cannot hit
+                        // a process conflict.
+                        handle.update(move |state, _| {
+                            if let Some(game) = state.running_game.as_mut()
+                                && game.monitor_generation == monitor_gen
+                            {
+                                game.stopping = true;
+                            }
+                        });
+                        if wait_for_session_drain(&config, track, true) == DrainOutcome::Resumed {
+                            handle.update(move |state, _| {
+                                if let Some(game) = state.running_game.as_mut()
+                                    && game.monitor_generation == monitor_gen
+                                {
+                                    game.stopping = false;
+                                }
+                            });
+                            continue;
+                        }
                         handle.update(move |state, _| {
                             if state
                                 .running_game
@@ -684,6 +741,7 @@ impl LauncherState {
             .name("spatula-stop-game".to_owned())
             .spawn(move || {
                 let _ = stop_managed_game(&config, track);
+                let _ = wait_for_session_drain(&config, track, false);
                 handle.update(move |state, _| {
                     if state
                         .running_game

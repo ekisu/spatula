@@ -10,6 +10,7 @@ mod supervisor;
     target_os = "linux",
     all(windows, feature = "windows-client-config-proxy")
 ))]
+pub(crate) use config_proxy::launch_lease_is_free;
 pub use config_proxy::run_client_config_proxy_if_invoked;
 #[cfg(any(
     target_os = "linux",

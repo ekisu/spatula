@@ -3,8 +3,6 @@ use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "linux")]
-use std::os::unix::ffi::OsStrExt;
-#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
@@ -33,7 +31,12 @@ const PLAYER_PATH: &str = "/api/v1/config/player";
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_START_GRACE: Duration = Duration::from_secs(180);
-const CLIENT_EXIT_GRACE: Duration = Duration::from_secs(30);
+// On Linux the session scope's cgroup is exact (wineserver included), so the
+// lease is released as soon as it empties. Windows polls process images.
+#[cfg(target_os = "linux")]
+const CLIENT_EXIT_GRACE: Duration = Duration::ZERO;
+#[cfg(windows)]
+const CLIENT_EXIT_GRACE: Duration = Duration::from_secs(3);
 const PLAYER_POLICY_KEYS: [&str; 4] = [
     "tft.client_settings.vanguard.required",
     "tft.client_settings.vanguard.netrequired",
@@ -198,11 +201,6 @@ impl ClientConfigProxy {
             .map_err(|_| ProxyError::Persistence)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn prefix_in_use(prefix: &Path) -> bool {
-        !prefix_process_ids(prefix).is_empty()
-    }
-
     #[cfg(windows)]
     pub(crate) fn managed_installations_in_use(installs: &Path) -> Result<bool, ProxyError> {
         windows::managed_installations_in_use(installs)
@@ -275,6 +273,10 @@ fn run_proxy(prefix: &Path, lease_path: &Path, channel: TftChannel) -> i32 {
         return 1;
     }
 
+    #[cfg(target_os = "linux")]
+    let Ok(scope) = crate::platform::GameScope::for_prefix(prefix) else {
+        return 1;
+    };
     let agent = proxy_agent();
     let started = Instant::now();
     let mut client_seen = false;
@@ -286,7 +288,7 @@ fn run_proxy(prefix: &Path, lease_path: &Path, channel: TftChannel) -> i32 {
             Err(_) => return 1,
         }
         #[cfg(target_os = "linux")]
-        let in_use = ClientConfigProxy::prefix_in_use(prefix);
+        let in_use = scope.is_populated();
         #[cfg(windows)]
         let in_use = match ClientConfigProxy::managed_installations_in_use(prefix) {
             Ok(in_use) => in_use,
@@ -491,6 +493,13 @@ fn valid_managed_path(path: &Path) -> bool {
             .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
+/// Whether no proxy currently holds the shared launch lease. The probe takes and
+/// immediately releases the lease; an unusable lease path counts as free so this
+/// read-only hint never blocks the UI (the launch itself still acquires it).
+pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
+    !matches!(open_launch_lease(path), Err(ProxyError::Conflict))
+}
+
 #[cfg(target_os = "linux")]
 fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
     let file = OpenOptions::new()
@@ -519,34 +528,6 @@ fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
 #[cfg(windows)]
 fn open_launch_lease(path: &Path) -> Result<File, ProxyError> {
     windows::open_launch_lease(path)
-}
-
-#[cfg(target_os = "linux")]
-fn prefix_process_ids(prefix: &Path) -> Vec<u32> {
-    let expected = prefix.as_os_str().as_bytes();
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|value| value.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(environment) = fs::read(format!("/proc/{pid}/environ")) else {
-            continue;
-        };
-        if environment
-            .split(|&byte| byte == 0)
-            .any(|variable| variable.strip_prefix(b"WINEPREFIX=") == Some(expected))
-        {
-            found.push(pid);
-        }
-    }
-    found
 }
 
 fn stop_child(child: &mut Child) {
@@ -703,5 +684,20 @@ mod tests {
         ));
         drop(first);
         assert!(open_launch_lease(&path).is_ok());
+    }
+
+    #[test]
+    fn launch_lease_probe_reports_a_held_lease_and_releases_its_own() {
+        let temporary = TempDir::new().unwrap();
+        let path = temporary.path().join("launch.lock");
+        assert!(launch_lease_is_free(&path));
+        // The probe must not keep the lease after returning.
+        let held = open_launch_lease(&path).unwrap();
+        assert!(!launch_lease_is_free(&path));
+        drop(held);
+        assert!(launch_lease_is_free(&path));
+        assert!(launch_lease_is_free(
+            &temporary.path().join("missing/launch.lock")
+        ));
     }
 }
