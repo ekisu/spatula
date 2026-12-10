@@ -1207,11 +1207,20 @@ fn ensure_prefix_directory(path: &Path) -> Result<(), LauncherError> {
     }
 }
 
+/// Runs wineboot, then waits for the prefix's wineserver (and the Wine services it
+/// keeps alive) to exit, so a launch right after preparation does not find the
+/// prefix still in use. One `steam-run` invocation: its private /tmp holds the
+/// server socket `wineserver -w` must reach.
+#[cfg(target_os = "linux")]
+const WINEBOOT_AND_WAIT: &str = r#""$1" wineboot -u; status=$?; "$2" -w; exit $status"#;
+
 #[cfg(target_os = "linux")]
 fn prefix_bootstrap_command(wine: &Path, prefix: &Path) -> std::process::Command {
-    let mut command = managed_wine_command(wine);
+    let mut command = managed_wine_command(Path::new("sh"));
     command
-        .args(["wineboot", "-u"])
+        .args(["-c", WINEBOOT_AND_WAIT, "sh"])
+        .arg(wine)
+        .arg(wine.with_file_name("wineserver"))
         // Prefix setup is shared by Live and PBE; neither install is required.
         .current_dir(prefix)
         .env("WINEPREFIX", prefix)
@@ -1441,13 +1450,13 @@ fn expected_drive_link(path: &Path, target: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn managed_wine_command(wine: &Path) -> Command {
+fn managed_wine_command(program: &Path) -> Command {
     if program_on_path("steam-run") {
         let mut command = Command::new("steam-run");
-        command.arg(wine);
+        command.arg(program);
         command
     } else {
-        Command::new(wine)
+        Command::new(program)
     }
 }
 
@@ -1605,8 +1614,20 @@ mod tests {
         let root = TempDir::new().unwrap();
         let prefix = root.path().join("wine/prefix");
         fs::create_dir_all(&prefix).unwrap();
-        let command = prefix_bootstrap_command(&root.path().join("wine/runtime/bin/wine"), &prefix);
+        let wine = root.path().join("wine/runtime/bin/wine");
+        let command = prefix_bootstrap_command(&wine, &prefix);
         assert_eq!(command.get_current_dir(), Some(prefix.as_path()));
+        let args: Vec<_> = command.get_args().collect();
+        let tail = &args[args.len() - 5..];
+        assert_eq!(
+            tail[..3],
+            ["-c", WINEBOOT_AND_WAIT, "sh"].map(std::ffi::OsStr::new)
+        );
+        assert_eq!(tail[3], wine.as_os_str());
+        assert_eq!(
+            tail[4],
+            root.path().join("wine/runtime/bin/wineserver").as_os_str()
+        );
         assert!(!root.path().join("installs/pbe").exists());
         assert!(
             command
