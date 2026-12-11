@@ -466,6 +466,7 @@ mod tests {
 
         fn reconcile(
             &self,
+            _download_workers: usize,
             _cancellation: &CancellationToken,
             _progress: &mut dyn FnMut(OperationProgress),
             _timings: Option<&mut ReconcileTimings>,

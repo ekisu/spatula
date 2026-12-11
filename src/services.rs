@@ -9,7 +9,7 @@ use url::Url;
 use crate::auth::{
     AccountIdentity, AccountIdentityStore, AccountRegionObservation, AuthorizationBroker,
     AuthorizationFailure, AuthorizationKey, OpaqueBrowserProfile, account_region_from_userinfo,
-    acquire_authorization, acquire_identity, acquire_identity_credentials,
+    acquire_authorization, acquire_identity_credentials,
 };
 use crate::channel::ReleaseTrack;
 use crate::client::{
@@ -34,8 +34,8 @@ use crate::runtime::{
 };
 use crate::updater::{
     ContentSource, HealthReport, ManifestAuthenticator, MetadataResponse, PinnedRmanKey,
-    PublicMetadataSource, RangeResponse, ReconcileTimings, ReleaseInspector, Updater,
-    inspect_local_install_for,
+    PublicMetadataSource, RangeResponse, ReconcileResources, ReconcileTimings, ReleaseInspector,
+    SystemSpace, Updater, inspect_local_install_for,
 };
 
 const BUNDLE_HOST: &str = "teamfighttactics.secure.dyn.riotcdn.net";
@@ -453,33 +453,21 @@ impl OperationTarget for AuthenticatedUpdateTarget {
 
     fn reconcile(
         &self,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-        timings: Option<&mut ReconcileTimings>,
-    ) -> Result<HealthReport, LauncherError> {
-        self.updater_with_manifest()?.reconcile(
-            self.source.as_ref(),
-            cancellation,
-            progress,
-            timings,
-        )
-    }
-
-    fn reconcile_with_download_workers(
-        &self,
         download_workers: usize,
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
         timings: Option<&mut ReconcileTimings>,
     ) -> Result<HealthReport, LauncherError> {
-        self.updater_with_manifest()?
-            .reconcile_with_download_workers(
-                self.source.as_ref(),
+        self.updater_with_manifest()?.reconcile(
+            ReconcileResources {
+                source: self.source.as_ref(),
+                space: &SystemSpace,
                 download_workers,
-                cancellation,
-                progress,
-                timings,
-            )
+            },
+            cancellation,
+            progress,
+            timings,
+        )
     }
 
     fn verify(
@@ -501,12 +489,12 @@ impl OperationTarget for AuthenticatedUpdateTarget {
     }
 }
 
-pub struct BrokerOperationAuthorizer {
+struct BrokerOperationAuthorizer {
     broker: Arc<dyn AuthorizationBroker>,
     profile: OpaqueBrowserProfile,
     timeout: Duration,
     store: AccountIdentityStore,
-    expected_account: Option<(AccountIdentity, ReleaseTrack)>,
+    expected_account: Option<(String, ReleaseTrack)>,
 }
 
 impl BrokerOperationAuthorizer {
@@ -532,6 +520,13 @@ impl OperationAuthorizer for BrokerOperationAuthorizer {
         cancellation: &CancellationToken,
         on_visible: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<OperationAuthorization, AuthorizationFailure> {
+        // Speculative inspection and account setup have no confirmed identity.
+        let (expected, track) =
+            self.expected_account
+                .as_ref()
+                .ok_or(AuthorizationFailure::Identity(
+                    crate::auth::IdentityFailure::MissingClaims,
+                ))?;
         let key = acquire_authorization(
             self.broker.as_ref(),
             &self.profile,
@@ -539,47 +534,24 @@ impl OperationAuthorizer for BrokerOperationAuthorizer {
             cancellation,
             on_visible,
         )?;
-        if let Some((expected, track)) = &self.expected_account {
-            // The launch browser may have asked the user to sign in again.
-            // Check its resulting session before handing the code to TFTClient.
-            let (identity, observation) = observe_account(
-                self.broker.as_ref(),
-                &self.profile,
-                self.timeout.min(Duration::from_secs(60)),
-                cancellation,
-                false,
-            )
-            .map_err(|_| {
-                AuthorizationFailure::Identity(crate::auth::IdentityFailure::MissingClaims)
-            })?;
-            if identity.account_id != expected.account_id
-                || release_track_from_observation(&observation).ok() != Some(*track)
-            {
-                return Err(AuthorizationFailure::Identity(
-                    crate::auth::IdentityFailure::MissingClaims,
-                ));
-            }
-        }
-        Ok(Box::new(key))
-    }
-
-    fn identity(
-        &self,
-        cancellation: &CancellationToken,
-    ) -> Result<AccountIdentity, AuthorizationFailure> {
-        if let Some((identity, _)) = &self.expected_account {
-            return Ok(identity.clone());
-        }
-        let identity = acquire_identity(
+        // The launch browser may have asked the user to sign in again.
+        // Check its resulting session before handing the code to TFTClient.
+        let (identity, observation) = observe_account(
             self.broker.as_ref(),
             &self.profile,
             self.timeout.min(Duration::from_secs(60)),
             cancellation,
-        )?;
-        if let Err(failure) = self.store.save(&identity) {
-            log::warn!("could not persist account identity: {failure}");
+            false,
+        )
+        .map_err(|_| AuthorizationFailure::Identity(crate::auth::IdentityFailure::MissingClaims))?;
+        if &identity.account_id != expected
+            || release_track_from_observation(&observation).ok() != Some(*track)
+        {
+            return Err(AuthorizationFailure::Identity(
+                crate::auth::IdentityFailure::MissingClaims,
+            ));
         }
-        Ok(identity)
+        Ok(Box::new(key))
     }
 
     fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
@@ -1048,7 +1020,9 @@ fn build_operation_service_inner(
         Duration::from_secs(300),
         account_store,
     );
-    authorizer.expected_account = confirmed_account.clone().map(|identity| (identity, track));
+    authorizer.expected_account = confirmed_account
+        .as_ref()
+        .map(|identity| (identity.account_id.clone(), track));
     build_operation_service_with_components(
         config,
         track,
@@ -1387,6 +1361,31 @@ fn map_body_error(error: ureq::Error) -> LauncherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_service_cannot_open_a_launch_browser() {
+        struct UnexpectedBrowser;
+        impl AuthorizationBroker for UnexpectedBrowser {
+            fn authorize(
+                &self,
+                _: crate::auth::BrokerRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<crate::auth::CallbackNavigation, crate::auth::BrokerFailure> {
+                panic!("launch needs an account confirmed by the current session");
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let authorizer = BrokerOperationAuthorizer::new(
+            Arc::new(UnexpectedBrowser),
+            OpaqueBrowserProfile::new(temp.path().join("profile"), &[]).unwrap(),
+            Duration::from_secs(1),
+            AccountIdentityStore::new(temp.path().join("account.json")),
+        );
+        assert!(matches!(
+            authorizer.authorize(&CancellationToken::new(), None),
+            Err(AuthorizationFailure::Identity(_))
+        ));
+    }
 
     #[test]
     fn content_range_parser_is_exact() {

@@ -18,7 +18,6 @@ pub enum OperationRequest {
     Repair,
     Update,
     Launch,
-    SignIn,
     ClearSignInData,
 }
 
@@ -32,7 +31,6 @@ impl OperationRequest {
             Self::Repair => "Repair",
             Self::Update => "Update",
             Self::Launch => "Launch",
-            Self::SignIn => "Sign in",
             Self::ClearSignInData => "Clear sign-in data",
         }
     }

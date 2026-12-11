@@ -152,7 +152,12 @@ fn repeat_old_to_current_update() -> Result<()> {
         expected_version = Some(version.clone());
         let mut timings = ReconcileTimings::default();
         let reconcile_started = Instant::now();
-        let health = target.reconcile(&cancellation, &mut |_| {}, Some(&mut timings))?;
+        let health = target.reconcile(
+            spatula::updater::DEFAULT_DOWNLOAD_WORKERS,
+            &cancellation,
+            &mut |_| {},
+            Some(&mut timings),
+        )?;
         let reconcile = reconcile_started.elapsed();
         let total = started.elapsed();
         assert_eq!(health.classification, InstallationHealth::Current);

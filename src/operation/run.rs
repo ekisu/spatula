@@ -63,21 +63,11 @@ pub trait OperationTarget: Send + Sync {
 
     fn reconcile(
         &self,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-        timings: Option<&mut ReconcileTimings>,
-    ) -> Result<HealthReport, LauncherError>;
-
-    fn reconcile_with_download_workers(
-        &self,
         download_workers: usize,
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
         timings: Option<&mut ReconcileTimings>,
-    ) -> Result<HealthReport, LauncherError> {
-        let _ = download_workers;
-        self.reconcile(cancellation, progress, timings)
-    }
+    ) -> Result<HealthReport, LauncherError>;
 }
 
 pub trait TargetResolver: Send + Sync {
@@ -97,19 +87,6 @@ pub trait OperationAuthorizer: Send + Sync {
 
     fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
         Err(LauncherError::of(FailureCode::MissingPrerequisite))
-    }
-
-    /// Best-effort identity read for the current session. The default is
-    /// unavailable so operations treat it as optional; a real authorizer returns
-    /// the account of the logged-in session without revealing a login window.
-    fn identity(
-        &self,
-        cancellation: &CancellationToken,
-    ) -> Result<AccountIdentity, AuthorizationFailure> {
-        let _ = cancellation;
-        Err(AuthorizationFailure::Broker(
-            crate::auth::BrokerFailure::Unavailable,
-        ))
     }
 }
 
@@ -495,66 +472,6 @@ fn orchestrate(
     dependencies: &Dependencies,
 ) -> Result<(), LauncherError> {
     cancellation.check()?;
-    if request == OperationRequest::SignIn {
-        let progress = ProgressAggregator::new(request);
-        send_phase_with_progress(
-            id,
-            request,
-            OperationPhase::AcquiringAuthorization,
-            None,
-            &progress,
-            events,
-        );
-        let on_visible = {
-            let events = events.clone();
-            move || {
-                let _ = events.send(RunEvent::snapshot(OperationSnapshot {
-                    operation_id: Some(id),
-                    request: Some(request),
-                    phase: OperationPhase::AcquiringAuthorization,
-                    progress: None,
-                    failure: None,
-                    health: None,
-                    local_installation: None,
-                    current_release_version: None,
-                    account: None,
-                }));
-            }
-        };
-        let authorization = dependencies
-            .authorizer
-            .as_deref()
-            .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?
-            .authorize(cancellation, Some(Box::new(on_visible)))
-            .map_err(map_authorization_failure)
-            .map_err(|failure| cancelled_or(cancellation, failure))?;
-        cancellation.check()?;
-        if let Some(authorizer) = dependencies.authorizer.as_deref()
-            && let Ok(identity) = authorizer.identity(cancellation)
-        {
-            publish_account(
-                id,
-                request,
-                OperationPhase::AcquiringAuthorization,
-                identity,
-                None,
-                events,
-            );
-        }
-        drop(authorization);
-        let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
-            operation_id: Some(id),
-            request: Some(request),
-            phase: OperationPhase::Completed,
-            progress: None,
-            failure: None,
-            health: None,
-            local_installation: None,
-            current_release_version: None,
-            account: None,
-        })));
-        return Ok(());
-    }
     if request == OperationRequest::ClearSignInData {
         let progress = ProgressAggregator::new(request);
         send_phase_with_progress(
@@ -635,6 +552,7 @@ fn orchestrate(
                 id,
                 request,
                 target.as_ref(),
+                crate::updater::DEFAULT_DOWNLOAD_WORKERS,
                 cancellation,
                 events,
                 &mut progress,
@@ -717,7 +635,7 @@ fn orchestrate(
                 &mut progress,
             )?;
         }
-        OperationRequest::SignIn | OperationRequest::ClearSignInData => {
+        OperationRequest::ClearSignInData => {
             unreachable!("handled before target resolution")
         }
     }
@@ -780,11 +698,11 @@ fn resolve_and_reconcile_while_acquiring_runtime(
         });
         let reconcile =
             resolve(id, request, resolver, cancellation, events, progress).and_then(|target| {
-                reconcile_with_download_workers(
+                reconcile(
                     id,
                     request,
                     target.as_ref(),
-                    3,
+                    crate::updater::DEFAULT_DOWNLOAD_WORKERS - 1,
                     cancellation,
                     events,
                     progress,
@@ -810,7 +728,7 @@ fn resolve_and_reconcile_while_acquiring_runtime(
     })
 }
 
-fn reconcile_with_download_workers(
+fn reconcile(
     id: OperationId,
     request: OperationRequest,
     target: &dyn OperationTarget,
@@ -836,7 +754,7 @@ fn reconcile_with_download_workers(
             progress,
         );
         target
-            .reconcile_with_download_workers(download_workers, cancellation, &mut publisher, None)
+            .reconcile(download_workers, cancellation, &mut publisher, None)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
     cancellation.check()?;
@@ -884,46 +802,6 @@ fn prepare_runtime(
             .map_err(|failure| cancelled_or(cancellation, failure))?;
     }
     cancellation.check()
-}
-
-fn reconcile(
-    id: OperationId,
-    request: OperationRequest,
-    target: &dyn OperationTarget,
-    cancellation: &CancellationToken,
-    events: &EventSender,
-    progress: &mut ProgressAggregator,
-) -> Result<HealthReport, LauncherError> {
-    send_phase_with_progress(
-        id,
-        request,
-        OperationPhase::ReconcilingInstallation,
-        None,
-        progress,
-        events,
-    );
-    let health = {
-        let mut publisher = progress_publisher(
-            id,
-            request,
-            OperationPhase::ReconcilingInstallation,
-            events,
-            progress,
-        );
-        target
-            .reconcile(cancellation, &mut publisher, None)
-            .map_err(|failure| cancelled_or(cancellation, failure))?
-    };
-    cancellation.check()?;
-    send_phase_with_progress(
-        id,
-        request,
-        OperationPhase::ReconcilingInstallation,
-        Some(health.clone()),
-        progress,
-        events,
-    );
-    Ok(health)
 }
 
 fn inspect(
@@ -1088,41 +966,15 @@ fn launch(
             completed: 0,
             total: Some(2),
         });
-        // Presentation uses a separate browser flow, not the one-use launch code.
-        // Join it before retrying authorization or releasing the operation/profile.
-        let (result, identity) = thread::scope(|scope| {
-            let identity = scope.spawn(|| {
-                let started = Instant::now();
-                let result = authorizer.identity(cancellation);
-                log::info!(
-                    "operation {id}: account refresh elapsed: {:?}",
-                    started.elapsed()
-                );
-                result
-            });
-            let started = Instant::now();
-            let result =
-                client.launch_and_supervise(authorization, health, cancellation, &mut supervising);
-            log::info!(
-                "operation {id}: client startup elapsed: {:?}",
-                started.elapsed()
-            );
-            (result, identity.join().ok().and_then(Result::ok))
-        });
-        if let Some(identity) = identity {
-            publish_account(
-                id,
-                request,
-                OperationPhase::SupervisingStartup,
-                identity,
-                Some(health.clone()),
-                events,
-            );
-        }
+        let started = Instant::now();
+        let result =
+            client.launch_and_supervise(authorization, health, cancellation, &mut supervising);
+        log::info!(
+            "operation {id}: client startup elapsed: {:?}",
+            started.elapsed()
+        );
         match result {
             Ok(()) => {
-                // Success means the client was handed off. Cancellation while
-                // joining presentation must not relabel that running client.
                 let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
                     operation_id: Some(id),
                     request: Some(request),
@@ -1328,7 +1180,7 @@ impl ProgressAggregator {
                     15,
                 ),
             ],
-            OperationRequest::SignIn | OperationRequest::ClearSignInData => &[],
+            OperationRequest::ClearSignInData => &[],
         };
         let total_weight = weights
             .iter()
@@ -1404,28 +1256,6 @@ impl ProgressAggregator {
             total: Some(PROGRESS_SCALE),
         }
     }
-}
-
-fn publish_account(
-    id: OperationId,
-    request: OperationRequest,
-    phase: OperationPhase,
-    identity: AccountIdentity,
-    health: Option<HealthReport>,
-    events: &EventSender,
-) {
-    log::info!("operation {id}: account presentation refreshed");
-    let _ = events.send(RunEvent::snapshot(OperationSnapshot {
-        operation_id: Some(id),
-        request: Some(request),
-        phase,
-        progress: None,
-        failure: None,
-        health,
-        local_installation: None,
-        current_release_version: None,
-        account: Some(identity),
-    }));
 }
 
 fn send_phase_with_progress(
@@ -1636,15 +1466,6 @@ mod tests {
         }
 
         fn reconcile(
-            &self,
-            cancellation: &CancellationToken,
-            progress: &mut dyn FnMut(OperationProgress),
-            timings: Option<&mut ReconcileTimings>,
-        ) -> Result<HealthReport, LauncherError> {
-            self.reconcile_with_download_workers(4, cancellation, progress, timings)
-        }
-
-        fn reconcile_with_download_workers(
             &self,
             workers: usize,
             _cancellation: &CancellationToken,

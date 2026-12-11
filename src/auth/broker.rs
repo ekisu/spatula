@@ -5,7 +5,7 @@ use crate::operation::CancellationToken;
 
 use super::CALLBACK_URI;
 use super::callback::{CallbackFailure, CallbackNavigation};
-use super::identity::{AccountIdentity, IdentityCredentials, IdentityRequest};
+use super::identity::{IdentityCredentials, IdentityRequest};
 use super::profile::{OpaqueBrowserProfile, ProfileFailure};
 use super::request::{AuthorizationKey, AuthorizationRequest, AuthorizationUrl, RequestFailure};
 
@@ -81,95 +81,20 @@ pub fn acquire_authorization(
     cancellation: &CancellationToken,
     on_visible: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<AuthorizationKey, AuthorizationFailure> {
-    if cancellation.is_cancelled() {
-        return Err(AuthorizationFailure::Cancelled);
-    }
-    if timeout.is_zero() {
-        return Err(AuthorizationFailure::TimedOut);
-    }
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or(AuthorizationFailure::TimedOut)?;
+    let deadline = deadline(timeout, cancellation)?;
     let request = AuthorizationRequest::fresh().map_err(AuthorizationFailure::Request)?;
-    let _session = profile
-        .begin_session()
-        .map_err(AuthorizationFailure::Profile)?;
-    let callback = broker
-        .authorize(
-            BrokerRequest {
-                authorization_url: request.authorization_url(),
-                profile_path: profile.path(),
-                deadline,
-                on_visible,
-                interactive: true,
-            },
-            cancellation,
-        )
-        .map_err(|failure| match failure {
-            BrokerFailure::Cancelled => AuthorizationFailure::Cancelled,
-            BrokerFailure::TimedOut => AuthorizationFailure::TimedOut,
-            other => AuthorizationFailure::Broker(other),
-        })?;
-
-    if cancellation.is_cancelled() {
-        return Err(AuthorizationFailure::Cancelled);
-    }
-    if Instant::now() >= deadline {
-        return Err(AuthorizationFailure::TimedOut);
-    }
+    let callback = navigate(
+        broker,
+        profile,
+        cancellation,
+        deadline,
+        request.authorization_url(),
+        true,
+        on_visible,
+    )?;
     request
         .complete(callback)
         .map_err(AuthorizationFailure::Callback)
-}
-
-/// Performs a windowless implicit OAuth pass against the `lol` client to read the
-/// logged-in account identity. The session cookie must already exist (the caller
-/// runs this immediately after a successful authorization), so the authorize
-/// navigation completes silently and no window is revealed.
-pub fn acquire_identity(
-    broker: &dyn AuthorizationBroker,
-    profile: &OpaqueBrowserProfile,
-    timeout: Duration,
-    cancellation: &CancellationToken,
-) -> Result<AccountIdentity, AuthorizationFailure> {
-    if cancellation.is_cancelled() {
-        return Err(AuthorizationFailure::Cancelled);
-    }
-    if timeout.is_zero() {
-        return Err(AuthorizationFailure::TimedOut);
-    }
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or(AuthorizationFailure::TimedOut)?;
-    let request = IdentityRequest::fresh().map_err(AuthorizationFailure::Request)?;
-    let _session = profile
-        .begin_session()
-        .map_err(AuthorizationFailure::Profile)?;
-    let callback = broker
-        .authorize(
-            BrokerRequest {
-                authorization_url: request.authorization_url(),
-                profile_path: profile.path(),
-                deadline,
-                on_visible: None,
-                interactive: true,
-            },
-            cancellation,
-        )
-        .map_err(|failure| match failure {
-            BrokerFailure::Cancelled => AuthorizationFailure::Cancelled,
-            BrokerFailure::TimedOut => AuthorizationFailure::TimedOut,
-            other => AuthorizationFailure::Broker(other),
-        })?;
-    if cancellation.is_cancelled() {
-        return Err(AuthorizationFailure::Cancelled);
-    }
-    if Instant::now() >= deadline {
-        return Err(AuthorizationFailure::TimedOut);
-    }
-    request
-        .complete(callback)
-        .map_err(AuthorizationFailure::Identity)
 }
 
 pub(crate) fn acquire_identity_credentials(
@@ -179,26 +104,56 @@ pub(crate) fn acquire_identity_credentials(
     cancellation: &CancellationToken,
     interactive: bool,
 ) -> Result<IdentityCredentials, AuthorizationFailure> {
+    let deadline = deadline(timeout, cancellation)?;
+    let request = IdentityRequest::fresh().map_err(AuthorizationFailure::Request)?;
+    let callback = navigate(
+        broker,
+        profile,
+        cancellation,
+        deadline,
+        request.authorization_url(),
+        interactive,
+        None,
+    )?;
+    request
+        .complete(callback)
+        .map_err(AuthorizationFailure::Identity)
+}
+
+fn deadline(
+    timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<Instant, AuthorizationFailure> {
     if cancellation.is_cancelled() {
         return Err(AuthorizationFailure::Cancelled);
     }
     if timeout.is_zero() {
         return Err(AuthorizationFailure::TimedOut);
     }
-    let deadline = Instant::now()
+    Instant::now()
         .checked_add(timeout)
-        .ok_or(AuthorizationFailure::TimedOut)?;
-    let request = IdentityRequest::fresh().map_err(AuthorizationFailure::Request)?;
+        .ok_or(AuthorizationFailure::TimedOut)
+}
+
+fn navigate(
+    broker: &dyn AuthorizationBroker,
+    profile: &OpaqueBrowserProfile,
+    cancellation: &CancellationToken,
+    deadline: Instant,
+    authorization_url: &AuthorizationUrl,
+    interactive: bool,
+    on_visible: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<CallbackNavigation, AuthorizationFailure> {
     let _session = profile
         .begin_session()
         .map_err(AuthorizationFailure::Profile)?;
     let callback = broker
         .authorize(
             BrokerRequest {
-                authorization_url: request.authorization_url(),
+                authorization_url,
                 profile_path: profile.path(),
                 deadline,
-                on_visible: None,
+                on_visible,
                 interactive,
             },
             cancellation,
@@ -208,13 +163,12 @@ pub(crate) fn acquire_identity_credentials(
             BrokerFailure::TimedOut => AuthorizationFailure::TimedOut,
             other => AuthorizationFailure::Broker(other),
         })?;
+
     if cancellation.is_cancelled() {
         return Err(AuthorizationFailure::Cancelled);
     }
     if Instant::now() >= deadline {
         return Err(AuthorizationFailure::TimedOut);
     }
-    request
-        .complete_with_access(callback)
-        .map_err(AuthorizationFailure::Identity)
+    Ok(callback)
 }

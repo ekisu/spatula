@@ -26,9 +26,9 @@ const MIN_PROMOTION_OVERHEAD: u64 = 64 * 1024 * 1024;
 const RANGE_MERGE_GAP: u64 = 1024 * 1024;
 const MIN_RETAINED_CLONE_BYTES: u64 = 16 * 1024 * 1024;
 static ZERO_BLOCK: [u8; 64 * 1024] = [0; 64 * 1024];
-pub(crate) const DEFAULT_DOWNLOAD_WORKERS: usize = 4;
+pub const DEFAULT_DOWNLOAD_WORKERS: usize = 4;
 
-pub(crate) struct ReconcileResources<'a> {
+pub struct ReconcileResources<'a> {
     pub source: &'a dyn ContentSource,
     pub space: &'a dyn SpaceProbe,
     pub download_workers: usize,

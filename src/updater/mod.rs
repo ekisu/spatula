@@ -37,7 +37,10 @@ pub use parsing::{
     validate_bundle_file,
 };
 pub use paths::validate_managed_paths;
-pub use transaction::{ContentSource, RangeResponse, ReconcileTimings, SpaceProbe, SystemSpace};
+pub use transaction::{
+    ContentSource, DEFAULT_DOWNLOAD_WORKERS, RangeResponse, ReconcileResources, ReconcileTimings,
+    SpaceProbe, SystemSpace,
+};
 
 pub fn inspect_local_install(root: &Path) -> Result<LocalInstallInspection, LauncherError> {
     inspect_local_install_for(root, ReleaseTrack::pbe())
@@ -268,7 +271,7 @@ impl Updater {
 
     pub fn reconcile(
         &self,
-        source: &dyn ContentSource,
+        resources: ReconcileResources<'_>,
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
         timings: Option<&mut ReconcileTimings>,
@@ -281,38 +284,7 @@ impl Updater {
             &self.paths,
             &self.target,
             manifest,
-            transaction::ReconcileResources {
-                source,
-                space: &SystemSpace,
-                download_workers: transaction::DEFAULT_DOWNLOAD_WORKERS,
-            },
-            cancellation,
-            progress,
-            timings,
-        )
-    }
-
-    pub fn reconcile_with_download_workers(
-        &self,
-        source: &dyn ContentSource,
-        download_workers: usize,
-        cancellation: &CancellationToken,
-        progress: &mut dyn FnMut(OperationProgress),
-        timings: Option<&mut ReconcileTimings>,
-    ) -> Result<HealthReport, LauncherError> {
-        let manifest = self
-            .manifest
-            .as_deref()
-            .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?;
-        transaction::reconcile(
-            &self.paths,
-            &self.target,
-            manifest,
-            transaction::ReconcileResources {
-                source,
-                space: &SystemSpace,
-                download_workers,
-            },
+            resources,
             cancellation,
             progress,
             timings,
@@ -327,18 +299,11 @@ impl Updater {
         progress: &mut dyn FnMut(OperationProgress),
         timings: Option<&mut ReconcileTimings>,
     ) -> Result<HealthReport, LauncherError> {
-        let manifest = self
-            .manifest
-            .as_deref()
-            .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?;
-        transaction::reconcile(
-            &self.paths,
-            &self.target,
-            manifest,
-            transaction::ReconcileResources {
+        self.reconcile(
+            ReconcileResources {
                 source,
                 space,
-                download_workers: transaction::DEFAULT_DOWNLOAD_WORKERS,
+                download_workers: DEFAULT_DOWNLOAD_WORKERS,
             },
             cancellation,
             progress,

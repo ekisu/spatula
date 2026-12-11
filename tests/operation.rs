@@ -28,6 +28,7 @@ impl OperationTarget for CancellableTarget {
 
     fn reconcile(
         &self,
+        _: usize,
         _: &CancellationToken,
         _: &mut dyn FnMut(OperationProgress),
         _: Option<&mut ReconcileTimings>,
@@ -169,6 +170,7 @@ impl OperationTarget for FakeTarget {
 
     fn reconcile(
         &self,
+        _: usize,
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
         _timings: Option<&mut ReconcileTimings>,
@@ -260,29 +262,6 @@ impl OperationAuthorizer for FakeAuthorizer {
     fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
         self.calls.lock().unwrap().push("clear_sign_in_data");
         Ok(())
-    }
-}
-
-struct IdentityAuthorizer;
-
-impl OperationAuthorizer for IdentityAuthorizer {
-    fn authorize(
-        &self,
-        _cancellation: &CancellationToken,
-        _on_visible: Option<Box<dyn FnOnce() + Send>>,
-    ) -> Result<OperationAuthorization, AuthorizationFailure> {
-        Ok(Box::new(1usize))
-    }
-
-    fn identity(
-        &self,
-        _cancellation: &CancellationToken,
-    ) -> Result<spatula::auth::AccountIdentity, AuthorizationFailure> {
-        Ok(spatula::auth::AccountIdentity {
-            account_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-            game_name: "Test Player".to_owned(),
-            tag_line: "PBE".to_owned(),
-        })
     }
 }
 
@@ -387,29 +366,6 @@ fn service_with_options(
 }
 
 #[test]
-fn sign_in_publishes_the_logged_in_account() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let resolver = Arc::new(FakeResolver(FakeTarget {
-        calls,
-        health: health(InstallationHealth::Current),
-    }));
-    let client = Arc::new(FakeClient {
-        calls: Arc::new(Mutex::new(Vec::new())),
-        authorizations: Mutex::new(Vec::new()),
-        failures: Mutex::new(VecDeque::new()),
-    });
-    let service =
-        OperationService::with_dependencies(resolver, Arc::new(IdentityAuthorizer), client);
-
-    let snapshots = run_to_terminal(&service, OperationRequest::SignIn);
-    let account = snapshots
-        .iter()
-        .find_map(|snapshot| snapshot.account.clone())
-        .expect("sign-in should publish the account identity");
-    assert_eq!(account.display_name(), "Test Player#PBE");
-}
-
-#[test]
 fn clear_sign_in_data_bypasses_target_and_client() {
     let (service, calls, _, _) = service_with(InstallationHealth::Current, []);
     let snapshots = run_to_terminal(&service, OperationRequest::ClearSignInData);
@@ -424,26 +380,10 @@ fn clear_sign_in_data_bypasses_target_and_client() {
 }
 
 #[test]
-fn sign_in_bypasses_target_and_discards_launch_authorization() {
-    let (service, calls, _, client) = service_with(InstallationHealth::Current, []);
-
-    let snapshots = run_to_terminal(&service, OperationRequest::SignIn);
-
-    assert_eq!(*calls.lock().unwrap(), ["authorize"]);
-    assert!(client.authorizations.lock().unwrap().is_empty());
-    assert_eq!(snapshots.last().unwrap().phase, OperationPhase::Completed);
-    assert!(
-        snapshots
-            .iter()
-            .any(|snapshot| snapshot.phase == OperationPhase::AcquiringAuthorization)
-    );
-}
-
-#[test]
-fn sign_in_keeps_determinate_progress_when_the_browser_is_not_revealed() {
+fn run_authorization_keeps_determinate_progress_when_the_browser_is_not_revealed() {
     let (service, _, _, _) = service_with(InstallationHealth::Current, []);
 
-    let snapshots = run_to_terminal(&service, OperationRequest::SignIn);
+    let snapshots = run_to_terminal(&service, OperationRequest::Run);
 
     let authorization = snapshots
         .iter()
@@ -459,10 +399,10 @@ fn sign_in_keeps_determinate_progress_when_the_browser_is_not_revealed() {
 }
 
 #[test]
-fn sign_in_flips_to_indeterminate_when_the_browser_is_revealed() {
+fn run_authorization_flips_to_indeterminate_when_the_browser_is_revealed() {
     let (service, _, _, _) = service_with_reveal(InstallationHealth::Current, []);
 
-    let snapshots = run_to_terminal(&service, OperationRequest::SignIn);
+    let snapshots = run_to_terminal(&service, OperationRequest::Run);
 
     let progress = snapshots
         .iter()
@@ -670,140 +610,6 @@ fn authorization_rejection_retries_once_with_fresh_authorization() {
     assert_eq!(*authorizer.issued.lock().unwrap(), 2);
     assert_eq!(*client.authorizations.lock().unwrap(), [1, 2]);
     assert_eq!(snapshots.last().unwrap().phase, OperationPhase::Ready);
-}
-
-#[test]
-fn account_refresh_overlaps_startup_and_closes_before_authorization_retry() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc;
-
-    struct ConcurrentLogin {
-        identity_started: mpsc::Sender<()>,
-        identity_receiver: Mutex<mpsc::Receiver<()>>,
-        launch_started: mpsc::Sender<()>,
-        launch_receiver: Mutex<mpsc::Receiver<()>>,
-        active: AtomicBool,
-        overlaps: AtomicUsize,
-        issued: AtomicUsize,
-        identity_fails: bool,
-        cancel_startup: bool,
-        cancel_presentation: bool,
-    }
-
-    impl OperationAuthorizer for ConcurrentLogin {
-        fn authorize(
-            &self,
-            _: &CancellationToken,
-            _: Option<Box<dyn FnOnce() + Send>>,
-        ) -> Result<OperationAuthorization, AuthorizationFailure> {
-            assert!(!self.active.load(Ordering::SeqCst));
-            Ok(Box::new(self.issued.fetch_add(1, Ordering::SeqCst) + 1))
-        }
-
-        fn identity(
-            &self,
-            cancellation: &CancellationToken,
-        ) -> Result<spatula::auth::AccountIdentity, AuthorizationFailure> {
-            self.active.store(true, Ordering::SeqCst);
-            self.identity_started.send(()).unwrap();
-            self.launch_receiver
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap();
-            self.overlaps.fetch_add(1, Ordering::SeqCst);
-            self.active.store(false, Ordering::SeqCst);
-            if self.cancel_presentation && self.issued.load(Ordering::SeqCst) == 2 {
-                cancellation.cancel();
-            }
-            if cancellation.is_cancelled() {
-                Err(AuthorizationFailure::Cancelled)
-            } else if self.identity_fails {
-                Err(AuthorizationFailure::TimedOut)
-            } else {
-                Ok(spatula::auth::AccountIdentity {
-                    account_id: "test-account".to_owned(),
-                    game_name: "test-player".to_owned(),
-                    tag_line: "PBE".to_owned(),
-                })
-            }
-        }
-    }
-
-    impl ClientReadiness for ConcurrentLogin {
-        fn launch_and_supervise(
-            &self,
-            authorization: OperationAuthorization,
-            _: &HealthReport,
-            cancellation: &CancellationToken,
-            _: &mut dyn FnMut(OperationProgress),
-        ) -> Result<(), ClientError> {
-            self.identity_receiver
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap();
-            let attempt = *authorization.downcast::<usize>().unwrap();
-            if self.cancel_startup && attempt == 2 {
-                cancellation.cancel();
-            }
-            self.launch_started.send(()).unwrap();
-            if self.cancel_startup && attempt == 2 {
-                Err(ClientError {
-                    failure: ClientFailure::Cancelled,
-                    cleanup: CleanupStatus::Succeeded,
-                })
-            } else if attempt == 1 {
-                Err(ClientError {
-                    failure: ClientFailure::AuthorizationRejected,
-                    cleanup: CleanupStatus::NotNeeded,
-                })
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    for (identity_fails, cancel_startup, cancel_presentation) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-    ] {
-        let (identity_started, identity_receiver) = mpsc::channel();
-        let (launch_started, launch_receiver) = mpsc::channel();
-        let login = Arc::new(ConcurrentLogin {
-            identity_started,
-            identity_receiver: Mutex::new(identity_receiver),
-            launch_started,
-            launch_receiver: Mutex::new(launch_receiver),
-            active: AtomicBool::new(false),
-            overlaps: AtomicUsize::new(0),
-            issued: AtomicUsize::new(0),
-            identity_fails,
-            cancel_startup,
-            cancel_presentation,
-        });
-        let resolver = FakeResolver(FakeTarget {
-            calls: Arc::default(),
-            health: health(InstallationHealth::Current),
-        });
-        let service =
-            OperationService::with_dependencies(Arc::new(resolver), login.clone(), login.clone());
-        let snapshots = run_to_terminal(&service, OperationRequest::Run);
-        let ready = snapshots.last().unwrap();
-        assert_eq!(
-            ready.phase,
-            if cancel_startup {
-                OperationPhase::Cancelled
-            } else {
-                OperationPhase::Ready
-            }
-        );
-        assert_eq!(ready.account.is_some(), !identity_fails);
-        assert_eq!(login.overlaps.load(Ordering::SeqCst), 2);
-        assert!(!login.active.load(Ordering::SeqCst));
-    }
 }
 
 #[test]

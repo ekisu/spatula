@@ -16,24 +16,12 @@ rather than increasing transfer or disk concurrency:
   transaction when all freshly checked entries equal the loaded map. Deep
   inspection still hashes content and refreshes the cache; misses refresh and
   damaged installs invalidate it as before.
-- After fresh launch authorization closes its browser, the optional account
-  presentation flow runs alongside client startup instead of delaying process
-  creation. Both branches retain the operation cancellation token and their
-  existing timeouts. The identity worker is joined before an authorization retry
-  or a terminal operation event, keeping browser-profile use exclusive. An
-  identity failure remains non-fatal; no credential is cached or persisted.
+- The September build overlapped optional account presentation refresh with
+  client startup. The desktop now reuses the confirmed account presentation
+  and validates the browser session before handing off the launch code.
+  There is no parallel presentation worker to join on retry.
 
-The startup scheduling changes the serial `account refresh + client startup`
-wait into overlapping work, ideally `max(account refresh, client startup)`.
-TFT can open before presentation refresh finishes; the launcher still waits for
-both branches before publishing Ready.
-Cancellation during that final presentation wait cannot relabel an already
-handed-off client as Cancelled. Total operation, launch authorization,
-account refresh, and client-startup durations are logged without account data,
-authorization material, or process arguments.
-
-Offline regression tests check overlap, profile-use ordering across the one
-authorization retry, cancellation, optional identity failure, cache write
+Offline regression tests check authorization retry, cancellation, cache write
 counts, and update trust boundaries. These establish removed work, not a live
 speedup percentage. The live follow-up below measures actual launcher behavior;
 the older clean-install measurements do not measure warm-update planning or

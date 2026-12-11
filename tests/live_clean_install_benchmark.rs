@@ -210,12 +210,7 @@ fn run_trial(root: &Path, workers: usize) -> (Measurement, Vec<InventoryEntry>) 
             (result, started.elapsed())
         });
         let started = Instant::now();
-        let health = target.reconcile_with_download_workers(
-            workers,
-            &cancellation,
-            &mut |_| {},
-            Some(reconcile_timings),
-        );
+        let health = target.reconcile(workers, &cancellation, &mut |_| {}, Some(reconcile_timings));
         let reconcile = started.elapsed();
         let runtime_result = runtime_worker.join().expect("runtime worker did not panic");
         ((health, reconcile), runtime_result)

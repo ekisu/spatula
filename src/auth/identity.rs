@@ -83,7 +83,7 @@ pub enum IdentityFailure {
     MissingClaims,
 }
 
-pub struct IdentityRequest {
+pub(super) struct IdentityRequest {
     authorization_url: AuthorizationUrl,
     state: AuthorizationState,
     nonce: AuthorizationState,
@@ -120,25 +120,9 @@ impl IdentityRequest {
         &self.authorization_url
     }
 
-    pub fn complete(
+    pub(super) fn complete(
         self,
         callback: CallbackNavigation,
-    ) -> Result<AccountIdentity, IdentityFailure> {
-        self.complete_inner(callback, false)
-            .map(IdentityCredentials::into_identity)
-    }
-
-    pub(crate) fn complete_with_access(
-        self,
-        callback: CallbackNavigation,
-    ) -> Result<IdentityCredentials, IdentityFailure> {
-        self.complete_inner(callback, true)
-    }
-
-    fn complete_inner(
-        self,
-        callback: CallbackNavigation,
-        require_access_token: bool,
     ) -> Result<IdentityCredentials, IdentityFailure> {
         let uri = callback.uri();
         let (target, fragment) = uri.split_once('#').ok_or(IdentityFailure::InvalidUri)?;
@@ -182,10 +166,9 @@ impl IdentityRequest {
         if claims.sub.is_empty() || game_name.is_empty() || tag_line.is_empty() {
             return Err(IdentityFailure::MissingClaims);
         }
-        let access_token = exactly_one(&pairs, "access_token").filter(|token| !token.is_empty());
-        if require_access_token && access_token.is_none() {
-            return Err(IdentityFailure::MissingClaims);
-        }
+        let access_token = exactly_one(&pairs, "access_token")
+            .filter(|token| !token.is_empty())
+            .ok_or(IdentityFailure::MissingClaims)?;
         let platform = platform_from_claims(&claims.raw)?;
         Ok(IdentityCredentials {
             identity: AccountIdentity {
@@ -193,7 +176,7 @@ impl IdentityRequest {
                 game_name: game_name.to_owned(),
                 tag_line: tag_line.to_owned(),
             },
-            access_token: Zeroizing::new(access_token.unwrap_or_default().to_owned()),
+            access_token: Zeroizing::new(access_token.to_owned()),
             platform,
         })
     }
