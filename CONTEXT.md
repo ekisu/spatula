@@ -91,7 +91,7 @@ this glossary.
   after a successful commit. Stale bundles are purged at the start of the next
   mutating reconcile.
 - **Reconcile** - the single updater engine behind `Ensure`, `Repair`, and
-  `Update`: plan additions/replacements/removals, preflight disk, download
+  `Run`: plan additions/replacements/removals, preflight disk, download
   bundles, stage, verify, promote, verify again, commit.
 - **Journal / transaction** - the on-disk record of the reconcile's phase
   (`Prepare` -> `Backup` -> `Promote` -> `Validate` -> `Commit` -> `Cleanup`).

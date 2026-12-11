@@ -547,7 +547,7 @@ fn orchestrate(
                 events,
             );
         }
-        OperationRequest::Ensure | OperationRequest::Repair | OperationRequest::Update => {
+        OperationRequest::Ensure | OperationRequest::Repair => {
             let health = reconcile(
                 id,
                 request,
@@ -594,6 +594,9 @@ fn orchestrate(
                 events,
                 &mut progress,
             )?;
+            if health.classification != InstallationHealth::Current {
+                return Err(LauncherError::of(FailureCode::InstallationNotCurrent));
+            }
             prepare_runtime(
                 id,
                 request,
@@ -603,28 +606,6 @@ fn orchestrate(
                 dependencies,
                 &mut progress,
             )?;
-            launch(
-                id,
-                request,
-                &health,
-                cancellation,
-                events,
-                dependencies,
-                &mut progress,
-            )?;
-        }
-        OperationRequest::Launch => {
-            let (health, _) = inspect(
-                id,
-                request,
-                target.as_ref(),
-                cancellation,
-                events,
-                &mut progress,
-            )?;
-            if health.classification != InstallationHealth::Current {
-                return Err(LauncherError::of(FailureCode::InstallationNotCurrent));
-            }
             launch(
                 id,
                 request,
@@ -1117,7 +1098,7 @@ impl ProgressAggregator {
                     4,
                 ),
             ],
-            OperationRequest::Ensure | OperationRequest::Repair | OperationRequest::Update => &[
+            OperationRequest::Ensure | OperationRequest::Repair => &[
                 ((OperationPhase::ResolvingTarget, ProgressStage::Inspect), 2),
                 (
                     (
@@ -1163,21 +1144,6 @@ impl ProgressAggregator {
                         ProgressStage::Inspect,
                     ),
                     95,
-                ),
-            ],
-            OperationRequest::Launch => &[
-                ((OperationPhase::ResolvingTarget, ProgressStage::Inspect), 5),
-                (
-                    (
-                        OperationPhase::VerifyingInstallation,
-                        ProgressStage::Inspect,
-                    ),
-                    70,
-                ),
-                ((OperationPhase::StartingClient, ProgressStage::Start), 10),
-                (
-                    (OperationPhase::SupervisingStartup, ProgressStage::Supervise),
-                    15,
                 ),
             ],
             OperationRequest::ClearSignInData => &[],
@@ -1859,11 +1825,7 @@ mod tests {
 
     #[test]
     fn verifying_installation_verify_stage_maps_to_determinate_band() {
-        for request in [
-            OperationRequest::Inspect,
-            OperationRequest::Verify,
-            OperationRequest::Launch,
-        ] {
+        for request in [OperationRequest::Inspect, OperationRequest::Verify] {
             let mut aggregate = ProgressAggregator::new(request);
             let resolved = aggregate.report(
                 OperationPhase::ResolvingTarget,

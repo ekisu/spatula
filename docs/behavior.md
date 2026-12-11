@@ -109,10 +109,10 @@ starting the client.
 One configured locale is used for trusted target selection and client settings;
 unsupported locale selection fails closed.
 
-`Ensure`, `Repair`, and `Update` are intents over one transactional reconcile
-engine. Explicit Verify uses deep content verification. `Run` resolves and
-reconciles the current target, prepares runtime, authorizes, launches, and
-supervises. `Launch` requires an already-current install. Authorization rejection
+`Ensure`, `Repair`, and `Run` share one transactional reconcile engine.
+Explicit Verify uses deep content verification. After reconciliation, `Run`
+checks that the installation is current before preparing the runtime,
+authorizing, launching, and supervising the client. Authorization rejection
 is retried once with fresh one-use material.
 
 ## Authentication And Account Display

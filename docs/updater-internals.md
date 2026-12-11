@@ -7,7 +7,7 @@ generations. It complements the high-level glossary and invariants in
 `CONTEXT.md`.
 
 The code lives in `src/updater/` (parsing, transaction, verification cache,
-health, state, model, and path validation) plus `src/services.rs` for the
+health, state, model, and path validation) plus `src/services/http.rs` for the
 network boundary. The intent here is to describe the algorithms and the
 fail-closed invariants; precise code-level detail belongs in the module source.
 Entry points are named so you can find them in the crate. Read this document
@@ -212,7 +212,7 @@ boundaries or change EOF, cancellation, or pre/post file identity checks.
 ## Transaction and reconcile
 
 `transaction.rs` owns the single reconciliation engine behind `Ensure`,
-`Repair`, and `Update`. Its public surface is `plan`, `preflight`, and
+`Repair`, and `Run`. Its public surface is `plan`, `preflight`, and
 `reconcile`; the transaction internals are private so callers cannot skip
 staging or promote directly.
 
@@ -432,4 +432,4 @@ every write, inspect, cache, and extraction boundary.
   requirement).
 - Keep network boundaries narrow (`ContentSource`, `SpaceProbe`,
   `PublicMetadataSource`) so offline tests can replace them; the Ureq-based
-  implementations live in `services.rs`.
+  implementations live in `src/services/http.rs`.

@@ -509,10 +509,7 @@ impl LauncherState {
             }
             let was_active = runtime.snapshot.phase.is_active();
             let now_ready = snapshot.phase == OperationPhase::Ready
-                && matches!(
-                    snapshot.request,
-                    Some(OperationRequest::Run | OperationRequest::Launch)
-                );
+                && snapshot.request == Some(OperationRequest::Run);
             let cleared = matches!(
                 snapshot.phase,
                 OperationPhase::Completed | OperationPhase::Ready
@@ -683,16 +680,14 @@ impl LauncherState {
             && matches!(
                 request,
                 OperationRequest::Run
-                    | OperationRequest::Launch
                     | OperationRequest::Ensure
-                    | OperationRequest::Update
                     | OperationRequest::Repair
                     | OperationRequest::Verify
             )
         {
             return;
         }
-        if matches!(request, OperationRequest::Run | OperationRequest::Launch) {
+        if request == OperationRequest::Run {
             self.launch_started_at = Some(SystemTime::now());
         }
         if let BootstrapState::Ready(runtime) = &self.bootstrap {
@@ -1526,10 +1521,8 @@ pub fn is_starting_model(m: &AppModel) -> bool {
             | OperationPhase::StartingClient
             | OperationPhase::SupervisingStartup
     );
-    let quick_play_check = matches!(
-        m.operation.request,
-        Some(OperationRequest::Run | OperationRequest::Launch)
-    ) && m.channel.state == super::model::ChannelState::Current
+    let quick_play_check = m.operation.request == Some(OperationRequest::Run)
+        && m.channel.state == super::model::ChannelState::Current
         && matches!(
             m.operation.phase,
             OperationPhase::ResolvingTarget | OperationPhase::VerifyingInstallation

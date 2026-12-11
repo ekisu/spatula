@@ -124,7 +124,7 @@ pub struct ClientError {
 }
 
 impl ClientError {
-    const fn before_start(failure: ClientFailure) -> Self {
+    pub(crate) const fn before_start(failure: ClientFailure) -> Self {
         Self {
             failure,
             cleanup: CleanupStatus::NotNeeded,

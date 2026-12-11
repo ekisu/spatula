@@ -185,7 +185,7 @@ failure in either branch cancels the other branch, and error selection preserves
 the originating failure rather than reporting the sibling's cancellation.
 
 The concurrent path assigns three transfer workers to PBE and one to Wine.
-Standalone `Ensure`, `Repair`, and `Update` retain four PBE workers. An initial
+Standalone `Ensure` and `Repair` retain four PBE workers. An initial
 measurement with four PBE workers plus Wine showed enough network and disk
 contention to erase most of the theoretical gain, so five concurrent transfers
 are deliberately avoided.

@@ -482,12 +482,8 @@ fn run_uses_the_complete_route_and_publishes_phases_progress_and_health() {
 }
 
 #[test]
-fn ensure_repair_and_update_share_the_reconcile_route() {
-    for request in [
-        OperationRequest::Ensure,
-        OperationRequest::Repair,
-        OperationRequest::Update,
-    ] {
+fn ensure_and_repair_share_the_reconcile_route() {
+    for request in [OperationRequest::Ensure, OperationRequest::Repair] {
         let (service, calls, _, _) = service_with(InstallationHealth::Current, []);
         let snapshots = run_to_terminal(&service, request);
         assert_eq!(*calls.lock().unwrap(), ["resolve", "reconcile"]);
@@ -575,11 +571,11 @@ fn failed_remote_inspection_preserves_bootstrapped_local_metadata() {
 }
 
 #[test]
-fn launch_refuses_a_non_current_install_before_authorization() {
+fn run_refuses_a_still_damaged_install_after_reconciliation() {
     let (service, calls, authorizer, client) = service_with(InstallationHealth::Damaged, []);
-    let snapshots = run_to_terminal(&service, OperationRequest::Launch);
+    let snapshots = run_to_terminal(&service, OperationRequest::Run);
 
-    assert_eq!(*calls.lock().unwrap(), ["resolve", "inspect"]);
+    assert_eq!(*calls.lock().unwrap(), ["resolve", "reconcile", "inspect"]);
     assert_eq!(*authorizer.issued.lock().unwrap(), 0);
     assert!(client.authorizations.lock().unwrap().is_empty());
     assert_eq!(
@@ -594,12 +590,13 @@ fn authorization_rejection_retries_once_with_fresh_authorization() {
         InstallationHealth::Current,
         [ClientFailure::AuthorizationRejected],
     );
-    let snapshots = run_to_terminal(&service, OperationRequest::Launch);
+    let snapshots = run_to_terminal(&service, OperationRequest::Run);
 
     assert_eq!(
         *calls.lock().unwrap(),
         [
             "resolve",
+            "reconcile",
             "inspect",
             "authorize",
             "launch",
@@ -621,7 +618,7 @@ fn authorization_rejection_is_retried_only_once() {
             ClientFailure::AuthorizationRejected,
         ],
     );
-    let snapshots = run_to_terminal(&service, OperationRequest::Launch);
+    let snapshots = run_to_terminal(&service, OperationRequest::Run);
 
     assert_eq!(*authorizer.issued.lock().unwrap(), 2);
     assert_eq!(*client.authorizations.lock().unwrap(), [1, 2]);
@@ -635,7 +632,7 @@ fn authorization_rejection_is_retried_only_once() {
 fn other_startup_failures_are_not_retried() {
     let (service, _, authorizer, client) =
         service_with(InstallationHealth::Current, [ClientFailure::Timeout]);
-    let snapshots = run_to_terminal(&service, OperationRequest::Launch);
+    let snapshots = run_to_terminal(&service, OperationRequest::Run);
 
     assert_eq!(*authorizer.issued.lock().unwrap(), 1);
     assert_eq!(*client.authorizations.lock().unwrap(), [1]);
@@ -676,7 +673,7 @@ fn cancellation_propagates_through_authorization() {
         OperationService::with_dependencies(resolver, Arc::new(BlockingAuthorizer), client.clone());
     let receiver = service.subscribe();
     receiver.recv().unwrap();
-    service.request(OperationRequest::Launch).unwrap();
+    service.request(OperationRequest::Run).unwrap();
     loop {
         if receiver.recv_timeout(Duration::from_secs(1)).unwrap().phase
             == OperationPhase::AcquiringAuthorization

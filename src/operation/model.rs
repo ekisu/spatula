@@ -16,8 +16,6 @@ pub enum OperationRequest {
     Ensure,
     Verify,
     Repair,
-    Update,
-    Launch,
     ClearSignInData,
 }
 
@@ -29,8 +27,6 @@ impl OperationRequest {
             Self::Ensure => "Ensure",
             Self::Verify => "Verify",
             Self::Repair => "Repair",
-            Self::Update => "Update",
-            Self::Launch => "Launch",
             Self::ClearSignInData => "Clear sign-in data",
         }
     }
