@@ -30,11 +30,9 @@ const PLAYER_POLICY_KEYS: [&str; 4] = [
     "lol.client_settings.vanguard.enabled",
     "lol.client_settings.vanguard.enabled_embedded",
 ];
-const ALWAYS_EXCLUDED_REQUEST_HEADERS: [&str; 11] = [
-    "accept-encoding",
+const COMMON_EXCLUDED_HEADERS: [&str; 9] = [
     "connection",
     "content-length",
-    "host",
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
@@ -43,6 +41,7 @@ const ALWAYS_EXCLUDED_REQUEST_HEADERS: [&str; 11] = [
     "transfer-encoding",
     "upgrade",
 ];
+const REQUEST_ONLY_HEADERS: [&str; 2] = ["accept-encoding", "host"];
 const CONDITIONAL_REQUEST_HEADERS: [&str; 5] = [
     "if-match",
     "if-modified-since",
@@ -50,21 +49,12 @@ const CONDITIONAL_REQUEST_HEADERS: [&str; 5] = [
     "if-range",
     "if-unmodified-since",
 ];
-const EXCLUDED_RESPONSE_HEADERS: [&str; 15] = [
-    "connection",
+const TRANSFORMED_RESPONSE_HEADERS: [&str; 6] = [
     "content-digest",
-    "content-length",
     "content-md5",
     "digest",
     "etag",
-    "keep-alive",
     "last-modified",
-    "proxy-authenticate",
-    "proxy-authorization",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "upgrade",
     "want-digest",
 ];
 
@@ -397,30 +387,14 @@ fn mutate_player_policy(body: &[u8]) -> Result<Vec<u8>, ()> {
 }
 
 fn is_excluded_request_header(name: &str, target_player: bool) -> bool {
-    matches_ignore_ascii_case(name, &ALWAYS_EXCLUDED_REQUEST_HEADERS)
+    matches_ignore_ascii_case(name, &COMMON_EXCLUDED_HEADERS)
+        || matches_ignore_ascii_case(name, &REQUEST_ONLY_HEADERS)
         || (target_player && matches_ignore_ascii_case(name, &CONDITIONAL_REQUEST_HEADERS))
 }
 
 fn is_excluded_response_header(name: &str, target_player: bool) -> bool {
-    let always_excluded = matches_ignore_ascii_case(
-        name,
-        &[
-            "connection",
-            "content-length",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-        ],
-    );
-    always_excluded
-        || (target_player
-            && EXCLUDED_RESPONSE_HEADERS
-                .iter()
-                .any(|candidate| name.eq_ignore_ascii_case(candidate)))
+    matches_ignore_ascii_case(name, &COMMON_EXCLUDED_HEADERS)
+        || (target_player && matches_ignore_ascii_case(name, &TRANSFORMED_RESPONSE_HEADERS))
 }
 
 fn matches_ignore_ascii_case(name: &str, candidates: &[&str]) -> bool {

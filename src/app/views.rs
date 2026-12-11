@@ -580,75 +580,24 @@ fn main_subtitle(
 fn idle_dock(state: &LauncherState, model: &AppModel) -> El {
     let mut actions = row().key("idle-actions").items_center().gap(10.0);
 
-    match model.channel.state {
-        ChannelState::Current => {
-            actions = actions.child(gold_cta_button(
-                "primary-cta",
-                "Play",
-                Some(icon_play(16.0, colors::accent_ink())),
-                |s, _| s.request_primary_action(),
-            ));
+    let label = model.channel.action_label();
+    let on_press = |s: &mut LauncherState, _: &mut Tx| s.request_primary_action();
+    let gold = |icon| gold_cta_button("primary-cta", label, Some(icon), on_press);
+    let glass = |icon| glass_cta_button("primary-cta", label, Some(icon), on_press);
+    actions = actions.child(match model.channel.state {
+        ChannelState::Current => gold(icon_play(16.0, colors::accent_ink())),
+        ChannelState::Absent | ChannelState::Outdated => {
+            gold(icon_download(17.0, colors::accent_ink()))
         }
-        ChannelState::Absent => {
-            actions = actions.child(gold_cta_button(
-                "primary-cta",
-                "Install",
-                Some(icon_download(17.0, colors::accent_ink())),
-                |s, _| s.request_primary_action(),
-            ));
+        ChannelState::Damaged | ChannelState::Interrupted => {
+            gold(icon_wrench(16.0, colors::accent_ink()))
         }
-        ChannelState::Outdated => {
-            actions = actions.child(gold_cta_button(
-                "primary-cta",
-                "Update",
-                Some(icon_download(17.0, colors::accent_ink())),
-                |s, _| s.request_primary_action(),
-            ));
+        ChannelState::Offline | ChannelState::Unknown | ChannelState::Installed => {
+            glass(icon_refresh(16.0, colors::ink()))
         }
-        ChannelState::Damaged => {
-            actions = actions.child(gold_cta_button(
-                "primary-cta",
-                "Repair",
-                Some(icon_wrench(16.0, colors::accent_ink())),
-                |s, _| s.request_primary_action(),
-            ));
-        }
-        ChannelState::Interrupted => {
-            actions = actions.child(gold_cta_button(
-                "primary-cta",
-                "Resume repair",
-                Some(icon_wrench(16.0, colors::accent_ink())),
-                |s, _| s.request_primary_action(),
-            ));
-        }
-        ChannelState::Offline => {
-            actions = actions.child(glass_cta_button(
-                "primary-cta",
-                "Retry",
-                Some(icon_refresh(16.0, colors::ink())),
-                |s, _| s.request_primary_action(),
-            ));
-        }
-        ChannelState::Foreign => {
-            actions = actions.child(glass_cta_button(
-                "primary-cta",
-                "Choose folder",
-                Some(icon_folder(16.0, colors::ink())),
-                |s, _| s.request_primary_action(),
-            ));
-        }
-        ChannelState::Checking => {
-            actions = actions.child(subdued_pill("Checking…"));
-        }
-        ChannelState::Unknown | ChannelState::Installed => {
-            actions = actions.child(glass_cta_button(
-                "primary-cta",
-                "Check for updates",
-                Some(icon_refresh(16.0, colors::ink())),
-                |s, _| s.request_primary_action(),
-            ));
-        }
-    }
+        ChannelState::Foreign => glass(icon_folder(16.0, colors::ink())),
+        ChannelState::Checking => subdued_pill(label),
+    });
 
     // Secondary game options menu button (`≡`)
     if !matches!(

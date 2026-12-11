@@ -1,4 +1,4 @@
-use crate::channel::{ReleaseTrack, TftChannel};
+use crate::channel::ReleaseTrack;
 use crate::error::FailureCode;
 use crate::operation::{OperationPhase, OperationRequest, OperationSnapshot};
 use crate::updater::{InstallationHealth, LocalInstallInspection, LocalInstallStatus};
@@ -35,7 +35,7 @@ pub struct ChannelStatus {
 }
 
 impl ChannelStatus {
-    pub fn pbe(
+    pub fn new(
         local: Option<&LocalInstallInspection>,
         health: Option<InstallationHealth>,
         update_check: UpdateCheckStatus,
@@ -51,10 +51,6 @@ impl ChannelStatus {
     }
 
     pub fn action_label(&self) -> &'static str {
-        self.action_label_for(TftChannel::Pbe)
-    }
-
-    pub fn action_label_for(&self, _channel: TftChannel) -> &'static str {
         match self.state {
             ChannelState::Unknown | ChannelState::Installed => "Check for updates",
             ChannelState::Absent => "Install",
@@ -62,27 +58,22 @@ impl ChannelStatus {
             ChannelState::Outdated => "Update",
             ChannelState::Damaged => "Repair",
             ChannelState::Interrupted => "Resume repair",
-            ChannelState::Foreign => "Choose another folder",
-            ChannelState::Checking => "Checking...",
+            ChannelState::Foreign => "Choose folder",
+            ChannelState::Checking => "Checking…",
             ChannelState::Offline => "Retry",
         }
     }
 
     pub fn primary_request(&self) -> Option<OperationRequest> {
-        self.primary_request_for(TftChannel::Pbe)
-    }
-
-    pub fn primary_request_for(&self, _channel: TftChannel) -> Option<OperationRequest> {
         match self.state {
-            ChannelState::Absent
-            | ChannelState::Current
+            ChannelState::Current
             | ChannelState::Outdated
             | ChannelState::Damaged
             | ChannelState::Interrupted => Some(OperationRequest::Run),
             ChannelState::Unknown | ChannelState::Installed | ChannelState::Offline => {
                 Some(OperationRequest::Inspect)
             }
-            ChannelState::Foreign | ChannelState::Checking => None,
+            ChannelState::Absent | ChannelState::Foreign | ChannelState::Checking => None,
         }
     }
 }
@@ -165,7 +156,7 @@ impl AppModel {
             (_, _, _) if operation.health.is_some() => UpdateCheckStatus::Current,
             _ => UpdateCheckStatus::Idle,
         };
-        let channel = ChannelStatus::pbe(
+        let channel = ChannelStatus::new(
             operation.local_installation.as_ref(),
             operation
                 .health
@@ -232,7 +223,7 @@ mod tests {
                 LocalInstallStatus::Owned,
                 UpdateCheckStatus::Checking,
                 ChannelState::Checking,
-                "Checking...",
+                "Checking…",
             ),
             (
                 LocalInstallStatus::Owned,
@@ -250,11 +241,11 @@ mod tests {
                 LocalInstallStatus::Foreign,
                 UpdateCheckStatus::Idle,
                 ChannelState::Foreign,
-                "Choose another folder",
+                "Choose folder",
             ),
         ];
         for (local, check, expected, action) in cases {
-            let status = ChannelStatus::pbe(Some(&self::local(local)), None, check, None);
+            let status = ChannelStatus::new(Some(&self::local(local)), None, check, None);
             assert_eq!(status.state, expected);
             assert_eq!(status.action_label(), action);
         }
@@ -271,7 +262,7 @@ mod tests {
             ),
             (InstallationHealth::Damaged, ChannelState::Damaged, "Repair"),
         ] {
-            let status = ChannelStatus::pbe(
+            let status = ChannelStatus::new(
                 Some(&local(LocalInstallStatus::Owned)),
                 Some(health),
                 UpdateCheckStatus::Current,
@@ -302,7 +293,7 @@ mod tests {
     #[test]
     fn primary_requests_follow_channel_safety_policy() {
         for (state, expected) in [
-            (ChannelState::Absent, Some(OperationRequest::Run)),
+            (ChannelState::Absent, None),
             (ChannelState::Current, Some(OperationRequest::Run)),
             (ChannelState::Outdated, Some(OperationRequest::Run)),
             (ChannelState::Damaged, Some(OperationRequest::Run)),
@@ -313,7 +304,7 @@ mod tests {
             (ChannelState::Foreign, None),
             (ChannelState::Checking, None),
         ] {
-            let mut status = ChannelStatus::pbe(None, None, UpdateCheckStatus::Idle, None);
+            let mut status = ChannelStatus::new(None, None, UpdateCheckStatus::Idle, None);
             status.state = state;
             assert_eq!(status.primary_request(), expected);
         }
@@ -321,16 +312,14 @@ mod tests {
 
     #[test]
     fn live_uses_the_same_reconcile_and_launch_route_after_region_confirmation() {
-        let mut status = ChannelStatus::pbe(None, None, UpdateCheckStatus::Idle, None);
-        for (state, expected) in [
-            (ChannelState::Absent, Some(OperationRequest::Run)),
-            (ChannelState::Outdated, Some(OperationRequest::Run)),
-            (ChannelState::Damaged, Some(OperationRequest::Run)),
-            (ChannelState::Interrupted, Some(OperationRequest::Run)),
-            (ChannelState::Current, Some(OperationRequest::Run)),
-        ] {
-            status.state = state;
-            assert_eq!(status.primary_request_for(TftChannel::Live), expected);
-        }
+        let track = ReleaseTrack::live(crate::channel::LiveRegion::Br1);
+        let mut snapshot = OperationSnapshot::idle();
+        snapshot.health = Some(crate::updater::HealthReport::classified(
+            InstallationHealth::Outdated,
+        ));
+        let model = AppModel::from_snapshot_for(snapshot, track);
+        assert_eq!(model.track, track);
+        assert_eq!(model.channel.action_label(), "Update");
+        assert_eq!(model.channel.primary_request(), Some(OperationRequest::Run));
     }
 }

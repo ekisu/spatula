@@ -4,7 +4,7 @@ cargo-features = ["codegen-backend"]
 name = "spatula"
 version = "0.1.0"
 edition = "2024"
-description = "A small graphical launcher for the standalone TFT PBE client"
+description = "A small graphical launcher for the standalone TFT client (PBE and Live)"
 license = "MIT OR Apache-2.0"
 
 [features]

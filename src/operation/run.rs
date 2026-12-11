@@ -494,7 +494,7 @@ fn orchestrate(
     events: &EventSender,
     dependencies: &Dependencies,
 ) -> Result<(), LauncherError> {
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     if request == OperationRequest::SignIn {
         let progress = ProgressAggregator::new(request);
         send_phase_with_progress(
@@ -528,7 +528,7 @@ fn orchestrate(
             .authorize(cancellation, Some(Box::new(on_visible)))
             .map_err(map_authorization_failure)
             .map_err(|failure| cancelled_or(cancellation, failure))?;
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if let Some(authorizer) = dependencies.authorizer.as_deref()
             && let Ok(identity) = authorizer.identity(cancellation)
         {
@@ -570,7 +570,7 @@ fn orchestrate(
             .as_deref()
             .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?
             .clear_sign_in_data()?;
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
             operation_id: Some(id),
             request: Some(request),
@@ -743,7 +743,7 @@ fn resolve(
         resolver.resolve(cancellation, &mut resolving)
     }
     .map_err(|failure| cancelled_or(cancellation, failure))?;
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     send_metadata(
         id,
         request,
@@ -839,7 +839,7 @@ fn reconcile_with_download_workers(
             .reconcile_with_download_workers(download_workers, cancellation, &mut publisher, None)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     send_phase_with_progress(
         id,
         request,
@@ -883,7 +883,7 @@ fn prepare_runtime(
             .prepare_runtime(cancellation, &mut publisher)
             .map_err(|failure| cancelled_or(cancellation, failure))?;
     }
-    cancellation_point(cancellation)
+    cancellation.check()
 }
 
 fn reconcile(
@@ -914,7 +914,7 @@ fn reconcile(
             .reconcile(cancellation, &mut publisher, None)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     send_phase_with_progress(
         id,
         request,
@@ -954,7 +954,7 @@ fn inspect(
             .inspect_with_local(cancellation, &mut publisher)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     send_metadata(
         id,
         request,
@@ -996,7 +996,7 @@ fn verify(
             .verify_with_local(cancellation, &mut publisher)
             .map_err(|failure| cancelled_or(cancellation, failure))?
     };
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     send_metadata(
         id,
         request,
@@ -1029,7 +1029,7 @@ fn launch(
         .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?;
 
     for attempt in 0..=1 {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         send_phase_with_progress(
             id,
             request,
@@ -1064,7 +1064,7 @@ fn launch(
             "operation {id}: launch authorization elapsed: {:?}",
             authorization_started.elapsed()
         );
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let mut supervising = |event: OperationProgress| {
             let phase = match event.stage {
                 ProgressStage::Start => OperationPhase::StartingClient,
@@ -1527,14 +1527,6 @@ fn send_failed(
     ))));
 }
 
-fn cancellation_point(cancellation: &CancellationToken) -> Result<(), LauncherError> {
-    if cancellation.is_cancelled() {
-        Err(LauncherError::of(FailureCode::Cancelled))
-    } else {
-        Ok(())
-    }
-}
-
 fn cancelled_or(cancellation: &CancellationToken, failure: LauncherError) -> LauncherError {
     if cancellation.is_cancelled() {
         LauncherError::of(FailureCode::Cancelled)
@@ -1788,7 +1780,7 @@ mod tests {
                     }
                 }
                 self.runtime_finished.store(true, Ordering::Release);
-                cancellation_point(cancellation)
+                cancellation.check()
             }
 
             fn launch_and_supervise(

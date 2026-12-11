@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
 mod browser;
+mod evidence;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]
@@ -21,6 +22,13 @@ pub use windows::{
 
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("Spatula currently implements startup only for Windows and Linux");
+
+#[cfg(target_os = "linux")]
+pub(crate) fn program_on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join(program).is_file())
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostPlatform {

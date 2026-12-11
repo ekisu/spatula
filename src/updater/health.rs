@@ -65,9 +65,7 @@ pub(crate) fn hash_buffered_chunk(
     if remaining == 0 {
         return Ok(Some(blake3::hash(&[])));
     }
-    if cancellation.is_cancelled() {
-        return Err(LauncherError::of(FailureCode::Cancelled));
-    }
+    cancellation.check()?;
     let available = reader
         .fill_buf()
         .map_err(|error| LauncherError::of(FailureCode::Filesystem).caused_by(error))?;
@@ -86,9 +84,7 @@ pub(crate) fn hash_buffered_chunk(
     reader.consume(take);
     remaining -= take as u64;
     while remaining > 0 {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let available = reader
             .fill_buf()
             .map_err(|error| LauncherError::of(FailureCode::Filesystem).caused_by(error))?;
@@ -132,9 +128,7 @@ pub(crate) fn inspect_with_local(
 ) -> Result<(HealthReport, super::model::LocalInstallInspection), LauncherError> {
     use super::model::{LocalInstallInspection, LocalInstallStatus};
 
-    if cancellation.is_cancelled() {
-        return Err(LauncherError::of(FailureCode::Cancelled));
-    }
+    cancellation.check()?;
     let target_track = ReleaseTrack::from_state(target.channel.slug(), Some(&target.version_set))
         .expect("trusted target has a validated release track");
     if super::transaction::has_journal(root)? {
@@ -387,9 +381,7 @@ fn inspect_tree_inner(
     let mut results: Vec<Option<FileVerification>> = (0..expected.len()).map(|_| None).collect();
     let mut pending_hash: Vec<(usize, &PathBuf, &ManagedFile, u64)> = Vec::new();
     for (slot, (key, file)) in expected.iter().enumerate() {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         match actual.get(key) {
             None => report.missing.push(file.path.clone()),
             Some(path) => {
@@ -437,9 +429,7 @@ fn inspect_tree_inner(
 
     if workers <= 1 || pending_bytes < PARALLEL_VERIFY_MIN_BYTES {
         for (slot, path, file, expected_size) in pending_hash {
-            if cancellation.is_cancelled() {
-                return Err(LauncherError::of(FailureCode::Cancelled));
-            }
+            cancellation.check()?;
             let verified = verify_file_sequential(
                 path,
                 file,
@@ -464,9 +454,7 @@ fn inspect_tree_inner(
 
         // Giant files (e.g. pakchunk1-WindowsClient.ucas): 1 sequential reader + parallel BLAKE3 workers.
         for (slot, path, file, expected_size) in giant_files {
-            if cancellation.is_cancelled() {
-                return Err(LauncherError::of(FailureCode::Cancelled));
-            }
+            cancellation.check()?;
             let verified = verify_giant_file_parallel(
                 path,
                 file,
@@ -729,9 +717,7 @@ fn verify_file_sequential(
     };
     let mut file = BufReader::with_capacity(SEQUENTIAL_BUFFER, file);
     for (index, chunk) in expected.chunks.iter().enumerate() {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let digest = match hash_buffered_chunk(&mut file, chunk.size, cancellation)? {
             Some(digest) => digest,
             None => return Ok(FileVerification::Damaged),
@@ -772,9 +758,7 @@ fn verify_file_worker(
     let mut file = BufReader::with_capacity(SEQUENTIAL_BUFFER, file);
     let mut unreported = 0u64;
     for (index, chunk) in expected.chunks.iter().enumerate() {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let digest = match hash_buffered_chunk(&mut file, chunk.size, cancellation)? {
             Some(digest) => digest,
             None => return Ok(FileVerification::Damaged),
@@ -955,9 +939,7 @@ fn verify_giant_file_parallel(
         Ok(short_read)
     });
 
-    if cancellation.is_cancelled() {
-        return Err(LauncherError::of(FailureCode::Cancelled));
-    }
+    cancellation.check()?;
     let short_read = read_outcome?;
     if short_read {
         return Ok(FileVerification::Damaged);

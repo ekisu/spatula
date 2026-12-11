@@ -7,9 +7,9 @@ then use this file for commands, environment, and safety rules.
 ## Mission
 
 Maintain a small, cross-platform (Windows + Linux) graphical launcher for the
-standalone Teamfight Tactics PBE client. Linux is the current development focus,
-but the launcher must also work on Windows, so platform choices must not
-silently hard-code Linux-only behavior. This repository contains the Rust
+standalone Teamfight Tactics client (PBE and Live). Linux is the current
+development focus, but the launcher must also work on Windows, so platform choices
+must not silently hard-code Linux-only behavior. This repository contains the Rust
 product implementation derived from validated experiments in the
 `launcher-experiments` opencode reference.
 

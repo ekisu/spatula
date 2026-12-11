@@ -128,9 +128,7 @@ impl RuntimeArtifactSource for UreqSource {
         let mut buffer = [0_u8; 64 * 1024];
         let mut received = 0_u64;
         loop {
-            if cancellation.is_cancelled() {
-                return Err(LauncherError::of(FailureCode::Cancelled));
-            }
+            cancellation.check()?;
             let read = reader.read(&mut buffer).map_err(|source| {
                 LauncherError::of(FailureCode::RetryableNetwork)
                     .caused_by(source)
@@ -166,17 +164,13 @@ impl RuntimeReleaseSource for UreqSource {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<crate::runtime::RuntimeRelease, LauncherError> {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let metadata = <Self as PublicMetadataSource>::get(self, RUNTIME_RELEASE_URL, 1024 * 1024)?;
         if metadata.final_url.as_str() != RUNTIME_RELEASE_URL {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         let candidate = parse_github_latest_release(&metadata.bytes)?;
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let checksum_size = usize::try_from(candidate.checksum_size())
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
         let checksum = <Self as PublicMetadataSource>::get(
@@ -188,9 +182,7 @@ impl RuntimeReleaseSource for UreqSource {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
         validate_runtime_final_url(candidate.checksum_url(), &checksum.final_url)?;
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         candidate.resolve_checksum(&checksum.bytes)
     }
 }
@@ -268,9 +260,7 @@ impl ContentSource for UreqSource {
         let mut buffer = [0_u8; 64 * 1024];
         let mut received = 0_u64;
         loop {
-            if cancellation.is_cancelled() {
-                return Err(LauncherError::of(FailureCode::Cancelled));
-            }
+            cancellation.check()?;
             let read = reader.read(&mut buffer).map_err(|source| {
                 LauncherError::of(FailureCode::RetryableNetwork)
                     .caused_by(source)
@@ -306,18 +296,14 @@ impl ContentSource for UreqSource {
         manifest_id: u64,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<u8>>, LauncherError> {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let url =
             format!("https://{BUNDLE_HOST}/channels/public/releases/{manifest_id:016X}.manifest");
         let response = <Self as PublicMetadataSource>::get(self, &url, 128 * 1024 * 1024 + 4096)?;
         if response.final_url != url {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
         }
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         Ok(Some(response.bytes))
     }
 }
@@ -389,28 +375,25 @@ impl TargetResolver for AuthenticatedReleaseResolver {
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(OperationProgress),
     ) -> Result<Box<dyn OperationTarget>, LauncherError> {
-        let pinned;
-        let authenticator: &dyn ManifestAuthenticator = match &self.authenticator {
-            Some(auth) => auth.as_ref(),
-            None => {
-                pinned = PinnedRmanKey::load()?;
-                &pinned
-            }
+        let authenticator: Arc<dyn ManifestAuthenticator> = match &self.authenticator {
+            Some(auth) => Arc::clone(auth),
+            None => Arc::new(PinnedRmanKey::load()?),
         };
-        let inspector =
-            ReleaseInspector::for_track(self.metadata_source.as_ref(), authenticator, self.track)
-                .with_manifest_cache(&self.paths.cache_root);
+        let inspector = ReleaseInspector::for_track(
+            self.metadata_source.as_ref(),
+            authenticator.as_ref(),
+            self.track,
+        )
+        .with_manifest_cache(&self.paths.cache_root);
         let (_release, policy, target, raw_manifest) =
             inspector.inspect_target(&self.locale, cancellation, progress)?;
         validate_release_locale(&self.locale, &policy.available_locales)?;
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         let updater = Updater::from_validated_target(self.paths.clone(), target);
         Ok(Box::new(AuthenticatedUpdateTarget {
             updater,
             source: Arc::clone(&self.content_source),
-            authenticator: self.authenticator.clone(),
+            authenticator,
             raw_manifest,
             manifest: std::sync::OnceLock::new(),
         }))
@@ -420,7 +403,7 @@ impl TargetResolver for AuthenticatedReleaseResolver {
 struct AuthenticatedUpdateTarget {
     updater: Updater,
     source: Arc<dyn ContentSource>,
-    authenticator: Option<Arc<dyn ManifestAuthenticator>>,
+    authenticator: Arc<dyn ManifestAuthenticator>,
     raw_manifest: Vec<u8>,
     manifest: std::sync::OnceLock<Arc<crate::updater::AuthenticatedManifest>>,
 }
@@ -430,17 +413,9 @@ impl AuthenticatedUpdateTarget {
         if let Some(manifest) = self.manifest.get() {
             return Ok(self.updater.with_manifest(Arc::clone(manifest)));
         }
-        let pinned;
-        let authenticator: &dyn ManifestAuthenticator = match &self.authenticator {
-            Some(auth) => auth.as_ref(),
-            None => {
-                pinned = PinnedRmanKey::load()?;
-                &pinned
-            }
-        };
         let manifest = Arc::new(crate::updater::parse_rman(
             &self.raw_manifest,
-            authenticator,
+            self.authenticator.as_ref(),
         )?);
         let _ = self.manifest.set(Arc::clone(&manifest));
         Ok(self.updater.with_manifest(manifest))

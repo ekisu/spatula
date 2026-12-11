@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -31,8 +29,6 @@ use crate::client::{BootstrapState, LaunchArguments, PlatformError, StartupPlatf
 use super::{
     HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport, validate_start_paths,
 };
-
-const MAX_LOG_READ: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct NativeProcess {
@@ -107,12 +103,7 @@ impl StartupPlatform for NativePlatform {
     type EvidenceCursor = u64;
 
     fn capture_log_cursor(&mut self) -> Result<Self::EvidenceCursor, PlatformError> {
-        match fs::metadata(self.configuration.evidence_log()) {
-            Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
-            Ok(_) => Err(PlatformError),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(_) => Err(PlatformError),
-        }
+        super::evidence::capture_log_cursor(self.configuration.evidence_log())
     }
 
     fn start(
@@ -165,23 +156,7 @@ impl StartupPlatform for NativePlatform {
         &mut self,
         cursor: &mut Self::EvidenceCursor,
     ) -> Result<String, PlatformError> {
-        let mut file = match File::open(self.configuration.evidence_log()) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-            Err(_) => return Err(PlatformError),
-        };
-        let length = file.metadata().map_err(|_| PlatformError)?.len();
-        if length < *cursor {
-            *cursor = 0;
-        }
-        file.seek(SeekFrom::Start(*cursor))
-            .map_err(|_| PlatformError)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_LOG_READ)
-            .read_to_end(&mut bytes)
-            .map_err(|_| PlatformError)?;
-        *cursor += bytes.len() as u64;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        super::evidence::read_fresh_log(self.configuration.evidence_log(), cursor)
     }
 
     fn terminate_tree(&mut self, process: &Self::Process) -> Result<(), PlatformError> {

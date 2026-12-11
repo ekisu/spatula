@@ -161,9 +161,9 @@ impl<'a> ReleaseInspector<'a> {
         cancellation: &CancellationToken,
         step: &mut dyn FnMut(u64),
     ) -> Result<(Release, PublicPolicy), LauncherError> {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let config = self.source.get(CLIENT_CONFIG_URL, 16 * 1024 * 1024)?;
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         checked_https(&config.final_url, CONFIG_HOST)?;
         if config.final_url != CLIENT_CONFIG_URL {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
@@ -177,7 +177,7 @@ impl<'a> ReleaseInspector<'a> {
         let release_url = sieve_url_for(&artifact, self.track)?;
         step(1);
         let releases = self.source.get(&release_url, 16 * 1024 * 1024)?;
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         checked_https(&releases.final_url, SIEVE_HOST)?;
         if releases.final_url != release_url {
             return Err(LauncherError::of(FailureCode::UntrustedRelease));
@@ -225,7 +225,7 @@ impl<'a> ReleaseInspector<'a> {
             &release.manifest_url,
             MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28,
         )?;
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if raw.final_url != release.manifest_url
             || raw.bytes.len() > MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28
         {
@@ -292,7 +292,7 @@ impl<'a> ReleaseInspector<'a> {
             &release.manifest_url,
             MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28,
         )?;
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if raw.final_url != release.manifest_url
             || raw.bytes.len() > MAX_MANIFEST_COMPRESSED + SIGNATURE_SIZE + 28
         {
@@ -1622,9 +1622,7 @@ impl ChunkDecoder {
         cancellation: &CancellationToken,
         progress: &mut dyn FnMut(u64),
     ) -> Result<(), LauncherError> {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         self.raw.reinit().map_err(|_| {
             log::debug!("chunk decode rejected zstd frame: chunk={:016X}", chunk.id);
             LauncherError::of(FailureCode::UntrustedRelease)
@@ -1688,9 +1686,7 @@ impl ChunkDecoder {
             progress(decoded_total);
         }
         loop {
-            if cancellation.is_cancelled() {
-                return Err(LauncherError::of(FailureCode::Cancelled));
-            }
+            cancellation.check()?;
             if last_remaining == 0 && in_pos == compressed.len() {
                 break;
             }
@@ -1761,9 +1757,7 @@ pub fn validate_bundle_file(
         .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     let mut row = [0u8; 16];
     for chunk in &bundle.chunks {
-        if cancellation.is_cancelled() {
-            return Err(LauncherError::of(FailureCode::Cancelled));
-        }
+        cancellation.check()?;
         file.read_exact(&mut row)
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
         let observed = (le_u64(&row, 0)?, le_u32(&row, 8)?, le_u32(&row, 12)?);
@@ -2125,12 +2119,4 @@ fn le_u64(data: &[u8], at: usize) -> Result<u64, LauncherError> {
             .try_into()
             .unwrap(),
     ))
-}
-
-fn cancellation_point(cancellation: &CancellationToken) -> Result<(), LauncherError> {
-    if cancellation.is_cancelled() {
-        Err(LauncherError::of(FailureCode::Cancelled))
-    } else {
-        Ok(())
-    }
 }

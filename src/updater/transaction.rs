@@ -431,7 +431,7 @@ fn plan_with_old_manifest(
             && let Some(old) = &old
         {
             for record in old.file_records() {
-                cancellation_point(cancellation)?;
+                cancellation.check()?;
                 let key = record.path().to_ascii_lowercase();
                 if !reusable.contains(&key)
                     && let Some(file) = target_files.get(&key)
@@ -512,7 +512,7 @@ fn clone_only_ids(
 ) -> Result<HashSet<u64>, LauncherError> {
     let mut covered = HashMap::new();
     for file in &target.files {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if reusable.contains(&file.path.to_ascii_lowercase()) {
             continue;
         }
@@ -623,7 +623,7 @@ pub(crate) fn reconcile(
         target.release_version,
         target.files.len()
     );
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     let _lock = RootLock::acquire(&paths.managed_root)?;
     log::debug!("reconcile: root lock acquired");
     let planning_started = Instant::now();
@@ -693,7 +693,7 @@ pub(crate) fn reconcile(
     log::debug!("reconcile: stale bundle work set purged");
     preflight(paths, &prepared.update, resources.space)?;
     log::debug!("reconcile: preflight passed");
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
 
     let generation = generation()?;
     let root_name = paths
@@ -800,7 +800,7 @@ pub(crate) fn reconcile(
             if !prepared.has_optimistic_sources {
                 return Err(LauncherError::of(FailureCode::UntrustedRelease));
             }
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             log::info!("reconcile: deferred source mismatch; replanning with verified sources");
             plan_started = Instant::now();
             remove_tree(&staging)?;
@@ -935,7 +935,7 @@ pub(crate) fn recover(
     if !journal.matches_track(target) {
         return Err(LauncherError::of(FailureCode::ForeignInstall));
     }
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     match journal.phase {
         Phase::Prepare | Phase::Backup => rollback(
             &paths.managed_root,
@@ -1059,7 +1059,7 @@ fn reusable_local_chunks(
 ) -> Result<BTreeMap<u64, LocalChunk>, LauncherError> {
     let mut pending = HashMap::new();
     for file in &target.files {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let needed = !reusable_files.contains(&file.path.to_ascii_lowercase());
         for chunk in &file.chunks {
             let entry = pending.entry(chunk.id).or_insert((chunk.size, false));
@@ -1089,7 +1089,7 @@ fn reusable_local_chunks(
         if pending.is_empty() {
             break;
         }
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let path = root.join(record.path());
 
         if let Some(sizes) = record.chunk_sizes() {
@@ -1097,7 +1097,7 @@ fn reusable_local_chunks(
                 let mut file_info: Option<Option<(u64, Arc<[u8]>)>> = None;
                 let mut offset = 0u64;
                 for (id, &size) in record.chunk_ids().zip(sizes) {
-                    cancellation_point(cancellation)?;
+                    cancellation.check()?;
                     if pending.get(&id) == Some(&(size, true)) {
                         if file_info.is_none() {
                             file_info = Some(match open_local_file(&path)? {
@@ -1136,7 +1136,7 @@ fn reusable_local_chunks(
             let mut input: Option<Option<BufferedLocalFile>> = None;
             let mut offset = 0u64;
             for (id, &size) in record.chunk_ids().zip(sizes) {
-                cancellation_point(cancellation)?;
+                cancellation.check()?;
                 if pending.get(&id) == Some(&(size, true)) {
                     if input.is_none() {
                         input = Some(open_buffered_local_file(&path)?);
@@ -1201,7 +1201,7 @@ fn reusable_local_chunks(
             hints.sort_by_key(|hint| hint.0);
             let mut input: Option<Option<BufferedLocalFile>> = None;
             for (offset, id, size) in hints {
-                cancellation_point(cancellation)?;
+                cancellation.check()?;
                 if pending.get(&id) != Some(&(size, true)) {
                     continue;
                 }
@@ -1304,7 +1304,7 @@ fn load_installed_manifest(
     {
         return Ok(None);
     }
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     let bytes = match source.read_release_manifest(state.release_id(), cancellation) {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(None),
@@ -1319,7 +1319,7 @@ fn load_installed_manifest(
             return Ok(None);
         }
     };
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     let key = PinnedRmanKey::load()?;
     let manifest = match parse_rman(&bytes, &key) {
         Ok(manifest) => manifest,
@@ -1965,7 +1965,7 @@ fn stage_pipeline<'a>(
     // Pre-create all unique staging parent directories once on the main thread.
     let mut parents = HashSet::new();
     for file in reusable_files.iter().chain(required.iter()) {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if let Some(parent) = staging.join(&file.path).parent()
             && parents.insert(parent.to_path_buf())
         {
@@ -2010,7 +2010,7 @@ fn stage_pipeline<'a>(
 
     let mut normal_entries: Vec<(usize, &'a ManagedFile)> = Vec::new();
     for (req_idx, &file) in required.iter().enumerate() {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if stage_worker_budget > 1
             && file.size() >= GIANT_MATERIALIZE_BYTES
             && file.chunks.len() >= GIANT_MATERIALIZE_CHUNKS
@@ -2244,7 +2244,7 @@ fn stage_pipeline<'a>(
                         if stop.load(Ordering::Acquire) {
                             return Ok(());
                         }
-                        cancellation_point(cancellation)?;
+                        cancellation.check()?;
                         match job {
                             StageJob::Excluded => {
                                 let mut local_reflink = try_reflink.load(Ordering::Relaxed);
@@ -2320,7 +2320,7 @@ fn stage_pipeline<'a>(
                                     if stop.load(Ordering::Acquire) {
                                         return Ok(());
                                     }
-                                    cancellation_point(cancellation)?;
+                                    cancellation.check()?;
                                     if !materialize_chunk_to_sink(
                                         expected,
                                         sources,
@@ -2510,7 +2510,7 @@ fn obtain_range(
         fs::remove_file(&partial).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
         retained = 0;
     }
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
 
     // Fast path: keep bounded transient range artifacts in RAM to avoid writing and re-reading
     // hundreds of MiB of work-set files on the happy path; spill partials to disk on cancel/error.
@@ -2558,7 +2558,7 @@ fn obtain_range(
                     return Err(error);
                 }
             };
-            if let Err(error) = cancellation_point(cancellation) {
+            if let Err(error) = cancellation.check() {
                 persist_partial(&buf);
                 return Err(error);
             }
@@ -2612,7 +2612,7 @@ fn obtain_range(
             response
         };
         drop(output);
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if response.start != request_start
             || response.end != range.end
             || response.total != range.bundle_size
@@ -3059,7 +3059,7 @@ fn materialize_chunk_to_sink<W: Write>(
     if sources.exempt.zeros.contains(expected) {
         let mut written = 0;
         while written < expected.size {
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             let n = (expected.size - written).min(ZERO_BLOCK.len() as u64) as usize;
             sink.write_all(&ZERO_BLOCK[..n]).map_err(staging_io)?;
             written += n as u64;
@@ -3133,7 +3133,7 @@ fn write_materialized_chunks(
     let mut output_offset = 0u64;
     let mut retained_bytes = 0u64;
     for (index, expected) in file.chunks.iter().enumerate() {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         if let Some(draft) = &mut draft
             && draft.can_retain(index, done, expected, cancellation)?
         {
@@ -3303,7 +3303,7 @@ fn copy_local_chunk(
     let mut copied = 0u64;
     // Fast path when the whole chunk fits in the current read-ahead buffer.
     if remaining > 0 {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let available = input
             .reader
             .fill_buf()
@@ -3330,7 +3330,7 @@ fn copy_local_chunk(
     }
     let mut hasher = blake3::Hasher::new();
     while remaining > 0 {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let available = input
             .reader
             .fill_buf()
@@ -3409,7 +3409,7 @@ fn verify_files_parallel(
     if workers <= 1 {
         let mut results = Vec::with_capacity(candidates.len());
         for &(_, file) in candidates {
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             results.push(verify_file(&root.join(&file.path), file, cancellation)?);
         }
         return Ok(results);
@@ -3439,7 +3439,8 @@ fn verify_files_parallel(
                         break;
                     };
                     let (_, file) = candidates[slot];
-                    match cancellation_point(cancellation)
+                    match cancellation
+                        .check()
                         .and_then(|()| verify_file(&root.join(&file.path), file, cancellation))
                     {
                         Ok(valid) => results[slot].store(valid, Ordering::Relaxed),
@@ -3568,7 +3569,7 @@ fn copy_directory(
     try_reflink: &mut bool,
     cancellation: &CancellationToken,
 ) -> Result<(), LauncherError> {
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     let metadata =
         fs::symlink_metadata(source).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -3992,14 +3993,6 @@ fn generation() -> Result<String, LauncherError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-fn cancellation_point(cancellation: &CancellationToken) -> Result<(), LauncherError> {
-    if cancellation.is_cancelled() {
-        Err(LauncherError::of(FailureCode::Cancelled))
-    } else {
-        Ok(())
-    }
 }
 
 fn reject_symlink(path: &Path) -> Result<(), LauncherError> {

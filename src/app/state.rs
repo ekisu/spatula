@@ -670,7 +670,7 @@ impl LauncherState {
                 self.open_install_location(InstallIntent::ChangeFolder);
             }
             _ => {
-                if let Some(request) = model.channel.primary_request_for(model.track.channel()) {
+                if let Some(request) = model.channel.primary_request() {
                     self.dispatch_operation(request);
                 }
             }

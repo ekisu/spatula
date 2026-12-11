@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,14 +11,14 @@ use std::time::{Duration, Instant};
 use crate::client::{BootstrapState, LaunchArguments, PlatformError, StartupPlatform};
 
 use super::{
-    HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport, validate_start_paths,
+    HostPlatform, LaunchConfiguration, LaunchRuntime, PrerequisiteReport, program_on_path,
+    validate_start_paths,
 };
 
 mod scope;
 pub use scope::{GameScope, ScopeUnavailable};
 
 const DLL_OVERRIDES: &str = "mscoree,mshtml=;d3d9,d3d10core,d3d11,dxgi,d3d12,d3d12core=n";
-const MAX_LOG_READ: u64 = 4 * 1024 * 1024;
 const SHIPPING_EXECUTABLE: &str = "TFTClient-Win64-Shipping.exe";
 const GAME_LOG_RELATIVE: &str = "AppData/Local/TFT/Saved/Logs/TFT.log";
 
@@ -147,25 +146,12 @@ fn managed_wine_command(scope: &GameScope, binary: &Path) -> Command {
     command
 }
 
-fn program_on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .map(|directory| directory.join(program))
-        .any(|candidate| candidate.is_file())
-}
-
 impl StartupPlatform for NativePlatform {
     type Process = NativeProcess;
     type EvidenceCursor = u64;
 
     fn capture_log_cursor(&mut self) -> Result<Self::EvidenceCursor, PlatformError> {
-        match fs::metadata(&self.evidence_path) {
-            Ok(metadata) if metadata.is_file() => Ok(metadata.len()),
-            Ok(_) => Err(PlatformError),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(_) => Err(PlatformError),
-        }
+        super::evidence::capture_log_cursor(&self.evidence_path)
     }
 
     fn start(
@@ -243,23 +229,7 @@ impl StartupPlatform for NativePlatform {
         &mut self,
         cursor: &mut Self::EvidenceCursor,
     ) -> Result<String, PlatformError> {
-        let mut file = match File::open(&self.evidence_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
-            Err(_) => return Err(PlatformError),
-        };
-        let length = file.metadata().map_err(|_| PlatformError)?.len();
-        if length < *cursor {
-            *cursor = 0;
-        }
-        file.seek(SeekFrom::Start(*cursor))
-            .map_err(|_| PlatformError)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_LOG_READ)
-            .read_to_end(&mut bytes)
-            .map_err(|_| PlatformError)?;
-        *cursor += bytes.len() as u64;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        super::evidence::read_fresh_log(&self.evidence_path, cursor)
     }
 
     fn terminate_tree(&mut self, process: &Self::Process) -> Result<(), PlatformError> {

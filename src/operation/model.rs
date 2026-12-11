@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use crate::auth::AccountIdentity;
-use crate::error::LauncherError as OperationFailure;
+use crate::error::{FailureCode, LauncherError as OperationFailure};
 use crate::updater::{HealthReport, LocalInstallInspection};
 
 pub type OperationId = u64;
@@ -196,6 +196,14 @@ impl CancellationToken {
 
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn check(&self) -> Result<(), OperationFailure> {
+        if self.is_cancelled() {
+            Err(OperationFailure::of(FailureCode::Cancelled))
+        } else {
+            Ok(())
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {

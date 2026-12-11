@@ -420,7 +420,7 @@ impl RuntimeManager {
                 return Err(LauncherError::of(FailureCode::RuntimeUnavailable));
             }
         }
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
 
         let wine_root = self.storage.wine();
         ensure_directory(&wine_root)?;
@@ -449,7 +449,7 @@ impl RuntimeManager {
             let validated = Instant::now();
             validate_runtime_tree_at(&staging)?;
             configure_step(progress, 2, 5)?;
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             let promoted = Instant::now();
 
             fs::rename(&staging, self.storage.wine_runtime())
@@ -491,7 +491,7 @@ impl RuntimeManager {
             Some(timings) => timings,
             None => &mut local,
         };
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         progress(OperationProgress {
             stage: ProgressStage::Download,
             completed: 0,
@@ -500,7 +500,7 @@ impl RuntimeManager {
         let resolved = Instant::now();
         let release = release_source.latest(cancellation)?;
         record.resolve = resolved.elapsed();
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let state = match self.status(Some(&release))? {
             RuntimeStatus::Ready(state) => state,
             RuntimeStatus::Missing => self.install(
@@ -530,7 +530,7 @@ impl RuntimeManager {
             Some(timings) => timings,
             None => &mut local,
         };
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         self.validate_storage()?;
         let prefix = self.storage.wine_prefix();
         let runtime = self.storage.wine_runtime();
@@ -711,7 +711,7 @@ fn download_verified_artifact(
         let mut completed = 0_u64;
         let mut buffer = [0_u8; 64 * 1024];
         while completed < retained {
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             let read = existing
                 .read(&mut buffer)
                 .map_err(|_| LauncherError::of(FailureCode::Filesystem))?;
@@ -766,7 +766,7 @@ fn download_verified_artifact(
     if let Some(timings) = timings.as_mut() {
         timings.download = download_started.elapsed();
     }
-    cancellation_point(cancellation)?;
+    cancellation.check()?;
     if retained != release.artifact_size()
         || hasher.finalize().as_slice() != release.artifact_sha256
     {
@@ -874,7 +874,7 @@ fn extract_archive(
     let mut symlink_targets = Vec::new();
 
     for entry in entries {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         entry_count = entry_count
             .checked_add(1)
             .ok_or(LauncherError::of(FailureCode::UntrustedRelease))?;
@@ -1015,7 +1015,7 @@ fn copy_archive_file(
 ) -> Result<(), LauncherError> {
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        cancellation_point(cancellation)?;
+        cancellation.check()?;
         let read = input
             .read(&mut buffer)
             .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
@@ -1451,22 +1451,13 @@ fn expected_drive_link(path: &Path, target: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn managed_wine_command(program: &Path) -> Command {
-    if program_on_path("steam-run") {
+    if crate::platform::program_on_path("steam-run") {
         let mut command = Command::new("steam-run");
         command.arg(program);
         command
     } else {
         Command::new(program)
     }
-}
-
-#[cfg(target_os = "linux")]
-fn program_on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .map(|directory| directory.join(program))
-        .any(|candidate| candidate.is_file())
 }
 
 fn private_create_new(path: &Path) -> Result<File, LauncherError> {
@@ -1593,14 +1584,6 @@ fn unique_suffix() -> String {
     format!("{}-{timestamp}-{counter}", std::process::id())
 }
 
-fn cancellation_point(cancellation: &CancellationToken) -> Result<(), LauncherError> {
-    if cancellation.is_cancelled() {
-        Err(LauncherError::of(FailureCode::Cancelled))
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1650,7 +1633,7 @@ mod tests {
             cancellation: &CancellationToken,
             progress: &mut dyn FnMut(OperationProgress),
         ) -> Result<(), LauncherError> {
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             let start = usize::try_from(start)
                 .map_err(|_| LauncherError::of(FailureCode::UntrustedRelease))?;
             sink.write_all(
@@ -1677,7 +1660,7 @@ mod tests {
             &self,
             cancellation: &CancellationToken,
         ) -> Result<RuntimeRelease, LauncherError> {
-            cancellation_point(cancellation)?;
+            cancellation.check()?;
             Ok(self.release.clone())
         }
     }
