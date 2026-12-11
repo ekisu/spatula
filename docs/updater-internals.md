@@ -211,10 +211,17 @@ boundaries or change EOF, cancellation, or pre/post file identity checks.
 
 ## Transaction and reconcile
 
-`transaction.rs` owns the single reconciliation engine behind `Ensure`,
-`Repair`, and `Run`. Its public surface is `plan`, `preflight`, and
-`reconcile`; the transaction internals are private so callers cannot skip
-staging or promote directly.
+`src/updater/transaction/mod.rs` coordinates the single reconciliation engine
+behind `Ensure`, `Repair`, and `Run`. Callers can preview a plan or request
+reconciliation; preflight, staging and promotion stay inside the transaction.
+
+- `planning.rs` and `local.rs` classify files, select local sources and budget space.
+- `ranges.rs` indexes compressed ranges and owns the transient work set;
+  `download.rs` fetches one resumable range.
+- `pipeline.rs` schedules transfers and staging jobs. `materialize.rs` rebuilds
+  individual files and `verification.rs` checks reusable, staged and promoted data.
+- `journal.rs` owns the root lock, recovery and rollback. `files.rs` provides
+  filesystem primitives, including durable replacement and tree sync.
 
 ### Planning (`plan`)
 
