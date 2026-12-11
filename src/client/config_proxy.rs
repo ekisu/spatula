@@ -100,9 +100,8 @@ impl ClientConfigProxy {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // CLI handoff can end the launcher process (and its session) as soon as
-        // the shipping client is detected. Detach the proxy before spawning so
-        // terminal/session cleanup cannot send it SIGHUP and close its listener.
+        // The game can outlive the launcher. Detach the proxy so session
+        // cleanup cannot send it SIGHUP and close its listener.
         unsafe {
             command.pre_exec(|| {
                 // A freshly spawned child is not a process-group leader, so setsid

@@ -177,23 +177,6 @@ builds do not enable `inspection`.
   authenticate, or launch TFTClient unless the task explicitly authorizes that
   live operation.
 
-Use the headless operation entry point when exercising launcher behavior without
-the GUI:
-
-```text
-cargo run -- --cli <ensure|verify|repair|update|run|launch|clear-sign-in-data>
-```
-
-Omitting the command after `--cli` defaults to `ensure`; `install` is also
-accepted as an alias for `ensure`. `verify` checks the managed installation,
-while `ensure`, `repair`, and `update` may change it. `run` reconciles the
-installation and then performs interactive authorization and launch; `launch`
-requires an already-current installation but still authorizes and starts the
-client. `clear-sign-in-data` deletes the dedicated login profile and
-`account.json`. Treat commands
-that mutate state, open authentication, or launch TFTClient as explicit live
-operations subject to the same safety rules as their GUI equivalents.
-
 ## Live Clean-Install Benchmark
 
 `tests/live_clean_install_benchmark.rs` is the opt-in benchmark that performs a

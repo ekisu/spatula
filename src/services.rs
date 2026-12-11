@@ -11,7 +11,7 @@ use crate::auth::{
     AuthorizationFailure, AuthorizationKey, OpaqueBrowserProfile, account_region_from_userinfo,
     acquire_authorization, acquire_identity, acquire_identity_credentials,
 };
-use crate::channel::{LiveRegion, ReleaseTrack};
+use crate::channel::ReleaseTrack;
 use crate::client::{
     CLIENT_CONFIG_URL, ClientError, ClientFailure, ClientSettingsPaths, KeyPairPolicy,
     RiotGamesApiSettings, StartupPlatform, start_and_supervise,
@@ -720,34 +720,6 @@ pub fn runtime_config_from_environment() -> Result<RuntimeConfig, LauncherError>
     RuntimeConfig::from_environment(preferences).map_err(map_preferences_error)
 }
 
-pub fn operation_service_for_track_from_environment(
-    track: ReleaseTrack,
-) -> Result<OperationService, LauncherError> {
-    let config = runtime_config_from_environment()?;
-    build_operation_service_for_track(&config, track)
-}
-
-pub fn probe_account_region_from_environment() -> Result<AccountRegionObservation, LauncherError> {
-    let config = runtime_config_from_environment()?;
-    probe_account_region(&config)
-}
-
-pub fn probe_account_region(
-    config: &RuntimeConfig,
-) -> Result<AccountRegionObservation, LauncherError> {
-    let (identity, observation) = probe_account(config, &CancellationToken::new())?;
-    live_region_from_observation(&observation)?;
-    if let Err(failure) =
-        AccountIdentityStore::new(config.storage.account_identity()).save(&identity)
-    {
-        log::warn!(
-            "validated account presentation could not be saved: {}",
-            failure.code()
-        );
-    }
-    Ok(observation)
-}
-
 pub fn has_saved_session(storage: &StorageLayout) -> bool {
     let profile = storage.auth_profile();
     let has_profile_entries = std::fs::read_dir(&profile)
@@ -978,14 +950,6 @@ fn observe_account(
     )
     .map_err(|_| LauncherError::of(FailureCode::Authentication))?;
     Ok((credentials.into_identity(), observation))
-}
-
-pub fn live_region_from_observation(
-    observation: &AccountRegionObservation,
-) -> Result<LiveRegion, LauncherError> {
-    release_track_from_observation(observation)?
-        .live_region()
-        .ok_or(LauncherError::of(FailureCode::Authentication))
 }
 
 pub(crate) fn release_track_from_observation(
@@ -1528,8 +1492,13 @@ mod tests {
         assert_eq!(resolve(Some("PBE1"), Some("PBE1")), Ok(ReleaseTrack::pbe()));
         assert_eq!(
             resolve(None, Some("BR1")),
-            Ok(ReleaseTrack::live(LiveRegion::Br1))
+            Ok(ReleaseTrack::live(crate::channel::LiveRegion::Br1))
         );
+        assert_eq!(
+            resolve(Some("BR1"), Some("BR1")),
+            Ok(ReleaseTrack::live(crate::channel::LiveRegion::Br1))
+        );
+        assert!(resolve(Some("BR1"), None).is_err());
         assert!(resolve(Some("PBE1"), None).is_err());
         assert!(resolve(None, Some("ZZZ1")).is_err());
         assert!(resolve(Some("BR1"), Some("PBE1")).is_err());

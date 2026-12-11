@@ -186,15 +186,8 @@ redirect-free for metadata; every path is validated; every boundary is an
 explicit trait so offline tests can replace it. Full mechanics:
 `docs/updater-internals.md`.
 
-## Command surface
-
-`--cli <ensure|verify|repair|update|run|launch|clear-sign-in-data>` is the
-headless entry point. `ensure` (alias `install`) reconciles to current,
-`verify` checks, `repair`/`update` change state, `run` reconciles then
-authorizes and launches, `launch` requires an already-current install,
-`clear-sign-in-data` deletes the login profile and account presentation record.
-`run` and `launch` retry once
-on authorization rejection.
+The desktop starts operations through `OperationService`. Launch authorization
+is retried once on rejection.
 
 ## Module boundaries
 

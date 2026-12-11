@@ -45,7 +45,7 @@ before preferences are saved atomically. Changing the root later prepares a new
 runtime before saving and swaps to it without moving, inspecting, or deleting
 the old installation, browser profile, client data, or Wine prefix.
 
-Development and CLI environments can opt into an explicit read-only adapter:
+Development environments can opt into an explicit read-only adapter:
 
 - `SPATULA_CONFIGURATION_SOURCE=environment`
 - `SPATULA_DATA_ROOT`

@@ -71,8 +71,8 @@ installation and play. `PBE1` routes to PBE; a supported regional platform
 routes to Live. Missing, conflicting, and unsupported values block setup.
 A different Live region cannot take over a region-pinned installation.
 
-Explicit environment mode is a read-only configuration source for CLI,
-development, and bounded experiments. It requires
+Explicit environment mode is a read-only configuration source for development
+and bounded experiments. It requires
 `SPATULA_CONFIGURATION_SOURCE=environment` and `SPATULA_DATA_ROOT`; optional
 locale and development capability variables are resolved once into the same
 immutable runtime configuration used by persisted mode. Settings cannot edit an
@@ -105,9 +105,7 @@ The home action follows typed state:
 PBE and Live support the complete reconcile/authenticate/launch route. Desktop
 launch obtains a fresh one-use authorization code after reconciliation and checks
 the resulting browser session against the confirmed account and track before
-starting the client. CLI Live operations still require an explicit
-`--region` and refuse it unless a fresh authenticated account probe returns the
-same region.
+starting the client.
 One configured locale is used for trusted target selection and client settings;
 unsupported locale selection fails closed.
 
@@ -134,8 +132,7 @@ present. Successful desktop account setup refreshes the display-only
 
 After launch authorization closes its browser, the desktop checks the resulting
 session without prompting again. If it cannot confirm the same account and
-track, the code is discarded and the user can sign in again. The explicit CLI
-launch path retains its separate, optional presentation read. Tokens and raw
+track, the code is discarded and the user can sign in again. Tokens and raw
 responses are never persisted.
 
 The hidden-profile callback/window behavior is automated offline and was observed

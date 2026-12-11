@@ -1,13 +1,9 @@
 use std::time::Duration;
 
-use spatula::auth::AccountRegionObservation;
-use spatula::channel::LiveRegion;
 use spatula::config::{CapabilitySources, ConfigurationSource, LauncherPreferences, RuntimeConfig};
 use spatula::error::{FailureCode, LauncherError};
 use spatula::operation::{OperationPhase, OperationRequest};
-use spatula::services::{
-    build_operation_service, live_region_from_observation, runtime_config_from_environment,
-};
+use spatula::services::{build_operation_service, runtime_config_from_environment};
 use tempfile::TempDir;
 
 #[test]
@@ -196,36 +192,4 @@ fn storage_layout_is_the_only_source_of_service_paths() {
     );
     assert_eq!(config.storage.wine_prefix(), data_root.join("wine/prefix"));
     assert_eq!(config.preferences.locale(), "en_US");
-}
-
-#[test]
-fn live_region_requires_supported_authenticated_userinfo() {
-    let observation = AccountRegionObservation {
-        id_token_platform: Some("BR1".to_owned()),
-        userinfo_platform: Some("BR1".to_owned()),
-    };
-    assert_eq!(
-        live_region_from_observation(&observation),
-        Ok(LiveRegion::Br1)
-    );
-
-    for rejected in [
-        AccountRegionObservation {
-            id_token_platform: Some("BR1".to_owned()),
-            userinfo_platform: None,
-        },
-        AccountRegionObservation {
-            id_token_platform: Some("PBE1".to_owned()),
-            userinfo_platform: Some("BR1".to_owned()),
-        },
-        AccountRegionObservation {
-            id_token_platform: None,
-            userinfo_platform: Some("PBE1".to_owned()),
-        },
-    ] {
-        assert_eq!(
-            live_region_from_observation(&rejected).unwrap_err(),
-            LauncherError::of(FailureCode::Authentication)
-        );
-    }
 }
