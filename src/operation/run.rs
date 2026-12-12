@@ -1021,6 +1021,8 @@ struct ProgressBand {
 /// for the whole operation, so sequential sub-steps never reset the bar.
 struct ProgressAggregator {
     started: Instant,
+    downstream_seconds: Option<f64>,
+    download_origin: Option<(f64, f64)>,
     bands: Vec<ProgressBand>,
     last: u64,
     last_stage: ProgressStage,
@@ -1170,6 +1172,12 @@ impl ProgressAggregator {
         }
         Self {
             started: Instant::now(),
+            downstream_seconds: match request {
+                OperationRequest::Ensure => Some(125.0),
+                OperationRequest::Run => Some(145.0), // Includes client startup.
+                _ => None,
+            },
+            download_origin: None,
             bands,
             last: 0,
             last_stage: ProgressStage::Inspect,
@@ -1192,7 +1200,7 @@ impl ProgressAggregator {
         stage: ProgressStage,
         completed: u64,
         total: Option<u64>,
-        _elapsed: std::time::Duration,
+        elapsed: std::time::Duration,
     ) -> OperationProgress {
         let Some(band) = self.bands.iter().find(|band| {
             band.phase == phase
@@ -1215,7 +1223,20 @@ impl ProgressAggregator {
             };
         };
         let fraction = (completed as f64 / total as f64).clamp(0.0, 1.0);
-        let scaled = (band.start + (band.end - band.start) * fraction) * PROGRESS_SCALE as f64;
+        let mut position = band.start + (band.end - band.start) * fraction;
+        if phase == OperationPhase::ReconcilingInstallation
+            && stage == ProgressStage::Download
+            && let Some(downstream) = self.downstream_seconds
+        {
+            let seconds = elapsed.as_secs_f64();
+            // A resumed download's existing bytes aren't evidence of transfer speed.
+            let (start, initial) = *self.download_origin.get_or_insert((seconds, fraction));
+            if seconds > start && fraction > initial {
+                let remaining = (seconds - start) * (1.0 - fraction) / (fraction - initial);
+                position = (seconds / (seconds + remaining + downstream)).min(0.99);
+            }
+        }
+        let scaled = position * PROGRESS_SCALE as f64;
         let scaled = scaled
             .round()
             .clamp(self.last as f64, PROGRESS_SCALE as f64) as u64;
