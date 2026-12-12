@@ -1295,7 +1295,7 @@ impl ProgressAggregator {
         } else {
             None
         }
-        .unwrap_or_else(|| band.start + (band.end - band.start) * fraction);
+        .unwrap_or(band.start + (band.end - band.start) * fraction);
         let scaled = position * PROGRESS_SCALE as f64;
         let scaled = scaled
             .round()
