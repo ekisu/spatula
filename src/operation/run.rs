@@ -1254,6 +1254,10 @@ impl ProgressAggregator {
                 (OperationRequest::Run, ProgressStage::Download) => {
                     (65.0 + total as f64 / 20_000_000.0).min(155.0)
                 }
+                (OperationRequest::Ensure | OperationRequest::Run, ProgressStage::Materialize) => {
+                    let visible_seconds = seconds - start + remaining;
+                    downstream * (visible_seconds / 65.0).sqrt().clamp(0.60, 1.3)
+                }
                 _ => downstream,
             };
             (seconds / (seconds + remaining + downstream)).min(0.99)
