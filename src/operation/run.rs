@@ -1068,7 +1068,7 @@ impl ReconcileOrigins {
         let downstream = match stage {
             ProgressStage::Download if run => (65.0 + total as f64 / 20_000_000.0)
                 .min(155.0)
-                .max(total as f64 / 15_000_000.0)
+                .max((total as f64 - 500_000_000.0) / 12_000_000.0)
                 .min(600.0),
             ProgressStage::Download => 125.0,
             ProgressStage::Materialize => {
