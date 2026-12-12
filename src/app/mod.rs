@@ -41,18 +41,24 @@ pub fn run_desktop() {
     let handle = app.handle();
     let init_handle = handle.clone();
     let init_tray = tray.clone();
-    let ready_handle = handle.clone();
     let tray_for_install = tray.clone();
 
-    tray_for_install.install(handle);
+    tray_for_install.install(handle.clone());
+    let early = !rune::is_headless() && std::env::args_os().len() == 1;
 
-    app.init(move || LauncherState::new(Some(init_handle), init_tray))
-        .on_ready(move |_| {
-            ready_handle.update(|state, _| {
-                state.start_bootstrap();
-            });
-        })
-        .run();
+    app.init(move || {
+        // Interactive scenes aren't headless, and Rune applies them only after init.
+        if early {
+            LauncherState::spawn_bootstrap(init_handle.clone());
+        }
+        LauncherState::new(Some(init_handle), init_tray)
+    })
+    .on_ready(move |_| {
+        if !early {
+            handle.update(|state, _| state.start_bootstrap());
+        }
+    })
+    .run();
 
     tray.shutdown();
 }

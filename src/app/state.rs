@@ -287,41 +287,33 @@ impl LauncherState {
         let Some(handle) = self.handle.clone() else {
             return;
         };
+        Self::spawn_bootstrap(handle);
+    }
+
+    pub(super) fn spawn_bootstrap(handle: AppHandle<Self>) {
         std::thread::Builder::new()
             .name("spatula-bootstrap".to_owned())
-            .spawn(move || {
-                let outcome = run_bootstrap();
-                handle.update(move |state, tx| {
-                    state.on_bootstrapped(outcome, tx);
-                });
-            })
+            .spawn(move || run_bootstrap(handle))
             .ok();
     }
 
-    fn on_bootstrapped(&mut self, outcome: BootstrapOutcome, tx: &mut Tx) {
+    fn on_bootstrapped(&mut self, outcome: BootstrapOutcome, setup: AccountSetup, tx: &mut Tx) {
         match outcome {
             BootstrapOutcome::Ready(config, service) => {
                 // Immediately load cached seasonal banner and refresh quietly in background.
                 self.start_artwork_refresh(config.storage.seasonal_banner_cache());
 
-                let should_resume = has_saved_session(&config.storage);
-                let remembered =
-                    AccountIdentityStore::new(config.storage.account_identity()).load();
                 self.runtime_generation = self.runtime_generation.wrapping_add(1);
                 let generation = self.runtime_generation;
                 let snapshot = self.subscribe_operation(&service, generation);
                 self.bootstrap = BootstrapState::Ready(Box::new(AppRuntime {
-                    config: config.clone(),
+                    config,
                     operation: service,
                     snapshot,
                     generation,
                 }));
 
-                if should_resume {
-                    self.start_silent_resume(config, remembered);
-                } else {
-                    self.account_setup = AccountSetup::SignedOut { error: None };
-                }
+                self.account_setup = setup;
                 tx.instant();
             }
             BootstrapOutcome::Invalid(failure) => {
@@ -359,37 +351,12 @@ impl LauncherState {
             .ok();
     }
 
-    fn start_silent_resume(&mut self, config: RuntimeConfig, remembered: Option<AccountIdentity>) {
-        let cancellation = CancellationToken::new();
-        let token = cancellation.clone();
-        self.account_setup = AccountSetup::Resuming {
-            remembered,
-            cancellation,
-        };
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
-        std::thread::Builder::new()
-            .name("spatula-silent-resume".to_owned())
-            .spawn(move || {
-                let result = setup_account_with_mode(config, &token, false);
-                handle.update(move |state, tx| {
-                    state.on_account_setup_finished(result, false, tx);
-                });
-            })
-            .ok();
-    }
-
     pub fn start_sign_in(&mut self) {
         self.active_popover = ActivePopover::None;
         let Some(config) = self.runtime_config().cloned() else {
             return;
         };
-        if let AccountSetup::SigningIn { cancellation }
-        | AccountSetup::Resuming { cancellation, .. } = &self.account_setup
-        {
-            cancellation.cancel();
-        }
+        self.cancel_sign_in();
         let cancellation = CancellationToken::new();
         let token = cancellation.clone();
         self.account_setup = AccountSetup::SigningIn { cancellation };
@@ -398,12 +365,7 @@ impl LauncherState {
         };
         std::thread::Builder::new()
             .name("spatula-account-signin".to_owned())
-            .spawn(move || {
-                let result = setup_account_with_mode(config, &token, true);
-                handle.update(move |state, tx| {
-                    state.on_account_setup_finished(result, true, tx);
-                });
-            })
+            .spawn(move || run_account_setup(handle, config, token, true))
             .ok();
     }
 
@@ -1314,7 +1276,30 @@ enum BootstrapOutcome {
     ExplicitError(LauncherError),
 }
 
-fn run_bootstrap() -> BootstrapOutcome {
+fn run_bootstrap(handle: AppHandle<LauncherState>) {
+    let outcome = load_bootstrap();
+    let (setup, resume) = match &outcome {
+        BootstrapOutcome::Ready(config, _) if has_saved_session(&config.storage) => {
+            let remembered = AccountIdentityStore::new(config.storage.account_identity()).load();
+            let cancellation = CancellationToken::new();
+            let resume = (config.clone(), cancellation.clone());
+            let setup = AccountSetup::Resuming {
+                remembered,
+                cancellation,
+            };
+            (setup, Some(resume))
+        }
+        _ => (AccountSetup::SignedOut { error: None }, None),
+    };
+
+    // Rune drains updates in order, so resume can overlap UI initialization.
+    handle.update(move |state, tx| state.on_bootstrapped(outcome, setup, tx));
+    if let Some((config, token)) = resume {
+        run_account_setup(handle, config, token, false);
+    }
+}
+
+fn load_bootstrap() -> BootstrapOutcome {
     if std::env::var_os("SPATULA_CONFIGURATION_SOURCE").is_some() {
         return match runtime_config_from_environment()
             .and_then(|config| build_account_setup_service(&config).map(|svc| (config, svc)))
@@ -1411,6 +1396,21 @@ fn save_preferences_if_persisted(config: &RuntimeConfig) {
     {
         log::warn!("could not save launcher preferences: {failure}");
     }
+}
+
+fn run_account_setup(
+    handle: AppHandle<LauncherState>,
+    config: RuntimeConfig,
+    token: CancellationToken,
+    interactive: bool,
+) {
+    let result = setup_account_with_mode(config, &token, interactive);
+    handle.update(move |state, tx| {
+        // Cancellation or a replacement sign-in can race an already queued result.
+        if !token.is_cancelled() {
+            state.on_account_setup_finished(result, interactive, tx);
+        }
+    });
 }
 
 fn setup_account_with_mode(
