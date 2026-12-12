@@ -1258,6 +1258,15 @@ impl ProgressAggregator {
                     let visible_seconds = seconds - start + remaining;
                     downstream * (visible_seconds / 65.0).sqrt().clamp(0.60, 1.3)
                 }
+                (OperationRequest::Ensure | OperationRequest::Run, ProgressStage::Verify) => {
+                    let verify_seconds = seconds - start + remaining;
+                    let startup = if self.request == OperationRequest::Run {
+                        18.0
+                    } else {
+                        0.0
+                    };
+                    (verify_seconds * 0.75).clamp(5.0, 60.0) + startup
+                }
                 _ => downstream,
             };
             (seconds / (seconds + remaining + downstream)).min(0.99)
