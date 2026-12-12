@@ -1022,6 +1022,7 @@ struct ProgressBand {
 /// Maps per-phase, per-stage byte progress onto a single monotonic 0..1 scale
 /// for the whole operation, so sequential sub-steps never reset the bar.
 struct ProgressAggregator {
+    request: OperationRequest,
     started: Instant,
     bands: Vec<ProgressBand>,
     last: u64,
@@ -1184,6 +1185,7 @@ impl ProgressAggregator {
             cursor += width;
         }
         Self {
+            request,
             started: Instant::now(),
             bands,
             last: 0,
@@ -1247,6 +1249,12 @@ impl ProgressAggregator {
                 (seconds - start) * (1.0 - fraction) / (fraction - initial)
             } else {
                 f64::INFINITY // Hold the last position until a rate is observable.
+            };
+            let downstream = match (self.request, stage) {
+                (OperationRequest::Run, ProgressStage::Download) => {
+                    (65.0 + total as f64 / 20_000_000.0).min(155.0)
+                }
+                _ => downstream,
             };
             (seconds / (seconds + remaining + downstream)).min(0.99)
         } else {
