@@ -88,6 +88,41 @@ inspection. It did not install a new release and must not be compared to the
 was stopped after its bounded trial, and the launch lease was allowed to drain
 before the next one.
 
+### Temporal progress replay
+
+The offline ruler in `src/operation/run/temporal.rs` feeds timestamped
+reconciliation events to the production aggregator. In the development
+shell, run:
+
+```bash
+test-dev --lib temporal_ruler -- --ignored --nocapture
+```
+
+The ten synthetic scenarios vary planning delay, transfer size, stage
+durations and staging overlap. For each, the tuple is mean absolute error
+and p95 absolute error in percentage points, then seconds at a displayed
+100% before completion. Every 100 ms the scorer compares the rounded
+integer percentage to elapsed time divided by final duration. Each run
+gets equal weight in its group's mean. Only the scorer knows the end
+time; the estimator receives elapsed time and the current event.
+
+For recorded inputs, set `SPATULA_PROGRESS_TRACE_DIR` to an existing,
+empty directory outside the source and trial trees when running the
+opt-in live benchmarks below. Set it again for the offline command.
+Each successful trial creates a new `clean-N.tsv` or `update-N.tsv`;
+columns are microseconds since resolution began, stage, completed,
+and total (zero for unknown), ending with an End marker. Use separate
+directories for separate benchmark invocations.
+
+The trace includes resolution time but only records reconciliation
+events. Clean scoring stops when reconciliation finishes, excluding
+the separate Wine worker and prefix setup. Update scoring appends a
+**modeled** 18 seconds for warm launch, based on historical release
+timings. It does not measure login, client launch or interactive waits.
+The benchmarks use different worker budgets from the corresponding
+UI operations. Neither replay measures rendering delays or proves
+accuracy on other disks, connections or releases.
+
 ### Real PBE Update Comparison
 
 The standalone [iteration scenario](real-pbe-update.md) records the
