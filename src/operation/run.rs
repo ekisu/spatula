@@ -1015,14 +1015,14 @@ struct ProgressBand {
     stage: ProgressStage,
     start: f64,
     end: f64,
+    downstream_seconds: Option<f64>,
+    origin: Option<(f64, f64)>,
 }
 
 /// Maps per-phase, per-stage byte progress onto a single monotonic 0..1 scale
 /// for the whole operation, so sequential sub-steps never reset the bar.
 struct ProgressAggregator {
     started: Instant,
-    downstream_seconds: Option<f64>,
-    download_origin: Option<(f64, f64)>,
     bands: Vec<ProgressBand>,
     last: u64,
     last_stage: ProgressStage,
@@ -1162,22 +1162,25 @@ impl ProgressAggregator {
         let mut cursor = 0.0;
         for ((phase, stage), weight) in weights {
             let width = f64::from(*weight) / total_weight as f64;
+            let downstream_seconds = match (request, *stage) {
+                (OperationRequest::Ensure, ProgressStage::Download) => Some(125.0),
+                (OperationRequest::Run, ProgressStage::Download) => Some(145.0),
+                (OperationRequest::Ensure, ProgressStage::Materialize) => Some(65.0),
+                (OperationRequest::Run, ProgressStage::Materialize) => Some(83.0),
+                _ => None,
+            };
             bands.push(ProgressBand {
                 phase: *phase,
                 stage: *stage,
                 start: cursor,
                 end: cursor + width,
+                downstream_seconds,
+                origin: None,
             });
             cursor += width;
         }
         Self {
             started: Instant::now(),
-            downstream_seconds: match request {
-                OperationRequest::Ensure => Some(125.0),
-                OperationRequest::Run => Some(145.0), // Includes client startup.
-                _ => None,
-            },
-            download_origin: None,
             bands,
             last: 0,
             last_stage: ProgressStage::Inspect,
@@ -1202,7 +1205,7 @@ impl ProgressAggregator {
         total: Option<u64>,
         elapsed: std::time::Duration,
     ) -> OperationProgress {
-        let Some(band) = self.bands.iter().find(|band| {
+        let Some(band) = self.bands.iter_mut().find(|band| {
             band.phase == phase
                 && (band.stage == stage
                     || (phase == OperationPhase::VerifyingInstallation
@@ -1223,19 +1226,23 @@ impl ProgressAggregator {
             };
         };
         let fraction = (completed as f64 / total as f64).clamp(0.0, 1.0);
-        let mut position = band.start + (band.end - band.start) * fraction;
-        if phase == OperationPhase::ReconcilingInstallation
-            && stage == ProgressStage::Download
-            && let Some(downstream) = self.downstream_seconds
+        let position = if phase == OperationPhase::ReconcilingInstallation
+            && let Some(downstream) = band.downstream_seconds
         {
             let seconds = elapsed.as_secs_f64();
-            // A resumed download's existing bytes aren't evidence of transfer speed.
-            let (start, initial) = *self.download_origin.get_or_insert((seconds, fraction));
-            if seconds > start && fraction > initial {
-                let remaining = (seconds - start) * (1.0 - fraction) / (fraction - initial);
-                position = (seconds / (seconds + remaining + downstream)).min(0.99);
-            }
-        }
+            // Resumed or overlapping work can already be partway through the stage.
+            let (start, initial) = *band.origin.get_or_insert((seconds, fraction));
+            let remaining = if fraction >= 1.0 {
+                0.0
+            } else if seconds > start && fraction > initial {
+                (seconds - start) * (1.0 - fraction) / (fraction - initial)
+            } else {
+                f64::INFINITY // Hold the last position until a rate is observable.
+            };
+            (seconds / (seconds + remaining + downstream)).min(0.99)
+        } else {
+            band.start + (band.end - band.start) * fraction
+        };
         let scaled = position * PROGRESS_SCALE as f64;
         let scaled = scaled
             .round()
