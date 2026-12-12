@@ -1167,6 +1167,8 @@ impl ProgressAggregator {
                 (OperationRequest::Run, ProgressStage::Download) => Some(145.0),
                 (OperationRequest::Ensure, ProgressStage::Materialize) => Some(65.0),
                 (OperationRequest::Run, ProgressStage::Materialize) => Some(83.0),
+                (OperationRequest::Ensure, ProgressStage::Verify) => Some(28.0),
+                (OperationRequest::Run, ProgressStage::Verify) => Some(46.0),
                 _ => None,
             };
             bands.push(ProgressBand {
