@@ -1164,7 +1164,7 @@ impl ProgressAggregator {
             let width = f64::from(*weight) / total_weight as f64;
             let downstream_seconds = match (request, *stage) {
                 (OperationRequest::Ensure, ProgressStage::Download) => Some(125.0),
-                (OperationRequest::Run, ProgressStage::Download) => Some(145.0),
+                (OperationRequest::Run, ProgressStage::Download) => Some(110.0),
                 (OperationRequest::Ensure, ProgressStage::Materialize) => Some(65.0),
                 (OperationRequest::Run, ProgressStage::Materialize) => Some(83.0),
                 (OperationRequest::Ensure, ProgressStage::Verify) => Some(28.0),
