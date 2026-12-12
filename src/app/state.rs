@@ -241,13 +241,16 @@ pub struct LauncherState {
 
 impl LauncherState {
     pub fn new(handle: Option<AppHandle<LauncherState>>, tray: TrayController) -> Self {
-        let fallback_decoded = decode_fallback();
-        let fallback_art = pixels_from_decoded(&fallback_decoded);
-        let preloaded = if handle.is_some() && !rune::is_headless() {
-            preload_startup_hints()
+        let (fallback_decoded, preloaded) = if handle.is_some() && !rune::is_headless() {
+            std::thread::scope(|scope| {
+                let fallback = scope.spawn(decode_fallback);
+                let hints = preload_startup_hints();
+                (fallback.join().expect("fallback decoder panicked"), hints)
+            })
         } else {
-            None
+            (decode_fallback(), None)
         };
+        let fallback_art = pixels_from_decoded(&fallback_decoded);
         let (hero_art, has_seasonal_art, preloaded_account, preloaded_track) = match preloaded {
             Some(hints) => {
                 let (hero, has_art) = match hints.artwork {
