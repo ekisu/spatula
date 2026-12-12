@@ -1168,7 +1168,7 @@ impl ProgressAggregator {
                 (OperationRequest::Ensure, ProgressStage::Materialize) => Some(65.0),
                 (OperationRequest::Run, ProgressStage::Materialize) => Some(83.0),
                 (OperationRequest::Ensure, ProgressStage::Verify) => Some(28.0),
-                (OperationRequest::Run, ProgressStage::Verify) => Some(46.0),
+                (OperationRequest::Run, ProgressStage::Verify) => Some(38.0),
                 (OperationRequest::Ensure, ProgressStage::Commit) => Some(0.5),
                 (OperationRequest::Run, ProgressStage::Commit) => Some(18.0),
                 _ => None,
