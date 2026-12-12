@@ -1015,8 +1015,69 @@ struct ProgressBand {
     stage: ProgressStage,
     start: f64,
     end: f64,
-    downstream_seconds: Option<f64>,
-    origin: Option<(f64, f64)>,
+}
+
+#[derive(Default)]
+struct ReconcileOrigins {
+    download: Option<(f64, f64)>,
+    materialize: Option<(f64, f64)>,
+    verify: Option<(f64, f64)>,
+    commit: Option<(f64, f64)>,
+}
+
+impl ReconcileOrigins {
+    /// Estimate the elapsed share of the operation. Downstream seconds are
+    /// bounded heuristic priors from synthetic cases, not measured deadlines.
+    fn position(
+        &mut self,
+        request: OperationRequest,
+        stage: ProgressStage,
+        fraction: f64,
+        total: u64,
+        seconds: f64,
+    ) -> Option<f64> {
+        let run = match request {
+            OperationRequest::Ensure => false,
+            OperationRequest::Run => true,
+            _ => return None,
+        };
+        // The updater interleaves commit_step(..., 5) transaction markers
+        // with promoted-file verification bytes. Only bytes establish a rate.
+        const COMMIT_STEP_TOTAL: u64 = 5;
+        let origin = match stage {
+            ProgressStage::Download => &mut self.download,
+            ProgressStage::Materialize => &mut self.materialize,
+            ProgressStage::Verify => &mut self.verify,
+            ProgressStage::Commit if total == COMMIT_STEP_TOTAL => return Some(0.0),
+            ProgressStage::Commit => &mut self.commit,
+            _ => return None,
+        };
+
+        // Resumed or overlapping work can already be partway through the stage.
+        let (start, initial) = *origin.get_or_insert((seconds, fraction));
+        let remaining = if fraction >= 1.0 {
+            0.0
+        } else if seconds > start && fraction > initial {
+            (seconds - start) * (1.0 - fraction) / (fraction - initial)
+        } else {
+            // The monotonic floor holds the last position until a rate is observable.
+            return Some(0.0);
+        };
+        let stage_seconds = seconds - start + remaining;
+        let startup = if run { 18.0 } else { 0.0 };
+        let downstream = match stage {
+            ProgressStage::Download if run => (65.0 + total as f64 / 20_000_000.0).min(155.0),
+            ProgressStage::Download => 125.0,
+            ProgressStage::Materialize => {
+                (65.0 + startup) * (stage_seconds / 65.0).sqrt().clamp(0.60, 1.3)
+            }
+            ProgressStage::Verify => (stage_seconds * 0.75).clamp(5.0, 60.0) + startup,
+            ProgressStage::Commit if run => startup,
+            ProgressStage::Commit => 0.5,
+            _ => unreachable!("only timed stages have origins"),
+        };
+        Some((seconds / (seconds + remaining + downstream)).min(0.99))
+    }
 }
 
 /// Maps per-phase, per-stage byte progress onto a single monotonic 0..1 scale
@@ -1024,6 +1085,7 @@ struct ProgressBand {
 struct ProgressAggregator {
     request: OperationRequest,
     started: Instant,
+    origins: ReconcileOrigins,
     bands: Vec<ProgressBand>,
     last: u64,
     last_stage: ProgressStage,
@@ -1163,30 +1225,18 @@ impl ProgressAggregator {
         let mut cursor = 0.0;
         for ((phase, stage), weight) in weights {
             let width = f64::from(*weight) / total_weight as f64;
-            let downstream_seconds = match (request, *stage) {
-                (OperationRequest::Ensure, ProgressStage::Download) => Some(125.0),
-                (OperationRequest::Run, ProgressStage::Download) => Some(110.0),
-                (OperationRequest::Ensure, ProgressStage::Materialize) => Some(65.0),
-                (OperationRequest::Run, ProgressStage::Materialize) => Some(83.0),
-                (OperationRequest::Ensure, ProgressStage::Verify) => Some(28.0),
-                (OperationRequest::Run, ProgressStage::Verify) => Some(38.0),
-                (OperationRequest::Ensure, ProgressStage::Commit) => Some(0.5),
-                (OperationRequest::Run, ProgressStage::Commit) => Some(18.0),
-                _ => None,
-            };
             bands.push(ProgressBand {
                 phase: *phase,
                 stage: *stage,
                 start: cursor,
                 end: cursor + width,
-                downstream_seconds,
-                origin: None,
             });
             cursor += width;
         }
         Self {
             request,
             started: Instant::now(),
+            origins: ReconcileOrigins::default(),
             bands,
             last: 0,
             last_stage: ProgressStage::Inspect,
@@ -1211,7 +1261,7 @@ impl ProgressAggregator {
         total: Option<u64>,
         elapsed: std::time::Duration,
     ) -> OperationProgress {
-        let Some(band) = self.bands.iter_mut().find(|band| {
+        let Some(band) = self.bands.iter().find(|band| {
             band.phase == phase
                 && (band.stage == stage
                     || (phase == OperationPhase::VerifyingInstallation
@@ -1232,47 +1282,13 @@ impl ProgressAggregator {
             };
         };
         let fraction = (completed as f64 / total as f64).clamp(0.0, 1.0);
-        let position = if phase == OperationPhase::ReconcilingInstallation
-            && let Some(downstream) = band.downstream_seconds
-        {
-            // Commit markers count steps, not bytes.
-            if stage == ProgressStage::Commit && total == 5 {
-                self.last_stage = stage;
-                return self.current();
-            }
-            let seconds = elapsed.as_secs_f64();
-            // Resumed or overlapping work can already be partway through the stage.
-            let (start, initial) = *band.origin.get_or_insert((seconds, fraction));
-            let remaining = if fraction >= 1.0 {
-                0.0
-            } else if seconds > start && fraction > initial {
-                (seconds - start) * (1.0 - fraction) / (fraction - initial)
-            } else {
-                f64::INFINITY // Hold the last position until a rate is observable.
-            };
-            let downstream = match (self.request, stage) {
-                (OperationRequest::Run, ProgressStage::Download) => {
-                    (65.0 + total as f64 / 20_000_000.0).min(155.0)
-                }
-                (OperationRequest::Ensure | OperationRequest::Run, ProgressStage::Materialize) => {
-                    let visible_seconds = seconds - start + remaining;
-                    downstream * (visible_seconds / 65.0).sqrt().clamp(0.60, 1.3)
-                }
-                (OperationRequest::Ensure | OperationRequest::Run, ProgressStage::Verify) => {
-                    let verify_seconds = seconds - start + remaining;
-                    let startup = if self.request == OperationRequest::Run {
-                        18.0
-                    } else {
-                        0.0
-                    };
-                    (verify_seconds * 0.75).clamp(5.0, 60.0) + startup
-                }
-                _ => downstream,
-            };
-            (seconds / (seconds + remaining + downstream)).min(0.99)
+        let position = if phase == OperationPhase::ReconcilingInstallation {
+            self.origins
+                .position(self.request, stage, fraction, total, elapsed.as_secs_f64())
         } else {
-            band.start + (band.end - band.start) * fraction
-        };
+            None
+        }
+        .unwrap_or_else(|| band.start + (band.end - band.start) * fraction);
         let scaled = position * PROGRESS_SCALE as f64;
         let scaled = scaled
             .round()
@@ -1924,6 +1940,99 @@ mod tests {
             assert!(half.completed > resolved.completed);
             assert!(done.completed > half.completed);
             assert_eq!(done.stage, ProgressStage::Verify);
+        }
+    }
+
+    #[test]
+    fn resumed_download_and_overlapping_staging_measure_only_new_bytes() {
+        for stage in [ProgressStage::Download, ProgressStage::Materialize] {
+            let mut progress = ProgressAggregator::new(OperationRequest::Ensure);
+            let phase = OperationPhase::ReconcilingInstallation;
+            let prior =
+                progress.report_at(phase, ProgressStage::Inspect, 1, Some(1), Duration::ZERO);
+            let mut sample = |bytes, seconds| {
+                progress
+                    .report_at(phase, stage, bytes, Some(100), Duration::from_secs(seconds))
+                    .completed
+            };
+            assert_eq!(sample(50, 10), prior.completed);
+            assert_eq!(sample(50, 20), prior.completed);
+            // 25 new bytes in 40 seconds leaves another 40 seconds of work.
+            let halfway = sample(75, 50);
+            let mut fresh = ProgressAggregator::new(OperationRequest::Ensure);
+            fresh.report_at(phase, stage, 0, Some(100), Duration::from_secs(10));
+            let expected = fresh.report_at(phase, stage, 50, Some(100), Duration::from_secs(50));
+            assert_eq!(halfway, expected.completed);
+            assert!(halfway > prior.completed);
+        }
+    }
+
+    #[test]
+    fn slower_download_accounts_for_more_of_the_operation_at_equal_fraction() {
+        for request in [OperationRequest::Ensure, OperationRequest::Run] {
+            let halfway = |seconds| {
+                let mut progress = ProgressAggregator::new(request);
+                let phase = OperationPhase::ReconcilingInstallation;
+                let stage = ProgressStage::Download;
+                progress.report_at(phase, stage, 0, Some(100), Duration::ZERO);
+                progress
+                    .report_at(phase, stage, 50, Some(100), Duration::from_secs(seconds))
+                    .completed
+            };
+            assert!(halfway(100) > halfway(20));
+        }
+    }
+
+    #[test]
+    fn commit_steps_do_not_seed_byte_progress_or_show_completion_during_cleanup() {
+        for request in [OperationRequest::Ensure, OperationRequest::Run] {
+            let mut progress = ProgressAggregator::new(request);
+            let phase = OperationPhase::ReconcilingInstallation;
+            let verified = progress.report_at(
+                phase,
+                ProgressStage::Verify,
+                100,
+                Some(100),
+                Duration::from_secs(200),
+            );
+            let mut commit = |done, total, seconds| {
+                progress
+                    .report_at(
+                        phase,
+                        ProgressStage::Commit,
+                        done,
+                        Some(total),
+                        Duration::from_secs(seconds),
+                    )
+                    .completed
+            };
+            for step in 1..=3 {
+                assert_eq!(commit(step, 5, 200 + step), verified.completed);
+            }
+            assert_eq!(commit(90, 100, 210), verified.completed);
+            let validated = commit(100, 100, 220);
+            assert!(validated > verified.completed);
+            assert!(validated <= PROGRESS_SCALE * 99 / 100);
+            assert_eq!(commit(4, 5, 230), validated);
+            if request == OperationRequest::Run {
+                let starting = progress.report_at(
+                    OperationPhase::StartingClient,
+                    ProgressStage::Start,
+                    1,
+                    Some(1),
+                    Duration::from_secs(235),
+                );
+                assert!(starting.completed > validated);
+                assert!(starting.completed < PROGRESS_SCALE);
+                let running = progress.report_at(
+                    OperationPhase::SupervisingStartup,
+                    ProgressStage::Supervise,
+                    1,
+                    Some(1),
+                    Duration::from_secs(245),
+                );
+                assert_eq!(running.completed, PROGRESS_SCALE);
+            }
         }
     }
 }
