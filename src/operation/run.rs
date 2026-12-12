@@ -1072,7 +1072,10 @@ impl ReconcileOrigins {
                 (65.0 + startup) * (stage_seconds / 65.0).sqrt().clamp(0.60, 1.3)
                     + (total as f64 - 6e9).max(0.0) / 110_000_000.0
             }
-            ProgressStage::Verify => (stage_seconds * 0.75).clamp(5.0, 60.0) + startup,
+            ProgressStage::Verify => {
+                let cap = 60.0 / (total as f64 / 6e9).max(1.0);
+                (stage_seconds * 0.75).max(5.0).min(cap) + startup
+            }
             ProgressStage::Commit if run => startup,
             ProgressStage::Commit => 0.5,
             _ => unreachable!("only timed stages have origins"),
