@@ -17,9 +17,18 @@ use crate::app::views::{on_key, view};
 
 pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1100.0, 720.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (700.0, 640.0);
+const APP_ID: &str = "dev.spatula.launcher";
 
 pub fn run_desktop() {
-    rune::set_app_id("dev.spatula.launcher");
+    rune::set_app_id(APP_ID);
+    // Keep tooling and explicit test roots independent of the user's desktop session.
+    let early = !rune::is_headless() && std::env::args_os().len() == 1;
+    if early
+        && std::env::var_os("SPATULA_CONFIGURATION_SOURCE").is_none()
+        && !rune::single_instance(APP_ID)
+    {
+        return;
+    }
 
     let spec = AppSpec::<LauncherState> {
         min_size: Some(MIN_WINDOW_SIZE),
@@ -44,7 +53,6 @@ pub fn run_desktop() {
     let tray_for_install = tray.clone();
 
     tray_for_install.install(handle.clone());
-    let early = !rune::is_headless() && std::env::args_os().len() == 1;
 
     app.init(move || {
         // Interactive scenes aren't headless, and Rune applies them only after init.

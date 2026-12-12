@@ -53,6 +53,12 @@ backs up, or migrates profile contents.
 
 ## Startup And Configuration
 
+On Linux and Windows, opening Spatula normally asks an existing desktop
+instance to restore its window, including from the tray. A successful handoff
+keeps the current account and operation state without another authentication.
+If Rune cannot reach the existing instance, startup proceeds normally. Tooling
+invocations and explicit environment configurations run independently.
+
 Normal desktop startup loads strict schema-versioned preferences from the OS
 configuration directory. Missing preferences enter storage onboarding; malformed,
 unsupported, inaccessible, or unsafe preferences enter an actionable error state.
