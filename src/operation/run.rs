@@ -1169,6 +1169,8 @@ impl ProgressAggregator {
                 (OperationRequest::Run, ProgressStage::Materialize) => Some(83.0),
                 (OperationRequest::Ensure, ProgressStage::Verify) => Some(28.0),
                 (OperationRequest::Run, ProgressStage::Verify) => Some(46.0),
+                (OperationRequest::Ensure, ProgressStage::Commit) => Some(0.5),
+                (OperationRequest::Run, ProgressStage::Commit) => Some(18.0),
                 _ => None,
             };
             bands.push(ProgressBand {
@@ -1231,6 +1233,11 @@ impl ProgressAggregator {
         let position = if phase == OperationPhase::ReconcilingInstallation
             && let Some(downstream) = band.downstream_seconds
         {
+            // Commit markers count steps, not bytes.
+            if stage == ProgressStage::Commit && total == 5 {
+                self.last_stage = stage;
+                return self.current();
+            }
             let seconds = elapsed.as_secs_f64();
             // Resumed or overlapping work can already be partway through the stage.
             let (start, initial) = *band.origin.get_or_insert((seconds, fraction));
