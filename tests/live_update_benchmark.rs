@@ -1,5 +1,9 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/progress_trace.rs"]
+mod progress_trace;
+
+use progress_trace::ProgressTrace;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -111,6 +115,10 @@ fn repeat_old_to_current_update() -> Result<()> {
     checked(&source, false);
     checked(&parent, false);
     assert!(!parent.starts_with(&source), "scratch overlaps source");
+    let trace_dir = progress_trace::directory();
+    if let Some(dir) = &trace_dir {
+        assert!(!dir.starts_with(&source), "trace directory overlaps source");
+    }
     let repetitions = std::env::var("SPATULA_BENCH_REPETITIONS")
         .map(|v| v.parse::<usize>().expect("repetitions integer"))
         .unwrap_or(2);
@@ -121,6 +129,7 @@ fn repeat_old_to_current_update() -> Result<()> {
     let mut expected_inventory = None;
     let mut totals = Vec::new();
     for repetition in 1..=repetitions {
+        let mut trace = ProgressTrace::new(trace_dir.as_deref(), "update", repetition);
         assert!(managed_paths(&source)? == original, "source state changed");
         let trial = tempfile::Builder::new()
             .prefix("spatula-update-bench-")
@@ -155,11 +164,13 @@ fn repeat_old_to_current_update() -> Result<()> {
         let health = target.reconcile(
             spatula::updater::DEFAULT_DOWNLOAD_WORKERS,
             &cancellation,
-            &mut |_| {},
+            &mut |event| trace.record(started, event),
             Some(&mut timings),
         )?;
-        let reconcile = reconcile_started.elapsed();
-        let total = started.elapsed();
+        let end = Instant::now();
+        let reconcile = end - reconcile_started;
+        let total = end - started;
+        trace.finish(total);
         assert_eq!(health.classification, InstallationHealth::Current);
         let verified = target.verify(&cancellation, &mut |_| {})?;
         assert_eq!(verified.classification, InstallationHealth::Current);
@@ -203,6 +214,7 @@ fn repeat_old_to_current_update() -> Result<()> {
         totals.push(total.as_millis());
         assert!(managed_paths(&source)? == original, "source state drift");
         trial.close()?;
+        trace.save()?;
     }
     totals.sort_unstable();
     println!(

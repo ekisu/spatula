@@ -1005,6 +1005,9 @@ fn progress_publisher<'a>(
     }
 }
 
+#[cfg(test)]
+mod temporal;
+
 const PROGRESS_SCALE: u64 = 1_000_000;
 
 struct ProgressBand {
@@ -1017,6 +1020,7 @@ struct ProgressBand {
 /// Maps per-phase, per-stage byte progress onto a single monotonic 0..1 scale
 /// for the whole operation, so sequential sub-steps never reset the bar.
 struct ProgressAggregator {
+    started: Instant,
     bands: Vec<ProgressBand>,
     last: u64,
     last_stage: ProgressStage,
@@ -1165,6 +1169,7 @@ impl ProgressAggregator {
             cursor += width;
         }
         Self {
+            started: Instant::now(),
             bands,
             last: 0,
             last_stage: ProgressStage::Inspect,
@@ -1177,6 +1182,17 @@ impl ProgressAggregator {
         stage: ProgressStage,
         completed: u64,
         total: Option<u64>,
+    ) -> OperationProgress {
+        self.report_at(phase, stage, completed, total, self.started.elapsed())
+    }
+
+    fn report_at(
+        &mut self,
+        phase: OperationPhase,
+        stage: ProgressStage,
+        completed: u64,
+        total: Option<u64>,
+        _elapsed: std::time::Duration,
     ) -> OperationProgress {
         let Some(band) = self.bands.iter().find(|band| {
             band.phase == phase

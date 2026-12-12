@@ -1,5 +1,9 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/progress_trace.rs"]
+mod progress_trace;
+
+use progress_trace::ProgressTrace;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -98,6 +102,7 @@ fn compare_clean_install_worker_budgets() {
         assert!(matches!(workers, 2 | 3), "{WORKERS_ENV} must be 2 or 3");
         workers
     });
+    let trace_dir = progress_trace::directory();
     for repetition in 0..repetitions {
         let budgets: Vec<usize> = match single_worker {
             Some(workers) => vec![workers],
@@ -109,7 +114,10 @@ fn compare_clean_install_worker_budgets() {
                 .prefix(&format!("spatula-live-bench-{repetition}-{workers}-"))
                 .tempdir_in(&parent)
                 .expect("atomically create benchmark root");
-            let (measurement, inventory) = run_trial(trial.path(), workers);
+            // Paired budgets run two independent reconciles per outer repetition.
+            let mut trace =
+                ProgressTrace::new(trace_dir.as_deref(), "clean", measurements.len() + 1);
+            let (measurement, inventory) = run_trial(trial.path(), workers, &mut trace);
             let identity = (
                 measurement.target_version.clone(),
                 measurement.runtime_release.clone(),
@@ -133,6 +141,7 @@ fn compare_clean_install_worker_budgets() {
             trial
                 .close()
                 .expect("remove benchmark root before the next trial");
+            trace.save().expect("write clean-install progress trace");
         }
     }
 
@@ -160,7 +169,11 @@ fn compare_clean_install_worker_budgets() {
     }
 }
 
-fn run_trial(root: &Path, workers: usize) -> (Measurement, Vec<InventoryEntry>) {
+fn run_trial(
+    root: &Path,
+    workers: usize,
+    trace: &mut ProgressTrace,
+) -> (Measurement, Vec<InventoryEntry>) {
     assert!(matches!(workers, 2 | 3));
     let preferences = LauncherPreferences::new(root, "en_US").expect("valid benchmark preferences");
     let config = RuntimeConfig::new(
@@ -210,8 +223,15 @@ fn run_trial(root: &Path, workers: usize) -> (Measurement, Vec<InventoryEntry>) 
             (result, started.elapsed())
         });
         let started = Instant::now();
-        let health = target.reconcile(workers, &cancellation, &mut |_| {}, Some(reconcile_timings));
-        let reconcile = started.elapsed();
+        let health = target.reconcile(
+            workers,
+            &cancellation,
+            &mut |event| trace.record(resolve_started, event),
+            Some(reconcile_timings),
+        );
+        let end = Instant::now();
+        let reconcile = end - started;
+        trace.finish(end - resolve_started);
         let runtime_result = runtime_worker.join().expect("runtime worker did not panic");
         ((health, reconcile), runtime_result)
     });
