@@ -16,6 +16,47 @@ validated behavior originated in the external `tft-launcher-experiments`
 reference. Its deterministic boundaries are implemented here; live acceptance
 requirements remain explicitly separate.
 
+## Linux releases
+
+Linux packages target x86-64. Launching the game requires a systemd user
+session and cgroup v2. Spatula downloads its managed Wine runtime and game
+files separately. Use a desktop with working Vulkan drivers.
+
+**AppImage:** download the AppImage and `SHA256SUMS` from the same
+[GitHub release](https://github.com/ekisu/spatula/releases). The image is
+built on Ubuntu 24.04 and uses the host's GTK 3, WebKitGTK 4.1 and GLib TLS
+modules. On Ubuntu 24.04, install `libgtk-3-0t64`, `libwebkit2gtk-4.1-0`,
+`glib-networking`, `libxkbcommon0` and `libvulkan1`. From the download
+directory, for example:
+
+```sh
+sha256sum -c SHA256SUMS
+chmod +x Spatula-0.1.0-x86_64.AppImage
+./Spatula-0.1.0-x86_64.AppImage
+```
+
+If FUSE is unavailable, add `--appimage-extract-and-run`.
+
+**Nix:** with flakes enabled, use the release tag to build from the pinned
+sources, e.g. `nix run github:ekisu/spatula/v0.1.0`. From a checkout, use
+`nix build` and run `./result/bin/spatula`. On NixOS, make `steam-run`
+available on `PATH` for the managed Wine binaries.
+
+### Publishing a release
+
+1. Set the package version in `Cargo.toml`, update `Cargo.lock` with
+   `check-fast`, and commit both. Keep the Rust nightly in the workflow and
+   flake in sync. When updating Rune, refresh its source hash in `flake.nix`.
+2. To rehearse, run **Actions → Linux release → Run workflow** on the desired
+   branch. This runs offline tests, builds both packages and checks their
+   `--help` output. Download the AppImage from the workflow artifacts for
+   desktop testing. Manual runs never publish.
+3. Push a tag matching the manifest version exactly (e.g. `v0.1.0` or
+   `v0.2.0-rc.1`) on the release commit. After both jobs pass, Actions
+   creates a GitHub release with generated notes, the AppImage, SHA-256
+   checksum and tagged Nix command. Versions with a suffix are prereleases.
+   The publish job uses the built-in GitHub token with `contents: write`.
+
 ## Runtime Configuration
 
 The desktop launcher normally loads strict, versioned preferences from the OS
