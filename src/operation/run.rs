@@ -1071,7 +1071,7 @@ impl ReconcileOrigins {
                 .max((total as f64 - 500_000_000.0) / 12_000_000.0)
                 .min(600.0),
             ProgressStage::Download => {
-                (125.0 + (total as f64 - 3.2e9).max(0.0) / 12_000_000.0).min(1800.0)
+                (125.0 + (total as f64 - 8e9).max(0.0) / 6_000_000.0).min(1800.0)
             }
             ProgressStage::Materialize if !run && total > 6_000_000_000 => {
                 let prior = 65.0 * (stage_seconds / 65.0).sqrt().clamp(0.60, 1.3);
