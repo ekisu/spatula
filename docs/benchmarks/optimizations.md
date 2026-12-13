@@ -114,14 +114,51 @@ columns are microseconds since resolution began, stage, completed,
 and total (zero for unknown), ending with an End marker. Use separate
 directories for separate benchmark invocations.
 
+To record the first-install path without Wine, use a dedicated empty
+trace directory and an existing scratch parent with room for a full
+installation. Like the update comparison, this runs only with explicit
+live opt-in and checks the verified inventory outside the timer:
+
+```bash
+SPATULA_LIVE_ENSURE_BENCH=1 \
+SPATULA_BENCH_PARENT=/absolute/scratch/parent \
+SPATULA_PROGRESS_TRACE_DIR=/absolute/empty/trace/directory \
+SPATULA_BENCH_REPETITIONS=2 \
+cargo test --release --test live_update_benchmark -- --ignored --nocapture
+```
+
 The trace includes resolution time but only records reconciliation
 events. Clean scoring stops when reconciliation finishes, excluding
-the separate Wine worker and prefix setup. Update scoring appends a
+any parallel Wine work and prefix setup. Update scoring appends a
 **modeled** 18 seconds for warm launch, based on historical release
 timings. It does not measure login, client launch or interactive waits.
-The benchmarks use different worker budgets from the corresponding
-UI operations. Neither replay measures rendering delays or proves
+The game-only clean benchmark uses the same worker budget as Ensure;
+the update benchmark has no concurrent Wine worker and uses four game
+workers instead of three. Neither replay measures rendering delays or proves
 accuracy on other disks, connections or releases.
+
+### Temporal replay results (2026-12-12)
+
+PBE target `rls-19.2.0.6133309.Set19.Shipping.pbe`, update source
+`rls-19.1.0.6045507.Set19.Shipping.pbe`. Two game-only clean installs
+and two updates independently verified 173 files (18,967,976,742 bytes)
+and produced the same SHA-256 inventory digest:
+`37e57370fc1a46d8c0bbae9ea294342d83a08dce5565eee770af7b93be5f06c8`.
+The first combined Wine benchmark timed out and was discarded.
+
+| Trace | Mean error before → after (pp) | p95 before → after (pp) | Premature 100% before → after |
+| --- | ---: | ---: | ---: |
+| Clean 1 | 17.983 → 4.704 | 37.810 → 17.318 | 42.181 s → 0 s |
+| Clean 2 (held out) | 18.203 → 4.306 | 38.098 → 8.179 | 9.739 s → 0 s |
+| Update 1 | 7.499 → 0.812 | 24.813 → 2.363 | 0 s → 0 s |
+| Update 2 | 15.389 → 2.055 | 29.431 → 7.923 | 0 s → 0 s |
+
+These are paired replays of the original fixed bands and the temporal
+estimator on the same events. Clean 1 and both updates informed calibration;
+only Clean 2 was held out. The clean-install p95 still exceeds 10 points
+in the first trial. Across the ten synthetic scenarios, mean absolute error
+fell from 9.50 to 3.64 points for clean installs and 9.28 to 3.54 for updates.
+These results measure percentage accuracy, not a change in installation time.
 
 ### Real PBE Update Comparison
 

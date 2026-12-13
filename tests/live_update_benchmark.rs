@@ -102,43 +102,53 @@ fn clone_file(source: &Path, destination: &Path) -> Result<()> {
 }
 
 #[test]
-#[ignore = "updates an isolated old PBE snapshot; requires explicit live benchmark opt-in"]
-fn repeat_old_to_current_update() -> Result<()> {
-    assert_eq!(
-        std::env::var("SPATULA_LIVE_UPDATE_BENCH").as_deref(),
-        Ok("1")
-    );
-    let source =
-        PathBuf::from(std::env::var_os("SPATULA_BENCH_SOURCE").expect("set SPATULA_BENCH_SOURCE"));
+#[ignore = "installs or updates isolated PBE trees; requires explicit live opt-in"]
+fn repeat_pbe_reconcile() -> Result<()> {
+    let update = std::env::var("SPATULA_LIVE_UPDATE_BENCH").as_deref() == Ok("1");
+    let clean = std::env::var("SPATULA_LIVE_ENSURE_BENCH").as_deref() == Ok("1");
+    assert_ne!(update, clean, "opt into exactly one live benchmark");
+    let source = update.then(|| {
+        PathBuf::from(std::env::var_os("SPATULA_BENCH_SOURCE").expect("set SPATULA_BENCH_SOURCE"))
+    });
+    let source = source.as_deref();
+    let kind = if source.is_some() { "update" } else { "clean" };
+    let label = if source.is_some() { "UPDATE" } else { "ENSURE" };
     let parent =
         PathBuf::from(std::env::var_os("SPATULA_BENCH_PARENT").expect("set SPATULA_BENCH_PARENT"));
-    checked(&source, false);
     checked(&parent, false);
-    assert!(!parent.starts_with(&source), "scratch overlaps source");
+
     let trace_dir = progress_trace::directory();
-    if let Some(dir) = &trace_dir {
-        assert!(!dir.starts_with(&source), "trace directory overlaps source");
-    }
+    let snapshot = if let Some(root) = source {
+        checked(root, false);
+        assert!(!parent.starts_with(root), "scratch overlaps source");
+        if let Some(dir) = &trace_dir {
+            assert!(!dir.starts_with(root), "trace directory overlaps source");
+        }
+        Some((root, managed_paths(root)?))
+    } else {
+        None
+    };
     let repetitions = std::env::var("SPATULA_BENCH_REPETITIONS")
         .map(|v| v.parse::<usize>().expect("repetitions integer"))
         .unwrap_or(2);
     assert!((1..=4).contains(&repetitions));
-    let original = managed_paths(&source)?;
     let mut expected_version = None;
     let mut expected_manifest = None;
     let mut expected_inventory = None;
     let mut totals = Vec::new();
     for repetition in 1..=repetitions {
-        let mut trace = ProgressTrace::new(trace_dir.as_deref(), "update", repetition);
-        assert!(managed_paths(&source)? == original, "source state changed");
+        let mut trace = ProgressTrace::new(trace_dir.as_deref(), kind, repetition);
         let trial = tempfile::Builder::new()
             .prefix("spatula-update-bench-")
             .tempdir_in(&parent)?;
         let install = trial.path().join("installs/pbe");
-        for path in original.1.iter().map(String::as_str).chain([STATE]) {
-            clone_file(&source.join(path), &install.join(path))?;
+        if let Some((root, original)) = &snapshot {
+            assert!(managed_paths(root)? == *original, "source state changed");
+            for path in original.1.iter().map(String::as_str).chain([STATE]) {
+                clone_file(&root.join(path), &install.join(path))?;
+            }
+            assert!(managed_paths(&install)? == *original, "snapshot drift");
         }
-        assert!(managed_paths(&install)? == original, "snapshot drift");
         let paths = LauncherPaths::new(
             &install,
             trial.path().join("cache"),
@@ -154,7 +164,9 @@ fn repeat_old_to_current_update() -> Result<()> {
             .current_release_version()
             .expect("target version")
             .to_owned();
-        assert_ne!(version, original.0, "source must be old, not a no-op");
+        if let Some((_, original)) = &snapshot {
+            assert_ne!(version, original.0, "source must be old, not a no-op");
+        }
         if let Some(expected) = &expected_version {
             assert_eq!(&version, expected, "release drift invalidates benchmark");
         }
@@ -203,8 +215,10 @@ fn repeat_old_to_current_update() -> Result<()> {
         }
         let inventory_digest = Sha256::digest(serde_json::to_vec(&inventory)?);
         println!(
-            "UPDATE_BENCH repetition={repetition} source={} target={version} manifest={manifest} inventory={inventory_digest:x} files={} bytes={bytes} resolve_ms={} reconcile_ms={} total_ms={} phases={timings:?}",
-            original.0,
+            "{label}_BENCH repetition={repetition} source={} target={version} manifest={manifest} inventory={inventory_digest:x} files={} bytes={bytes} resolve_ms={} reconcile_ms={} total_ms={} phases={timings:?}",
+            snapshot
+                .as_ref()
+                .map_or("empty", |(_, original)| original.0.as_str()),
             inventory.len(),
             resolve.as_millis(),
             reconcile.as_millis(),
@@ -212,13 +226,15 @@ fn repeat_old_to_current_update() -> Result<()> {
         );
         expected_inventory = Some(inventory);
         totals.push(total.as_millis());
-        assert!(managed_paths(&source)? == original, "source state drift");
+        if let Some((root, original)) = &snapshot {
+            assert!(managed_paths(root)? == *original, "source state drift");
+        }
         trial.close()?;
         trace.save()?;
     }
     totals.sort_unstable();
     println!(
-        "UPDATE_SUMMARY samples={} sorted_total_ms={totals:?}",
+        "{label}_SUMMARY samples={} sorted_total_ms={totals:?}",
         totals.len()
     );
     Ok(())

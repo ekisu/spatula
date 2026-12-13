@@ -1075,7 +1075,8 @@ impl ReconcileOrigins {
             }
             ProgressStage::Materialize if !run && total > 6_000_000_000 => {
                 let prior = 65.0 * (stage_seconds / 65.0).sqrt().clamp(0.60, 1.3);
-                let validation = (1.0 - 6e9 / total as f64) * stage_seconds / (1.0 - initial).max(0.25);
+                let validation =
+                    (1.0 - 6e9 / total as f64) * stage_seconds / (1.0 - initial).max(0.25);
                 (prior + validation).min(1800.0)
             }
             ProgressStage::Materialize => {
