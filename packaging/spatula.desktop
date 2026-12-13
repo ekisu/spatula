@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Spatula
+Comment=Launch Teamfight Tactics
+Exec=spatula
+Icon=spatula
+Terminal=false
+Categories=Game;
