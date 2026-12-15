@@ -99,6 +99,13 @@ jobs:
         run: |
           nix build --no-update-lock-file -L
           result/bin/spatula --help | grep -i '^usage:'
+      - name: Publish tested Nix package to Cachix
+        if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'ekisu/spatula'
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          rev=$(jq -er .nodes.nixpkgs.locked.rev flake.lock)
+          nix shell "github:NixOS/nixpkgs/$rev#cachix" -c cachix push spatula "$(realpath result)"
 
   publish:
     needs: [version, appimage, desktop, nix]

@@ -84,7 +84,9 @@ post-frontend automation.
    `--help` output. Download the AppImage from the workflow artifacts for
    desktop testing. Manual runs never publish.
 3. Push a tag matching the manifest version exactly (e.g. `v0.1.0` or
-   `v0.2.0-rc.1`) on the release commit. After both jobs pass, Actions
+   `v0.2.0-rc.1`) on the release commit. The Nix job pushes the tested package to the public
+   `spatula` Cachix cache with the cache-scoped `CACHIX_AUTH_TOKEN` repository
+   secret. After the build and desktop checks pass, Actions
    creates a GitHub release with generated notes, the AppImage, SHA-256
    checksum and tagged Nix command. Versions with a suffix are prereleases.
    The publish job uses the built-in GitHub token with `contents: write`.
