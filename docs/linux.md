@@ -40,6 +40,24 @@ From a directory containing just one Spatula AppImage, run:
 append its tag, for example `nix run github:ekisu/spatula/v0.1.0`.
 On NixOS, add `steam-run` to your system packages so Spatula can run its managed Wine binaries.
 
+### Install a prebuilt release
+
+After the **Nix binary cache** workflow finishes, each release serves its own
+signed cache. To install without compiling, run the following as a trusted Nix
+user (or have your administrator configure the cache and public key):
+
+```sh
+tag=v0.1.0
+nix profile add "github:ekisu/spatula/$tag" \
+  --extra-substituters "https://github.com/ekisu/spatula/releases/download/$tag" \
+  --extra-trusted-public-keys 'spatula.ekisu-1:+OpB1ERPX6G78NUWvLi3WEamUs2jju6bPtshKdQ+3QI=' \
+  --max-jobs 0
+```
+
+Launch `spatula` from the terminal or your desktop application menu.
+The cache settings apply only to this command. If the cache is still being
+published, wait for the `.narinfo` and `.nar.zst` files to appear on the release.
+
 ## Game installation
 
 - **Choosing a folder:** use a writable directory outside any existing Riot installation.
