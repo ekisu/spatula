@@ -36,6 +36,13 @@ impl AuthorizationBroker for EmbeddedBrowserBroker {
             .checked_duration_since(Instant::now())
             .ok_or(BrokerFailure::TimedOut)?;
         let executable = std::env::current_exe().map_err(|_| BrokerFailure::Unavailable)?;
+        // Only the AppImage needs a private filesystem view for WebKit's helpers.
+        #[cfg(target_os = "linux")]
+        let executable = if option_env!("SPATULA_APPIMAGE").is_some() {
+            executable.with_file_name("spatula-webkit")
+        } else {
+            executable
+        };
         let mut child = Command::new(executable)
             .arg(BROKER_ARGUMENT)
             .env(PROFILE_ENVIRONMENT, request.profile_path())

@@ -8,7 +8,7 @@ presentation. This document is authoritative for interaction, state ownership,
 and privacy behavior. The trusted updater mechanics remain authoritative in
 `docs/updater-internals.md`.
 
-Persisted configuration, storage onboarding, local and authenticated install
+Persisted configuration, install folder selection, local and authenticated install
 inspection, transactional reconciliation, embedded authorization, display-only
 account identity, managed Linux Wine preparation, direct launch, readiness
 supervision, Settings root replacement, and clear-sign-in-data are implemented.
@@ -59,15 +59,18 @@ keeps the current account and operation state without another authentication.
 If Rune cannot reach the existing instance, startup proceeds normally. Tooling
 invocations and explicit environment configurations run independently.
 
-Normal desktop startup loads strict schema-versioned preferences from the OS
-configuration directory. Missing preferences enter storage onboarding; malformed,
-unsupported, inaccessible, or unsafe preferences enter an actionable error state.
-The launcher does not replace bootstrap failure with an empty operation service.
+Normal desktop startup loads versioned preferences from the OS configuration
+directory. On Linux the file is `$XDG_CONFIG_HOME/spatula/preferences.json`
+(normally `~/.config/spatula/preferences.json`). Windows uses the roaming
+application-data directory. Malformed, unsupported, inaccessible or unsafe
+preferences produce an actionable error.
 
-Onboarding validates an absolute Unicode data root, existing component types and
-links, Riot-tree conflicts, and bounded write/rename/delete access off the UI
-thread. Finishing setup saves preferences atomically and enters the home screen;
-it does not install, authenticate, or launch automatically.
+On first run, Spatula prepares the default data root and saves preferences
+atomically. On Linux this is `$XDG_DATA_HOME/spatula` (normally
+`~/.local/share/spatula`). The user confirms the install folder after
+signing in and selecting **Install**. Folder validation checks absolute Unicode
+paths, existing component types and links, Riot-tree conflicts, and bounded
+write/rename/delete access off the UI thread.
 
 Preferences schema 2 retains the last detected channel and optional Live
 region for configuration compatibility; neither these values nor the cached
@@ -99,11 +102,12 @@ and verification against the authenticated target may publish current/healthy.
 
 The home action follows typed state:
 
-- absent: Install and play;
+- absent: Install opens the folder dialog; confirmation installs the game without launching it;
 - current and healthy: Play;
-- outdated: Update and play;
-- damaged: Repair and play or actionable recovery;
-- interrupted, foreign, or untrusted: blocked with specific guidance;
+- outdated: Update, then launch;
+- damaged: Repair, then launch;
+- interrupted: Resume repair;
+- foreign: Choose folder;
 - inspection in progress: Checking;
 - network failure with owned state: retain the installed version while current
   status remains unknown.

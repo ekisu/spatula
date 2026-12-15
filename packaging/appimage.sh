@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the repository root after a native Ubuntu release build.
+# Run from the repository root on Ubuntu 24.04.
 set -euo pipefail
 
 version=${1:?expected a version}
@@ -8,8 +8,11 @@ trap 'rm -rf "$work"' EXIT
 app=$work/AppDir
 image="Spatula-$version-x86_64.AppImage"
 
-# Keep the host WebKitGTK helpers, TLS modules and graphics drivers together.
+# Use an executable-local search path so host programs never inherit our libraries.
+SPATULA_APPIMAGE=1 cargo rustc --locked --release --bin spatula -- \
+  -C "link-arg=-Wl,--disable-new-dtags,-rpath,\$ORIGIN/../lib"
 install -Dm755 target/release/spatula "$app/usr/bin/spatula"
+bash packaging/bundle-webkit.sh "$app/usr" "$work"
 install -Dm644 packaging/spatula.desktop "$app/usr/share/applications/spatula.desktop"
 install -Dm644 assets/spatula-mark.svg "$app/usr/share/icons/hicolor/scalable/apps/spatula.svg"
 install -Dm644 assets/PlusJakartaSans-OFL.txt "$app/usr/share/licenses/spatula/PlusJakartaSans-OFL.txt"

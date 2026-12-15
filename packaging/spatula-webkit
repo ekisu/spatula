@@ -1,0 +1,38 @@
+#!/bin/sh
+# Only the embedded browser inherits these paths. Wine and systemd use the host.
+set -eu
+usr=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+
+# Ubuntu's AppArmor policy can deny the bundled bwrap a user namespace.
+# Use the distribution's matching libraries and helpers as a unit there.
+loader=/lib64/ld-linux-x86-64.so.2
+policy=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+if [ -r "$policy" ] && [ "$(cat "$policy")" = 1 ] &&
+   [ -x /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess ] &&
+   "$loader" --inhibit-rpath '' "$usr/bin/spatula" --help >/dev/null 2>&1; then
+    exec "$loader" --inhibit-rpath '' "$usr/bin/spatula" "$@"
+fi
+
+export LD_LIBRARY_PATH="$usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export GIO_MODULE_DIR="$usr/lib/gio/modules"
+export GSETTINGS_SCHEMA_DIR="$usr/share/glib-2.0/schemas"
+if [ ! -f /etc/fonts/fonts.conf ]; then
+    export FONTCONFIG_FILE="$usr/share/fonts.conf"
+fi
+
+# Ubuntu's GnuTLS looks for the Debian CA filename. Expose Fedora's generated
+# system trust bundle there only inside the broker's mount namespace.
+certs=/etc/pki/tls/certs
+trust=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+set -- -- "$usr/bin/spatula" "$@"
+if [ ! -e /etc/ssl/certs/ca-certificates.crt ] && [ -r "$trust" ] &&
+   [ /etc/ssl/certs -ef "$certs" ]; then
+    set -- --overlay-src "$certs" --tmp-overlay "$certs" \
+        --ro-bind "$trust" "$certs/ca-certificates.crt" "$@"
+fi
+
+# Ubuntu WebKit uses absolute paths for its processes, sandbox and D-Bus proxy.
+# Overlay those files in a private mount namespace, leaving the host untouched.
+exec "$usr/webkit/bin/bwrap" --die-with-parent --dev-bind / / \
+    --overlay-src /usr --overlay-src "$usr/webkit" --ro-overlay /usr \
+    "$@"
