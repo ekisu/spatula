@@ -50,7 +50,12 @@ pub mod colors {
     }
 
     pub fn modal_scrim() -> Color {
-        rgba(6, 9, 14, 0.58)
+        rgba(6, 9, 14, 0.40)
+    }
+
+    /// Modal card glass: translucent enough that the blurred art stays visible.
+    pub fn modal_surface() -> Color {
+        rgba(13, 17, 26, 0.72)
     }
 
     pub fn surface_subtle() -> Color {

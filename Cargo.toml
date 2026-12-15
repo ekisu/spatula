@@ -61,6 +61,15 @@ tempfile = "3"
 [profile.dev]
 debug = 1
 
+# Decode the large startup artwork at native speed even in Cranelift dev builds.
+[profile.dev.package.zune-jpeg]
+codegen-backend = "llvm"
+opt-level = 3
+
+[profile.dev.package.image]
+codegen-backend = "llvm"
+opt-level = 3
+
 [profile.test]
 debug = 0
 

@@ -10,7 +10,7 @@ mod settings;
 mod tests;
 
 use self::account::{bootstrap_error_chrome, loading_chrome, resuming_chrome, signed_out_chrome};
-use self::dialogs::{modal_wrapper, region_mismatch_modal};
+use self::dialogs::{modal_layer, modal_scrim, region_mismatch_modal};
 use self::install::install_location_modal;
 use self::main_screen::main_launcher_chrome;
 use self::popovers::{account_popover, game_menu_popover};
@@ -91,6 +91,8 @@ pub fn view(state: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
             .child(
                 el().key("popover-backdrop")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    // Pressable only to dismiss: keep the arrow cursor.
+                    .cursor(Cursor::Default)
                     .hit()
                     .on_press(|s: &mut LauncherState| {
                         s.active_popover = ActivePopover::None;
@@ -104,26 +106,20 @@ pub fn view(state: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
     }
 
     // Modals (frosted glass centered dialog over dimmed scrim)
-    match &state.active_modal {
-        ActiveModal::None => {}
-        ActiveModal::Settings => {
-            root = root.child(modal_wrapper("settings-modal", settings_modal(state)));
-        }
+    let modal = match &state.active_modal {
+        ActiveModal::None => None,
+        ActiveModal::Settings => Some(("settings-modal", settings_modal(state))),
         ActiveModal::InstallLocation(modal) => {
-            root = root.child(modal_wrapper(
-                "install-location-modal",
-                install_location_modal(modal),
-            ));
+            Some(("install-location-modal", install_location_modal(modal)))
         }
         ActiveModal::RegionMismatch(notice) => {
-            root = root.child(modal_wrapper(
-                "region-mismatch-modal",
-                region_mismatch_modal(*notice),
-            ));
+            Some(("region-mismatch-modal", region_mismatch_modal(*notice)))
         }
+    };
+    if let Some((key, _)) = &modal {
+        root = root.child(modal_scrim(key));
     }
-
-    root
+    root.child(modal_layer(modal.map(|(_, card)| card)))
 }
 
 pub fn on_key(state: &mut LauncherState, event: &KeyEvent, tx: &mut Tx) -> bool {

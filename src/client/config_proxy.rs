@@ -441,12 +441,15 @@ pub(crate) fn launch_lease_is_free(path: &Path) -> bool {
     // Match the inode only: on btrfs, `st_dev` names the subvolume while
     // /proc/locks reports the superblock device. A coincidental inode on another
     // filesystem only delays the UI hint; it never blocks a launch.
+    // Held (not waiting, "->") flock entries: "<n>: FLOCK ADVISORY WRITE <pid> <maj:min:ino> …".
     let inode = metadata.ino().to_string();
     !locks.lines().any(|line| {
-        line.split_whitespace()
-            .nth(5)
-            .and_then(|identity| identity.rsplit(':').next())
-            == Some(inode.as_str())
+        let mut fields = line.split_whitespace().skip(1);
+        fields.next() == Some("FLOCK")
+            && fields
+                .nth(3)
+                .and_then(|identity| identity.rsplit(':').next())
+                == Some(inode.as_str())
     })
 }
 
@@ -637,7 +640,13 @@ mod tests {
         let held = open_launch_lease(&path).unwrap();
         assert!(!launch_lease_is_free(&path));
         drop(held);
-        assert!(launch_lease_is_free(&path));
+        // A process another test forks in parallel can briefly inherit the
+        // descriptor (until its exec closes it), keeping the flock alive.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !launch_lease_is_free(&path) {
+            assert!(Instant::now() < deadline, "lease stayed held after drop");
+            thread::sleep(Duration::from_millis(10));
+        }
         assert!(launch_lease_is_free(
             &temporary.path().join("missing/launch.lock")
         ));

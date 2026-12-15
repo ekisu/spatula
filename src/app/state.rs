@@ -250,17 +250,14 @@ impl LauncherState {
         } else {
             (decode_fallback(), None)
         };
-        let fallback_art = pixels_from_decoded(&fallback_decoded);
-        let (hero_art, has_seasonal_art, preloaded_account, preloaded_track) = match preloaded {
-            Some(hints) => {
-                let (hero, has_art) = match hints.artwork {
-                    Some(decoded) => (pixels_from_decoded(&decoded), true),
-                    None => (pixels_from_decoded(&fallback_decoded), false),
-                };
-                (hero, has_art, hints.account, Some(hints.track))
-            }
-            None => (pixels_from_decoded(&fallback_decoded), false, None, None),
+        let (artwork, preloaded_account, preloaded_track) = match preloaded {
+            Some(hints) => (hints.artwork, hints.account, Some(hints.track)),
+            None => (None, None, None),
         };
+        let has_seasonal_art = artwork.is_some();
+        // Refresh replaces the hero pixels, so only duplicate the fallback when both use it.
+        let hero_art = pixels_from_decoded(artwork.unwrap_or_else(|| fallback_decoded.clone()));
+        let fallback_art = pixels_from_decoded(fallback_decoded);
         Self {
             handle,
             tray,
@@ -1425,8 +1422,8 @@ fn setup_account_with_mode(
     run_account_startup(config, &backend, cancellation, interactive)
 }
 
-fn pixels_from_decoded(art: &DecodedArtwork) -> Pixels {
-    Pixels::from_rgba(art.width, art.height, art.rgba.clone())
+fn pixels_from_decoded(art: DecodedArtwork) -> Pixels {
+    Pixels::from_rgba(art.width, art.height, art.rgba)
 }
 
 pub fn format_bytes_short(bytes: u64) -> String {

@@ -11,7 +11,8 @@ use crate::app::theme::{
     icon_wrench,
 };
 use crate::operation::{OperationPhase, OperationRequest, ProgressStage};
-use rune::{Color, Cursor, El, LoopSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, Easing, El, LoopSpec, Tx, col, el, row, text};
+use std::f32::consts::PI;
 
 pub(super) fn main_launcher_chrome(state: &LauncherState) -> El {
     let model = state.current_model();
@@ -194,17 +195,30 @@ fn starting_dock() -> El {
                         .color(colors::ink()),
                 )
                 .child(
-                    el().w(120.0)
+                    el().key("starting-track")
+                        .w(120.0)
                         .h(3.0)
                         .radius(999.0)
                         .fill(colors::surface_subtle_hover())
                         .clip_rounded(999.0)
                         .child(
-                            el().w_frac(0.45)
+                            el().w_frac(0.40)
                                 .h_full()
                                 .radius(999.0)
-                                .gradient(colors::accent_light(), colors::accent())
-                                .looping(LoopSpec::slide(1.4, [-0.5, 0.0], [1.6, 0.0])),
+                                .linear_gradient(
+                                    PI / 2.0,
+                                    [
+                                        (0.0, Color::TRANSPARENT),
+                                        (0.5, colors::accent_light()),
+                                        (1.0, Color::TRANSPARENT),
+                                    ],
+                                )
+                                // Offsets are relative to the segment, so both
+                                // ends of the sweep sit fully outside the track.
+                                .looping(
+                                    LoopSpec::slide(1.6, [-1.0, 0.0], [2.5, 0.0])
+                                        .easing(Easing::LINEAR),
+                                ),
                         ),
                 ),
         )

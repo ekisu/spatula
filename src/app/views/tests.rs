@@ -27,6 +27,43 @@ fn signed_out_screen_has_no_install_folder_widget() {
 }
 
 #[test]
+fn modal_keeps_the_arrow_cursor_outside_its_controls() {
+    let mut rt = runtime_for_scene("settings", (1100.0, 720.0));
+    rt.frame(0.0);
+    // Scrim (outside the card) and the card's empty padding dismiss/absorb presses
+    // but are not controls.
+    rt.pointer_move(40.0, 360.0);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Default, "scrim");
+    // The card's center sits between its sections, on no control.
+    let (cx, cy) = rt.find("settings-card").expect("settings card");
+    rt.pointer_move(cx, cy);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Default, "card body");
+    let (kx, ky) = rt.find("launch-keep").expect("Keep open toggle");
+    rt.pointer_move(kx, ky);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Pointer, "toggle");
+}
+
+#[test]
+fn open_popover_keeps_the_arrow_cursor_outside_its_items() {
+    let mut rt = runtime_for_scene("ready", (1100.0, 720.0));
+    let (mx, my) = rt.find("game-menu-btn").expect("game menu button");
+    rt.pointer_down(mx, my);
+    rt.pointer_up(mx, my);
+    rt.frame(0.0);
+    assert!(rt.find("game-menu-popover").is_some());
+    rt.pointer_move(40.0, 360.0);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Default, "dismiss backdrop");
+    let (ix, iy) = rt.find("menu-verify").expect("menu item");
+    rt.pointer_move(ix, iy);
+    rt.frame(0.0);
+    assert_eq!(rt.cursor(), rune::Cursor::Pointer, "menu item");
+}
+
+#[test]
 fn settings_modal_toggles_tray_preferences_and_dismisses_on_escape() {
     let mut rt = runtime_for_scene("ready", (1100.0, 720.0));
     assert!(rt.find("settings-card").is_none());

@@ -3,17 +3,33 @@ use crate::app::state::{ActiveModal, InstallIntent, LauncherState, RegionNotice}
 use crate::app::theme::{colors, font, icon_close};
 use rune::{Cursor, El, col, el, row, text};
 
-pub(super) fn modal_wrapper(key: &'static str, card: El) -> El {
+/// Dims the launcher behind a modal; a press outside the card closes it.
+pub(super) fn modal_scrim(key: &'static str) -> El {
+    // Pressable only to dismiss: keep the arrow instead of the app's press cursor.
     el().key(key)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(colors::modal_scrim())
-        .center()
-        .padding(24.0)
+        .cursor(Cursor::Default)
         .hit()
         .on_press(|s: &mut LauncherState| {
             s.active_modal = ActiveModal::None;
         })
-        .child(card)
+}
+
+/// Centers the modal card. The layer stays mounted (and never hit-tests), so the
+/// card is the element that fades in and out: a `backdrop_blur` inside a fading
+/// ancestor only sees that ancestor's layer, which made the card's frosted glass
+/// vanish for the whole exit fade.
+pub(super) fn modal_layer(card: Option<El>) -> El {
+    let layer = el()
+        .key("modal-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .padding(24.0);
+    match card {
+        Some(card) => layer.child(card),
+        None => layer,
+    }
 }
 
 pub(super) fn modal_card(
@@ -30,9 +46,10 @@ pub(super) fn modal_card(
         .gap(18.0)
         .radius(18.0)
         .backdrop_blur(24.0)
-        .fill(colors::glass_strong())
+        .fill(colors::modal_surface())
         .border(1.0, colors::border_strong())
         .shadow(18.0, 48.0, colors::shadow_dark())
+        .cursor(Cursor::Default)
         .hit()
         .on_press(|_: &mut LauncherState| {})
         // Header
