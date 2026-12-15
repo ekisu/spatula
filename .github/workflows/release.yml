@@ -126,6 +126,6 @@ jobs:
 
           Nix: \`nix run github:$GH_REPO/$GITHUB_REF_NAME\`
           EOF
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Spatula $VERSION" \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
             --generate-notes --notes-file notes.md "${flags[@]}" \
             "Spatula-$VERSION-x86_64.AppImage" SHA256SUMS
