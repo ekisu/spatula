@@ -69,23 +69,14 @@ pub fn fetch_and_cache_seasonal_artwork(
         .build()
         .into();
 
-    let mut page_response = agent
-        .get(TFT_LANDING_URL)
-        .header("User-Agent", "spatula-launcher")
-        .call()
-        .map_err(|_| ArtworkError::Network)?;
-    validate_allowed_https(
-        page_response.get_uri().to_string().as_str(),
-        ALLOWED_PAGE_HOST,
-    )?;
-    let html_bytes = page_response
-        .body_mut()
-        .with_config()
-        .limit(MAX_PAGE_BYTES)
-        .read_to_vec()
-        .map_err(|_| ArtworkError::Network)?;
-    let html = std::str::from_utf8(&html_bytes).map_err(|_| ArtworkError::Parse)?;
-    let artwork_url = extract_seasonal_artwork_url(html).ok_or(ArtworkError::Parse)?;
+    let landing_html = fetch_page_html(&agent, TFT_LANDING_URL)?;
+    let set_page_art = extract_set_overview_url(&landing_html)
+        .and_then(|page_url| fetch_page_html(&agent, &page_url).ok())
+        .and_then(|page_html| extract_set_page_artwork_url(&page_html));
+    let artwork_url = match set_page_art {
+        Some(url) => url,
+        None => extract_seasonal_artwork_url(&landing_html).ok_or(ArtworkError::Parse)?,
+    };
     validate_allowed_https(&artwork_url, ALLOWED_ASSET_HOST)?;
 
     let mut image_response = agent
@@ -162,33 +153,110 @@ fn validate_allowed_https(raw: &str, expected_host: &str) -> Result<(), ArtworkE
     Ok(())
 }
 
-/// Extracts the current TFT seasonal hero image URL (`cmsassets.rgpub.io`) from
-/// the `__NEXT_DATA__` payload embedded in the official Riot TFT landing page.
-pub(crate) fn extract_seasonal_artwork_url(html: &str) -> Option<String> {
+fn fetch_page_html(agent: &ureq::Agent, url: &str) -> Result<String, ArtworkError> {
+    let mut page_response = agent
+        .get(url)
+        .header("User-Agent", "spatula-launcher")
+        .call()
+        .map_err(|_| ArtworkError::Network)?;
+    validate_allowed_https(
+        page_response.get_uri().to_string().as_str(),
+        ALLOWED_PAGE_HOST,
+    )?;
+    let html_bytes = page_response
+        .body_mut()
+        .with_config()
+        .limit(MAX_PAGE_BYTES)
+        .read_to_vec()
+        .map_err(|_| ArtworkError::Network)?;
+    String::from_utf8(html_bytes).map_err(|_| ArtworkError::Parse)
+}
+
+fn next_data_json(html: &str) -> Option<Value> {
     const MARKER: &str = r#"<script id="__NEXT_DATA__" type="application/json">"#;
     let start = html.find(MARKER)? + MARKER.len();
     let rest = &html[start..];
     let end = rest.find("</script>")?;
-    let json: Value = serde_json::from_str(&rest[..end]).ok()?;
+    serde_json::from_str(&rest[..end]).ok()
+}
 
+/// Resolves the landing page's current-set promo link to an allowlisted set page URL.
+pub(crate) fn extract_set_overview_url(html: &str) -> Option<String> {
+    let json = next_data_json(html)?;
+    let raw = find_set_overview_link(&json)?;
+    let resolved = Url::parse(TFT_LANDING_URL).ok()?.join(&raw).ok()?;
+    if !resolved.path().contains("/set-overview/") {
+        return None;
+    }
+    let url = resolved.to_string();
+    validate_allowed_https(&url, ALLOWED_PAGE_HOST).ok()?;
+    Some(url)
+}
+
+/// Extracts the official 16:9 set key art (`metaImage`) from the current set page.
+pub(crate) fn extract_set_page_artwork_url(html: &str) -> Option<String> {
+    let json = next_data_json(html)?;
+    let url = json
+        .pointer("/props/pageProps/page/metaImage/url")?
+        .as_str()?;
+    is_widescreen_banner(url).then(|| url.to_owned())
+}
+
+fn find_set_overview_link(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            if is_set_overview_promo(map)
+                && let Some(link) = set_overview_link(map)
+            {
+                return Some(link.to_owned());
+            }
+            map.values().find_map(find_set_overview_link)
+        }
+        Value::Array(items) => items.iter().find_map(find_set_overview_link),
+        _ => None,
+    }
+}
+
+/// Extracts the current TFT seasonal hero image URL (`cmsassets.rgpub.io`) from
+/// the `__NEXT_DATA__` payload embedded in the official Riot TFT landing page.
+pub(crate) fn extract_seasonal_artwork_url(html: &str) -> Option<String> {
+    let json = next_data_json(html)?;
+
+    let mut set_overview = Vec::new();
     let mut preferred = Vec::new();
     let mut fallback_candidates = Vec::new();
-    collect_cms_artwork_urls(&json, &mut preferred, &mut fallback_candidates);
+    collect_cms_artwork_urls(
+        &json,
+        &mut set_overview,
+        &mut preferred,
+        &mut fallback_candidates,
+    );
 
-    preferred
+    set_overview
         .into_iter()
+        .chain(preferred)
         .chain(fallback_candidates)
         .find(|url| validate_allowed_https(url, ALLOWED_ASSET_HOST).is_ok())
 }
 
 fn collect_cms_artwork_urls(
     value: &Value,
+    set_overview: &mut Vec<String>,
     preferred: &mut Vec<String>,
     fallback: &mut Vec<String>,
 ) {
     match value {
         Value::Object(map) => {
-            // Prefer hero / backdrop / game-update widescreen banners.
+            // The landing page carries a dedicated current-set promo blade whose
+            // backdrop is the official set key art. Prefer it over news cards.
+            if is_set_overview_promo(map)
+                && let Some(backdrop) = map.get("backdrop").and_then(Value::as_object)
+                && let Some(url) = find_media_url(backdrop)
+                && is_widescreen_banner(&url)
+            {
+                set_overview.push(url);
+            }
+            // Fall back to hero / backdrop / game-update widescreen banners.
             if let Some(category) = map
                 .get("category")
                 .and_then(Value::as_object)
@@ -212,16 +280,34 @@ fn collect_cms_artwork_urls(
                 fallback.push(url.to_owned());
             }
             for child in map.values() {
-                collect_cms_artwork_urls(child, preferred, fallback);
+                collect_cms_artwork_urls(child, set_overview, preferred, fallback);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_cms_artwork_urls(item, preferred, fallback);
+                collect_cms_artwork_urls(item, set_overview, preferred, fallback);
             }
         }
         _ => {}
     }
+}
+
+fn is_set_overview_promo(map: &serde_json::Map<String, Value>) -> bool {
+    map.get("fragmentId").and_then(Value::as_str) == Some("set-overview-link")
+        || set_overview_link(map).is_some()
+}
+
+fn set_overview_link(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    map.get("item")
+        .and_then(Value::as_object)
+        .and_then(|item| item.get("links"))
+        .and_then(Value::as_array)
+        .and_then(|links| {
+            links
+                .iter()
+                .find_map(|link| link.pointer("/action/payload/url").and_then(Value::as_str))
+        })
+        .filter(|url| url.contains("/set-overview/"))
 }
 
 fn find_media_url(map: &serde_json::Map<String, Value>) -> Option<String> {
@@ -244,9 +330,25 @@ fn is_widescreen_banner(url: &str) -> bool {
     }
     let lower = url.to_ascii_lowercase();
     let is_raster = lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".png");
-    let is_hd =
-        lower.contains("1920x1080") || lower.contains("2560x1440") || lower.contains("3840x2160");
-    is_raster && is_hd
+    if !is_raster {
+        return false;
+    }
+    let Some((width, height)) = banner_dimensions(&lower) else {
+        return false;
+    };
+    width >= 1920 && height >= 600 && width * 2 >= height * 3 && width <= height * 4
+}
+
+fn banner_dimensions(url: &str) -> Option<(u64, u64)> {
+    let path = url.split('?').next()?;
+    let file = path.rsplit('/').next()?;
+    let stem = file.split('.').next()?;
+    let dimensions = stem.rsplit('-').next()?;
+    let (width, height) = dimensions.split_once('x')?;
+    if !width.chars().all(|c| c.is_ascii_digit()) || !height.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((width.parse().ok()?, height.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -284,6 +386,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn next_data_extractor_prefers_current_set_key_art_over_game_updates() {
+        let html = r#"<html><head></head><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"page":{"blades":[{"items":[{"category":{"title":"Game Updates"},"media":{"url":"https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/after-tour-1920x1080.jpg?accountingTag=TFT"}}]},{"fragmentId":"set-overview-link","backdrop":{"background":{"url":"https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/prismatic-tour-3840x1298.jpg?accountingTag=TFT"}},"item":{"supertitle":"TEAMFIGHT TACTICS Set 19","title":"Prismatic Tour","links":[{"action":{"payload":{"url":"/en-us/set-overview/tft-set-19-prismatic-tour/"}}}]}}]}}}}</script></body></html>"#;
+        assert_eq!(
+            extract_seasonal_artwork_url(html).as_deref(),
+            Some(
+                "https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/prismatic-tour-3840x1298.jpg?accountingTag=TFT"
+            )
+        );
+    }
+
+    #[test]
+    fn set_overview_promo_is_recognized_by_link_target() {
+        let html = r#"<html><head></head><body><script id="__NEXT_DATA__" type="application/json">{"blades":[{"backdrop":{"background":{"url":"https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/set-3840x1298.jpg?accountingTag=TFT"}},"item":{"links":[{"action":{"payload":{"url":"/en-us/set-overview/tft-set-19-prismatic-tour/"}}}]}}]}</script></body></html>"#;
+        assert_eq!(
+            extract_seasonal_artwork_url(html).as_deref(),
+            Some(
+                "https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/set-3840x1298.jpg?accountingTag=TFT"
+            )
+        );
+    }
+
+    #[test]
+    fn resolves_current_set_overview_page_from_landing() {
+        let html = r#"<html><body><script id="__NEXT_DATA__" type="application/json">{"blades":[{"fragmentId":"set-overview-link","item":{"links":[{"action":{"payload":{"url":"/en-us/set-overview/tft-set-19-prismatic-tour/"}}}]}}]}</script></body></html>"#;
+        assert_eq!(
+            extract_set_overview_url(html).as_deref(),
+            Some(
+                "https://teamfighttactics.leagueoflegends.com/en-us/set-overview/tft-set-19-prismatic-tour/"
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_external_or_non_set_overview_links() {
+        let external = r#"<html><body><script id="__NEXT_DATA__" type="application/json">{"blades":[{"fragmentId":"set-overview-link","item":{"links":[{"action":{"payload":{"url":"https://evil.example/set-overview/x/"}}}]}}]}</script></body></html>"#;
+        assert_eq!(extract_set_overview_url(external), None);
+
+        let other = r#"<html><body><script id="__NEXT_DATA__" type="application/json">{"blades":[{"fragmentId":"set-overview-link","item":{"links":[{"action":{"payload":{"url":"/en-us/news/"}}}]}}]}</script></body></html>"#;
+        assert_eq!(extract_set_overview_url(other), None);
+    }
+
+    #[test]
+    fn extracts_set_page_meta_image_key_art() {
+        let html = r#"<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"page":{"metaImage":{"url":"https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/set19-1920x1080.jpg?accountingTag=TFT"}}}}}</script></body></html>"#;
+        assert_eq!(
+            extract_set_page_artwork_url(html).as_deref(),
+            Some(
+                "https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/set19-1920x1080.jpg?accountingTag=TFT"
+            )
+        );
+    }
+
+    #[test]
+    fn accepts_wide_set_backdrops_but_not_small_images() {
+        assert!(is_widescreen_banner(
+            "https://cmsassets.rgpub.io/sanity/images/dsfx7636/news_live/set-3840x1298.jpg?accountingTag=TFT"
+        ));
+        assert!(!is_widescreen_banner(
+            "https://cmsassets.rgpub.io/sanity/images/dsfx7636/news/promo-1232x978.png"
+        ));
+        assert!(!is_widescreen_banner(
+            "https://cmsassets.rgpub.io/sanity/images/dsfx7636/news/thumb-1280x720.jpg"
+        ));
     }
 
     #[test]
