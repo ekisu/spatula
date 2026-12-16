@@ -10,7 +10,7 @@ dev
 Run the following commands inside the devenv shell. Use `nix build` and
 `./result/bin/spatula` to check the release package from a checkout.
 
-On Linux, `dev` defaults to the shell's pinned Mesa Vulkan, EGL, DRI, and GBM
+On Linux, `dev` defaults to the shell's pinned Mesa Vulkan, EGL, GLX, DRI, and GBM
 drivers and disables implicit host Vulkan layers to avoid host/shell libc and
 C++ runtime mismatches, including in the WebKitGTK login window. Explicit
 `VK_DRIVER_FILES`, `__EGL_VENDOR_LIBRARY_FILENAMES`, `LIBGL_DRIVERS_PATH`,

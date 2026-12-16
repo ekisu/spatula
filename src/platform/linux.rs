@@ -130,17 +130,13 @@ fn client_stderr() -> Result<Stdio, PlatformError> {
 
 /// Starts the prefix's wineserver with persistence 0 before exec'ing Wine, so it
 /// exits with the last Wine process instead of lingering ~3 s and holding the
-/// session scope (and the next launch) open. Both run in one `steam-run`
-/// invocation because its private /tmp holds the server socket.
+/// session scope (and the next launch) open. Both share one Wine environment.
 const PERSISTENCE_ZERO_EXEC: &str = r#"server="$1"; shift; "$server" -p0 || exit 1; exec "$@""#;
 
 fn managed_wine_command(scope: &GameScope, binary: &Path) -> Command {
     let mut command = scope.command();
-    if program_on_path("steam-run") {
-        command.arg("steam-run");
-    }
     command
-        .args(["sh", "-c", PERSISTENCE_ZERO_EXEC, "sh"])
+        .args([super::wine_shell(), "-c", PERSISTENCE_ZERO_EXEC, "sh"])
         .arg(binary.with_file_name("wineserver"))
         .arg(binary);
     command
@@ -841,13 +837,14 @@ mod tests {
                 .any(|arg| arg.starts_with("--unit=spatula-tft-"))
         );
         let mut offset = separator + 1;
-        if program_on_path("steam-run") {
-            assert_eq!(rendered[offset], "steam-run");
-            offset += 1;
-        }
         assert_eq!(
             rendered[offset..offset + 4],
-            ["sh", "-c", PERSISTENCE_ZERO_EXEC, "sh"]
+            [
+                crate::platform::wine_shell(),
+                "-c",
+                PERSISTENCE_ZERO_EXEC,
+                "sh"
+            ]
         );
         offset += 4;
         assert_eq!(

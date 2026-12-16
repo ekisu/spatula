@@ -1209,14 +1209,13 @@ fn ensure_prefix_directory(path: &Path) -> Result<(), LauncherError> {
 
 /// Runs wineboot, then waits for the prefix's wineserver (and the Wine services it
 /// keeps alive) to exit, so a launch right after preparation does not find the
-/// prefix still in use. One `steam-run` invocation: its private /tmp holds the
-/// server socket `wineserver -w` must reach.
+/// prefix still in use. Both commands share one Wine environment.
 #[cfg(target_os = "linux")]
 const WINEBOOT_AND_WAIT: &str = r#""$1" wineboot -u; status=$?; "$2" -w; exit $status"#;
 
 #[cfg(target_os = "linux")]
 fn prefix_bootstrap_command(wine: &Path, prefix: &Path) -> std::process::Command {
-    let mut command = managed_wine_command(Path::new("sh"));
+    let mut command = Command::new(crate::platform::wine_shell());
     command
         .args(["-c", WINEBOOT_AND_WAIT, "sh"])
         .arg(wine)
@@ -1449,17 +1448,6 @@ fn expected_drive_link(path: &Path, target: &Path) -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn managed_wine_command(program: &Path) -> Command {
-    if crate::platform::program_on_path("steam-run") {
-        let mut command = Command::new("steam-run");
-        command.arg(program);
-        command
-    } else {
-        Command::new(program)
-    }
-}
-
 fn private_create_new(path: &Path) -> Result<File, LauncherError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -1601,14 +1589,15 @@ mod tests {
         let command = prefix_bootstrap_command(&wine, &prefix);
         assert_eq!(command.get_current_dir(), Some(prefix.as_path()));
         let args: Vec<_> = command.get_args().collect();
-        let tail = &args[args.len() - 5..];
+        assert_eq!(command.get_program(), crate::platform::wine_shell());
+        assert_eq!(args.len(), 5);
         assert_eq!(
-            tail[..3],
+            args[..3],
             ["-c", WINEBOOT_AND_WAIT, "sh"].map(std::ffi::OsStr::new)
         );
-        assert_eq!(tail[3], wine.as_os_str());
+        assert_eq!(args[3], wine.as_os_str());
         assert_eq!(
-            tail[4],
+            args[4],
             root.path().join("wine/runtime/bin/wineserver").as_os_str()
         );
         assert!(!root.path().join("installs/pbe").exists());

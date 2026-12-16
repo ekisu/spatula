@@ -33,7 +33,7 @@ chmod +x Spatula-*-x86_64.AppImage
 
 ### Nix
 
-With flakes enabled, run `nix run github:ekisu/spatula`. On NixOS, make sure `steam-run` is on your `PATH`.
+With flakes enabled, run `nix run github:ekisu/spatula`. The Nix package includes the environment for Wine.
 
 ## First game
 

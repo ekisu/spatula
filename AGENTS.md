@@ -52,8 +52,8 @@ UI, matchmaking, or gameplay inside TFTClient.
   session is the `spatula-tft-*.scope` unit; to end a stray session use
   `systemctl --user stop <unit>` rather than signalling processes by name.
 - Only run the managed prefix with the managed runtime's `wine`/`wineserver`,
-  inside `steam-run` when it is on `PATH` (its private `/tmp` holds the
-  server socket). Another Wine build may migrate the prefix.
+  through `$SPATULA_WINE_SHELL -c` in the Nix development shell. Another
+  Wine build may migrate the prefix.
 - Never reuse the old `league-no-vgk` wrapper or its broad public Client Config
   rewrite. Spatula's narrow Linux player-policy proxy is a separate validated
   boundary.

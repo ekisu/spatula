@@ -162,12 +162,10 @@ this glossary.
   -> authenticated RMAN -> manifest metadata -> validated RBUN -> verified
   chunks -> selected layout -> verified staged generation -> verified active
   generation. See `docs/updater-internals.md`.
-- **steam-run / stub-ld** - on NixOS, Wine must run inside the `steam-run`
-  FHS sandbox. `steam-run` is a symlink into the Nix store, so presence checks
-  must follow symlinks (`Path::is_file`, not `symlink_metadata`). Without it,
-  Wine runs through the `stub-ld` loader and aborts. Each invocation gets a
-  private `/tmp` (it shares the host PID namespace), so `wineserver` commands
-  must run in the same invocation as the Wine process they target.
+- **Wine FHS environment** - the Nix package and development shell provide
+  a filesystem layout with the ELF loader and libraries expected by managed
+  Wine. Only Wine commands enter this environment; the launcher and embedded
+  browser use the native Nix desktop stack.
 - **DXVK/VKD3D payload** - the graphics DLLs shipped inside the managed Wine
   runtime (`share/dxvk` x64/x32 and `share/vkd3d-proton` x64). Prefix
   provisioning installs them byte-verified into `system32`/`syswow64` and

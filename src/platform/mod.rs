@@ -23,6 +23,12 @@ pub use windows::{
 #[cfg(not(any(target_os = "linux", windows)))]
 compile_error!("Spatula currently implements startup only for Windows and Linux");
 
+// Nix builds supply an absolute FHS entry point with the same argv as sh.
+#[cfg(target_os = "linux")]
+pub(crate) fn wine_shell() -> &'static str {
+    option_env!("SPATULA_WINE_SHELL").unwrap_or("sh")
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn program_on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| {

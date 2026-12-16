@@ -37,8 +37,11 @@ From a directory containing just one Spatula AppImage, run:
 ## Nix and NixOS
 
 `nix run github:ekisu/spatula` builds the default branch. To use a specific release,
-append its tag, for example `nix run github:ekisu/spatula/v0.1.0`.
-On NixOS, add `steam-run` to your system packages so Spatula can run its managed Wine binaries.
+append its tag, for example `nix run github:ekisu/spatula/v0.1.2`.
+Starting with v0.1.2, Nix builds include a dedicated FHS environment for Wine. On NixOS
+with Mesa graphics, the launcher uses drivers from its pinned nixpkgs to keep
+WebKitGTK and the graphics stack compatible. Releases through v0.1.1 predate
+these changes and still require `steam-run` on NixOS.
 
 ### Install a prebuilt release
 
@@ -46,7 +49,7 @@ Tagged releases publish the tested package to [Cachix](https://app.cachix.org/ca
 To install without compiling, run as a trusted Nix user:
 
 ```sh
-nix profile add github:ekisu/spatula/v0.1.0 \
+nix profile add github:ekisu/spatula/v0.1.2 \
   --extra-substituters https://spatula.cachix.org \
   --extra-trusted-public-keys 'spatula.cachix.org-1:XqHtfV71/cdl0QvS3ZwouDOEE4mfu/aqsZRXuCco2YQ=' \
   --max-jobs 0

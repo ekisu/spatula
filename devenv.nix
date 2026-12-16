@@ -38,6 +38,7 @@
     webkitgtk_4_1
   ];
 
+  env.SPATULA_WINE_SHELL = "${import ./packaging/wine-fhs.nix { inherit pkgs; }}/bin/spatula-wine";
   env.OPENCODE_EXPERIMENTAL_CODE_MODE = "1";
   env.RUST_BACKTRACE = "1";
   env.LD_LIBRARY_PATH = "/run/opengl-driver/lib:${pkgs.lib.makeLibraryPath [ pkgs.libxkbcommon pkgs.vulkan-loader ]}";
@@ -60,7 +61,7 @@
       export VK_LOADER_LAYERS_DISABLE="''${VK_LOADER_LAYERS_DISABLE:-~implicit~}"
       # WebKitGTK uses EGL/OpenGL, not the launcher's Vulkan renderer.
       # Keep its vendor library and DRI modules on the same Mesa/libc too.
-      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libglvnd ]}:''${LD_LIBRARY_PATH:-}"
+      export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.libglvnd pkgs.mesa ]}:''${LD_LIBRARY_PATH:-}"
       export __EGL_VENDOR_LIBRARY_FILENAMES="''${__EGL_VENDOR_LIBRARY_FILENAMES:-${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json}"
       export LIBGL_DRIVERS_PATH="''${LIBGL_DRIVERS_PATH:-${pkgs.mesa}/lib/dri}"
       export GBM_BACKENDS_PATH="''${GBM_BACKENDS_PATH:-${pkgs.mesa}/lib/gbm}"

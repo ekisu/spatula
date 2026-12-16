@@ -17,15 +17,16 @@ history.
 - **No automatic migration**: never open an existing prefix with a different
   Wine build because Wine may migrate it in place. `UpdateAvailable` and
   `Invalid` runtimes are currently refused.
-- **NixOS sandbox**: Wine runs inside `steam-run`. Presence detection must
-  follow symlinks (`Path::is_file`, not `symlink_metadata`), otherwise Wine
-  falls back to `stub-ld` and aborts.
+- **NixOS**: the flake and devenv set `SPATULA_WINE_SHELL` at compile time
+  to the absolute entry point from `packaging/wine-fhs.nix`. It runs `sh` in
+  a dedicated FHS environment for managed Wine and wineserver. Other Linux
+  builds invoke `sh` directly.
 - **Filesystem requirement**: prefixes require a native Linux filesystem; NTFS
   roots cannot create Wine's `dosdevices/c:` entry.
 
 ## Prefix Provisioning And Launch Environment
 
-Prefix initialization runs `wineboot -u` inside `steam-run` with
+Prefix initialization runs `wineboot -u` with
 `WINEDEBUG=-all` and `WINEDLLOVERRIDES=mscoree,mshtml=`.
 
 `RuntimeManager::ensure_prefix` installs the runtime's bundled graphics DLLs
@@ -38,8 +39,7 @@ mismatched copies):
 | `drive_c/windows/system32` | `share/vkd3d-proton/x64/{d3d12,d3d12core}.dll` |
 | `drive_c/windows/syswow64` | `share/dxvk/x32/{d3d9,d3d10core,d3d11,dxgi}.dll` |
 
-Direct client launches (`src/platform/linux.rs`) run `TFTClient.exe` under
-`steam-run` with:
+Direct client launches (`src/platform/linux.rs`) run `TFTClient.exe` with:
 
 ```text
 WINEPREFIX=<managed-prefix>
@@ -112,7 +112,7 @@ game. On Linux the launch therefore runs inside a transient systemd user scope:
 
 ```text
 systemd-run --user --scope --quiet --collect --slice=app.slice \
-  --unit=spatula-tft-<sha256(prefix)[..8]>.scope -- [steam-run] <wine> TFTClient.exe …
+  --unit=spatula-tft-<sha256(prefix)[..8]>.scope -- <wine-shell> -c … sh <wineserver> <wine> TFTClient.exe …
 ```
 
 - `--scope` registers its own PID before `exec`, so every descendant, including
@@ -122,8 +122,7 @@ systemd-run --user --scope --quiet --collect --slice=app.slice \
 - `cgroup.events` (`populated`) is the session's liveness: it drives the
   client-config proxy's exit, the UI's `Stopping…` drain, and launch conflicts.
   `Stop` and pre-handoff cleanup signal `cgroup.procs` and finish with
-  `cgroup.kill`. `wineserver -k` is not used because `steam-run`'s private
-  `/tmp` hides the server socket from other invocations.
+  `cgroup.kill`. Scope cleanup includes any descendants that outlive Wine.
 - A systemd user manager on a cgroup v2 host is required. Without it the launch
   fails with `session_tracking_unavailable`; there is no fallback.
 - The `WINEPREFIX` scan of `/proc/*/environ` remains only as a pre-launch guard
