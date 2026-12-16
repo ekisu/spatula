@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a problem with Spatula.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Remove personal details from screenshots and error messages.
+        Never share sign-in links, credentials, cookies, tokens, launch commands, account.json or auth-profile.
+  - type: input
+    id: version
+    attributes:
+      label: Spatula version and installation method
+      placeholder: e.g. v0.1.2 AppImage, Nix or a commit hash
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and version
+      description: For graphics issues, include your GPU, driver and desktop session if known.
+    validations:
+      required: true
+  - type: dropdown
+    id: channel
+    attributes:
+      label: Game channel
+      options:
+        - Live
+        - PBE
+        - Both
+        - Unknown or not applicable
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: What did you expect? Include any relevant error message after removing sensitive details.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What did you do just before the problem occurred? Does it happen every time?

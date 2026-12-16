@@ -24,7 +24,7 @@
         version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
         src = lib.fileset.toSource {
           root = ./.;
-          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./assets ./packaging ];
+          fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./LICENSE ./src ./assets ./packaging ];
         };
         cargoLock = {
           lockFile = ./Cargo.lock;
@@ -64,8 +64,10 @@
         postInstall = ''
           install -Dm644 packaging/spatula.desktop "$out/share/applications/spatula.desktop"
           install -Dm644 assets/spatula-mark.svg "$out/share/icons/hicolor/scalable/apps/spatula.svg"
+          install -Dm644 LICENSE "$out/share/licenses/spatula/LICENSE"
           install -Dm644 assets/PlusJakartaSans-OFL.txt "$out/share/licenses/spatula/PlusJakartaSans-OFL.txt"
         '';
+        meta.license = lib.licenses.mit;
         meta.mainProgram = "spatula";
       };
     };

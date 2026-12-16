@@ -43,6 +43,28 @@ With flakes enabled, run `nix run github:ekisu/spatula`. The Nix package include
 
 To change accounts, open your name in the top-right corner and select **Switch account**. Your game files stay installed.
 
+## FAQ
+
+**Is Spatula an official Riot Games product?**
+
+No. Spatula is an independent, community-developed project. It is not affiliated with, endorsed by, or supported by Riot Games.
+
+**Is it safe to use my Riot account?**
+
+Spatula is an unofficial third-party launcher that applies compatibility changes to run TFT on Linux. We cannot guarantee compliance with Riot’s policies or rule out account restrictions. Please review [Riot’s Terms of Service](https://www.riotgames.com/en/terms-of-service) and use Spatula at your own discretion.
+
+**Will Spatula always work?**
+
+Changes to the game, authentication services, or Riot’s policies may temporarily or permanently affect compatibility.
+
+**How does authentication work?**
+
+You sign in through Riot’s authentication page in an embedded browser. Spatula does not store your password. Session data is kept locally so you don’t have to sign in every time, and you can remove it at any time using **Clear sign-in data**.
+
+## License
+
+Spatula’s source code is available under the [MIT License](LICENSE). Third-party assets and dependencies retain their own licenses.
+
 ---
 
 [Development](docs/development.md) · [Launcher behavior](docs/behavior.md) · [Wine and launch](docs/runtime-and-launch.md) · [Updater](docs/updater-internals.md)

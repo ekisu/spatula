@@ -5,7 +5,7 @@ name = "spatula"
 version = "0.1.2"
 edition = "2024"
 description = "A small graphical launcher for the standalone TFT client (PBE and Live)"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [features]
 inspection = ["rune/tooling"]
