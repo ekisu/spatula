@@ -897,21 +897,60 @@ mod tests {
         );
     }
 
+    // Keep the client alive through stdin, even after handing Child to the reaper.
+    // Closing the pipe on scope exit also stops it if an assertion panics.
+    fn prefix_client(prefix: &Path) -> (Child, std::process::ChildStdin) {
+        let mut child = Command::new("cat")
+            .env("WINEPREFIX", prefix)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !prefix_process_ids(prefix).contains(&child.id()) {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!(
+                    "prefix client {} exited during startup: {status}",
+                    child.id()
+                );
+            }
+            if Instant::now() >= deadline {
+                drop(input);
+                let _ = child.wait();
+                panic!("prefix client {} not visible in /proc after 3s", child.id());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        (child, input)
+    }
+
+    // A pipe loses its reader on exit, independently of /proc scans and reaping.
+    fn client_exited(input: &std::process::ChildStdin, timeout_ms: i32) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let mut pipe = libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: the descriptor is borrowed from input and pipe is valid for one entry.
+        let result = unsafe { libc::poll(&mut pipe, 1, timeout_ms) };
+        assert!(result >= 0, "poll: {}", std::io::Error::last_os_error());
+        assert_eq!(pipe.revents & libc::POLLNVAL, 0);
+        pipe.revents & libc::POLLERR != 0
+    }
+
     #[test]
     fn prefix_process_ids_scans_by_environment() {
         let temporary = TempDir::new().unwrap();
         let prefix = temporary.path().join("prefix");
         fs::create_dir_all(&prefix).unwrap();
-        let mut child = Command::new("sleep")
-            .arg("30")
-            .env("WINEPREFIX", &prefix)
-            .spawn()
-            .unwrap();
+        let (mut child, input) = prefix_client(&prefix);
         let pid = child.id();
-        let found = prefix_process_ids(&prefix);
-        child.kill().unwrap();
+        drop(input);
         child.wait().unwrap();
-        assert!(found.contains(&pid));
         assert!(!prefix_process_ids(&prefix).contains(&pid));
     }
 
@@ -922,11 +961,7 @@ mod tests {
         let prefix = temporary.path().join("prefix");
         fs::write(&wine, b"binary").unwrap();
         fs::create_dir_all(&prefix).unwrap();
-        let mut client = Command::new("sleep")
-            .arg("30")
-            .env("WINEPREFIX", &prefix)
-            .spawn()
-            .unwrap();
+        let (mut client, input) = prefix_client(&prefix);
         let platform = NativePlatform::new(LaunchConfiguration::linux_wine(
             &wine,
             &prefix,
@@ -936,12 +971,11 @@ mod tests {
 
         drop(platform);
 
-        thread::sleep(Duration::from_millis(100));
-        let status = client.try_wait();
-        let _ = client.kill();
+        let exited = client_exited(&input, 100);
+        drop(input);
         client.wait().unwrap();
         assert!(created);
-        assert!(status.unwrap().is_none());
+        assert!(!exited);
     }
 
     #[test]
@@ -957,21 +991,14 @@ mod tests {
             temporary.path().join("TFT.log"),
         ))
         .unwrap();
-        let client = Command::new("sleep")
-            .arg("30")
-            .env("WINEPREFIX", &prefix)
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let (client, input) = prefix_client(&prefix);
         let client_pid = client.id();
         platform.children.insert(client_pid, client);
-        assert!(prefix_process_ids(&prefix).contains(&client_pid));
 
         platform.handoff(NativeProcess { pid: client_pid }).unwrap();
         drop(platform);
 
-        assert!(prefix_process_ids(&prefix).contains(&client_pid));
-        let _ = unsafe { libc::kill(-(client_pid as i32), libc::SIGKILL) };
+        assert!(!client_exited(&input, 100));
     }
 
     #[test]
@@ -987,25 +1014,17 @@ mod tests {
             temporary.path().join("TFT.log"),
         ))
         .unwrap();
-        let client = Command::new("sleep")
-            .arg("30")
-            .env("WINEPREFIX", &prefix)
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let (client, input) = prefix_client(&prefix);
         let client_pid = client.id();
         platform.children.insert(client_pid, client);
-        assert!(prefix_process_ids(&prefix).contains(&client_pid));
 
         drop(platform);
 
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while prefix_process_ids(&prefix).contains(&client_pid) {
-            if Instant::now() >= deadline {
-                panic!("prefix processes were not terminated on drop");
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        assert!(client_exited(&input, 3000), "client survived platform drop");
+        // No handoff reaper owns this child.
+        // SAFETY: wait only for our own child, without requesting its exit status.
+        let pid = client_pid as libc::pid_t;
+        assert_eq!(unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) }, pid);
     }
 
     #[test]
