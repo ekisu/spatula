@@ -259,8 +259,8 @@ impl OperationAuthorizer for FakeAuthorizer {
         Ok(Box::new(*issued))
     }
 
-    fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
-        self.calls.lock().unwrap().push("clear_sign_in_data");
+    fn logout(&self) -> Result<(), LauncherError> {
+        self.calls.lock().unwrap().push("logout");
         Ok(())
     }
 }
@@ -366,16 +366,16 @@ fn service_with_options(
 }
 
 #[test]
-fn clear_sign_in_data_bypasses_target_and_client() {
+fn logout_bypasses_target_and_client() {
     let (service, calls, _, _) = service_with(InstallationHealth::Current, []);
-    let snapshots = run_to_terminal(&service, OperationRequest::ClearSignInData);
+    let snapshots = run_to_terminal(&service, OperationRequest::Logout);
 
-    assert_eq!(*calls.lock().unwrap(), ["clear_sign_in_data"]);
+    assert_eq!(*calls.lock().unwrap(), ["logout"]);
     assert_eq!(snapshots.last().unwrap().phase, OperationPhase::Completed);
     assert!(
         snapshots
             .iter()
-            .any(|snapshot| { snapshot.phase == OperationPhase::ClearingSignInData })
+            .any(|snapshot| snapshot.phase == OperationPhase::LoggingOut)
     );
 }
 

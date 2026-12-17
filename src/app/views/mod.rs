@@ -164,7 +164,7 @@ fn resolve_screen(state: &LauncherState) -> ResolvedScreen {
                 ResolvedScreen::SignedOut
             }
             AccountSetup::Resuming { .. } => ResolvedScreen::Resuming,
-            AccountSetup::Confirmed => ResolvedScreen::Main,
+            AccountSetup::Confirmed | AccountSetup::Switching { .. } => ResolvedScreen::Main,
         },
     }
 }

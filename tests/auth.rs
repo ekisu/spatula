@@ -9,8 +9,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use spatula::auth::{
     AccountIdentity, AccountIdentityStore, AuthorizationBroker, AuthorizationFailure,
-    AuthorizationRequest, BrokerFailure, BrokerRequest, CallbackFailure, CallbackNavigation,
-    OpaqueBrowserProfile, ProfileFailure, acquire_authorization,
+    AuthorizationRequest, BrokerFailure, BrokerRequest, BrowserProfileTransaction, CallbackFailure,
+    CallbackNavigation, OpaqueBrowserProfile, ProfileFailure, acquire_authorization,
 };
 use spatula::operation::CancellationToken;
 use tempfile::TempDir;
@@ -305,4 +305,131 @@ fn persisted_account_identity_is_private_and_deletable() {
     );
     store.delete().unwrap();
     assert!(!path.exists());
+}
+
+fn transaction_fixture() -> (TempDir, BrowserProfileTransaction) {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path().join("data");
+    let transaction = BrowserProfileTransaction::new(
+        root.join("auth-profile"),
+        root.join("auth-profile.pending"),
+        root.join("auth-profile.previous"),
+        &[root.join("config")],
+    )
+    .unwrap();
+    (temporary, transaction)
+}
+
+#[test]
+fn pending_profile_discard_leaves_the_active_profile_untouched() {
+    let (_temporary, transaction) = transaction_fixture();
+    std::fs::create_dir_all(transaction.active_path()).unwrap();
+    std::fs::create_dir_all(transaction.pending_path()).unwrap();
+    std::fs::write(transaction.active_path().join("active"), b"old").unwrap();
+    std::fs::write(transaction.pending_path().join("pending"), b"new").unwrap();
+
+    transaction.discard_pending().unwrap();
+
+    assert!(!transaction.pending_path().exists());
+    assert!(transaction.active_path().join("active").is_file());
+    assert!(!transaction.active_path().join("pending").exists());
+}
+
+#[test]
+fn logout_clears_active_pending_and_previous_profiles_together() {
+    let (_temporary, transaction) = transaction_fixture();
+    for path in [
+        transaction.active_path(),
+        transaction.pending_path(),
+        transaction.previous_path(),
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("opaque"), b"data").unwrap();
+    }
+
+    transaction.clear_all().unwrap();
+
+    assert!(!transaction.active_path().exists());
+    assert!(!transaction.pending_path().exists());
+    assert!(!transaction.previous_path().exists());
+}
+
+#[test]
+fn profile_promotion_swaps_directories_and_rolls_back_before_finalize() {
+    let (_temporary, transaction) = transaction_fixture();
+    std::fs::create_dir_all(transaction.active_path()).unwrap();
+    std::fs::create_dir_all(transaction.pending_path()).unwrap();
+    std::fs::write(transaction.active_path().join("old"), b"old").unwrap();
+    std::fs::write(transaction.pending_path().join("new"), b"new").unwrap();
+
+    transaction.promote_pending().unwrap();
+    assert!(transaction.active_path().join("new").is_file());
+    assert!(transaction.previous_path().join("old").is_file());
+    assert!(!transaction.pending_path().exists());
+
+    transaction.rollback_promotion().unwrap();
+    assert!(transaction.active_path().join("old").is_file());
+    assert!(!transaction.previous_path().exists());
+    assert!(!transaction.pending_path().exists());
+
+    std::fs::create_dir_all(transaction.pending_path()).unwrap();
+    std::fs::write(transaction.pending_path().join("new"), b"new").unwrap();
+    transaction.promote_pending().unwrap();
+    transaction.finalize_promotion().unwrap();
+    assert!(transaction.active_path().join("new").is_file());
+    assert!(!transaction.previous_path().exists());
+}
+
+#[test]
+fn recovery_restores_parked_profile_or_cleans_committed_leftovers() {
+    let (_temporary, transaction) = transaction_fixture();
+    std::fs::create_dir_all(transaction.previous_path()).unwrap();
+    std::fs::create_dir_all(transaction.pending_path()).unwrap();
+    std::fs::write(transaction.previous_path().join("old"), b"old").unwrap();
+    std::fs::write(transaction.pending_path().join("new"), b"new").unwrap();
+
+    transaction.recover().unwrap();
+    assert!(transaction.active_path().join("old").is_file());
+    assert!(!transaction.previous_path().exists());
+    assert!(!transaction.pending_path().exists());
+
+    std::fs::create_dir_all(transaction.active_path()).unwrap();
+    std::fs::write(transaction.active_path().join("new"), b"new").unwrap();
+    std::fs::create_dir_all(transaction.previous_path()).unwrap();
+    std::fs::write(transaction.previous_path().join("old"), b"old").unwrap();
+    std::fs::create_dir_all(transaction.pending_path()).unwrap();
+    transaction.recover().unwrap();
+    assert!(transaction.active_path().join("new").is_file());
+    assert!(!transaction.previous_path().exists());
+    assert!(!transaction.pending_path().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_transaction_rejects_overlapping_or_symlinked_directories() {
+    let temporary = TempDir::new().unwrap();
+    let active = temporary.path().join("auth-profile");
+    assert!(matches!(
+        BrowserProfileTransaction::new(
+            &active,
+            &active,
+            temporary.path().join("auth-profile.previous"),
+            &[]
+        ),
+        Err(ProfileFailure::UnsafePath)
+    ));
+    std::fs::create_dir_all(&active).unwrap();
+    let pending = temporary.path().join("auth-profile.pending");
+    std::os::unix::fs::symlink(&active, &pending).unwrap();
+    let transaction = BrowserProfileTransaction::new(
+        &active,
+        &pending,
+        temporary.path().join("auth-profile.previous"),
+        &[],
+    )
+    .unwrap();
+    assert!(matches!(
+        transaction.recover(),
+        Err(ProfileFailure::UnsafePath)
+    ));
 }

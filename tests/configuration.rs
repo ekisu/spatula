@@ -232,6 +232,14 @@ fn storage_layout_derives_all_owned_paths_without_creating_layout() {
         root.join("verification-live.sqlite3")
     );
     assert_eq!(layout.auth_profile(), root.join("auth-profile"));
+    assert_eq!(
+        layout.auth_profile_pending(),
+        root.join("auth-profile.pending")
+    );
+    assert_eq!(
+        layout.auth_profile_previous(),
+        root.join("auth-profile.previous")
+    );
     assert_eq!(layout.wine_runtime(), root.join("wine/runtime"));
     assert_eq!(layout.wine_prefix(), root.join("wine/prefix"));
     assert_eq!(

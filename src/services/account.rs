@@ -4,8 +4,8 @@ use std::time::Duration;
 use super::{HttpTimeouts, UreqSource, map_preferences_error};
 use crate::auth::{
     AccountIdentity, AccountIdentityStore, AccountRegionObservation, AuthorizationBroker,
-    AuthorizationFailure, OpaqueBrowserProfile, account_region_from_userinfo,
-    acquire_authorization, acquire_identity_credentials,
+    AuthorizationFailure, BrowserProfileTransaction, OpaqueBrowserProfile, ProfileFailure,
+    account_region_from_userinfo, acquire_authorization, acquire_identity_credentials,
 };
 use crate::channel::ReleaseTrack;
 use crate::config::{RuntimeConfig, StorageLayout};
@@ -20,6 +20,7 @@ pub(super) fn authorizer(
     Ok(Arc::new(BrokerOperationAuthorizer {
         broker: Arc::new(EmbeddedBrowserBroker),
         profile: account_profile(storage)?,
+        profiles: profile_transaction(storage)?,
         timeout: Duration::from_secs(300),
         store: AccountIdentityStore::new(storage.account_identity()),
         expected_account: expected.map(|(identity, track)| (identity.account_id.clone(), track)),
@@ -29,6 +30,7 @@ pub(super) fn authorizer(
 struct BrokerOperationAuthorizer {
     broker: Arc<dyn AuthorizationBroker>,
     profile: OpaqueBrowserProfile,
+    profiles: BrowserProfileTransaction,
     timeout: Duration,
     store: AccountIdentityStore,
     expected_account: Option<(String, ReleaseTrack)>,
@@ -74,21 +76,10 @@ impl OperationAuthorizer for BrokerOperationAuthorizer {
         Ok(Box::new(key))
     }
 
-    fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
-        self.store.delete()?;
-        self.profile
-            .clear_after_close()
-            .map_err(|failure| match failure {
-                crate::auth::ProfileFailure::UnsafePath => {
-                    LauncherError::of(FailureCode::UnsafePath)
-                }
-                crate::auth::ProfileFailure::InUse => {
-                    LauncherError::of(FailureCode::ProcessConflict)
-                }
-                crate::auth::ProfileFailure::Filesystem => {
-                    LauncherError::of(FailureCode::Filesystem)
-                }
-            })
+    fn logout(&self) -> Result<(), LauncherError> {
+        self.profile.ensure_closed().map_err(map_profile_failure)?;
+        self.profiles.clear_all().map_err(map_profile_failure)?;
+        self.store.delete()
     }
 }
 
@@ -112,6 +103,24 @@ pub(crate) fn probe_account_silent(
     cancellation: &CancellationToken,
 ) -> Result<(AccountIdentity, AccountRegionObservation), LauncherError> {
     probe_account_with_mode(config, cancellation, false)
+}
+
+pub(crate) fn probe_account_pending(
+    config: &RuntimeConfig,
+    cancellation: &CancellationToken,
+) -> Result<(AccountIdentity, AccountRegionObservation), LauncherError> {
+    let storage = &config.storage;
+    storage
+        .prepare_sensitive_directories()
+        .map_err(map_preferences_error)?;
+    let profile = account_profile_at(storage, storage.auth_profile_pending())?;
+    observe_account(
+        &EmbeddedBrowserBroker,
+        &profile,
+        Duration::from_secs(300),
+        cancellation,
+        true,
+    )
 }
 
 fn probe_account_with_mode(
@@ -139,8 +148,15 @@ fn probe_account_with_mode(
 }
 
 fn account_profile(storage: &StorageLayout) -> Result<OpaqueBrowserProfile, LauncherError> {
+    account_profile_at(storage, storage.auth_profile())
+}
+
+fn account_profile_at(
+    storage: &StorageLayout,
+    path: impl Into<std::path::PathBuf>,
+) -> Result<OpaqueBrowserProfile, LauncherError> {
     OpaqueBrowserProfile::new(
-        storage.auth_profile(),
+        path,
         &[
             storage.installs(),
             storage.cache(),
@@ -148,7 +164,70 @@ fn account_profile(storage: &StorageLayout) -> Result<OpaqueBrowserProfile, Laun
             storage.wine(),
         ],
     )
-    .map_err(|_| LauncherError::of(FailureCode::UnsafePath))
+    .map_err(map_profile_failure)
+}
+
+fn profile_transaction(
+    storage: &StorageLayout,
+) -> Result<BrowserProfileTransaction, LauncherError> {
+    BrowserProfileTransaction::new(
+        storage.auth_profile(),
+        storage.auth_profile_pending(),
+        storage.auth_profile_previous(),
+        &[
+            storage.installs(),
+            storage.cache(),
+            storage.client(),
+            storage.wine(),
+        ],
+    )
+    .map_err(map_profile_failure)
+}
+
+fn map_profile_failure(failure: ProfileFailure) -> LauncherError {
+    match failure {
+        ProfileFailure::UnsafePath => LauncherError::of(FailureCode::UnsafePath),
+        ProfileFailure::InUse => LauncherError::of(FailureCode::ProcessConflict),
+        ProfileFailure::Filesystem => LauncherError::of(FailureCode::Filesystem),
+    }
+}
+
+pub(crate) fn recover_account_profiles(storage: &StorageLayout) -> Result<(), LauncherError> {
+    profile_transaction(storage)?
+        .recover()
+        .map_err(map_profile_failure)
+}
+
+pub(crate) fn discard_pending_account_profile(
+    storage: &StorageLayout,
+) -> Result<(), LauncherError> {
+    profile_transaction(storage)?
+        .discard_pending()
+        .map_err(map_profile_failure)
+}
+
+pub(crate) fn promote_pending_account_profile(
+    storage: &StorageLayout,
+) -> Result<(), LauncherError> {
+    profile_transaction(storage)?
+        .promote_pending()
+        .map_err(map_profile_failure)
+}
+
+pub(crate) fn rollback_account_profile_promotion(
+    storage: &StorageLayout,
+) -> Result<(), LauncherError> {
+    profile_transaction(storage)?
+        .rollback_promotion()
+        .map_err(map_profile_failure)
+}
+
+pub(crate) fn finalize_account_profile_promotion(
+    storage: &StorageLayout,
+) -> Result<(), LauncherError> {
+    profile_transaction(storage)?
+        .finalize_promotion()
+        .map_err(map_profile_failure)
 }
 
 fn observe_account(
@@ -213,11 +292,14 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().unwrap();
+        let data_root = temp.path().join("data");
+        let storage = StorageLayout::new(&data_root).unwrap();
         let authorizer = BrokerOperationAuthorizer {
             broker: Arc::new(UnexpectedBrowser),
-            profile: OpaqueBrowserProfile::new(temp.path().join("profile"), &[]).unwrap(),
+            profile: OpaqueBrowserProfile::new(storage.auth_profile(), &[]).unwrap(),
+            profiles: profile_transaction(&storage).unwrap(),
             timeout: Duration::from_secs(1),
-            store: AccountIdentityStore::new(temp.path().join("account.json")),
+            store: AccountIdentityStore::new(storage.account_identity()),
             expected_account: None,
         };
         assert!(matches!(

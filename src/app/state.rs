@@ -13,15 +13,18 @@ use crate::config::{
     OnGameLaunch, PreferencesFailure, PreferencesLoad, PreferencesStore, RuntimeConfig,
     StorageLayout, available_disk_space, production_data_directory,
 };
-use crate::error::LauncherError;
+use crate::error::{FailureCode, LauncherError};
 use crate::operation::{
     CancellationToken, OperationPhase, OperationProgress, OperationRequest, OperationService,
     OperationSnapshot, ProgressStage,
 };
 use crate::services::{
-    build_account_operation_service, build_account_setup_service, client_log_directory,
-    has_game_window_opened_in_log, has_saved_session, is_managed_game_running,
-    is_managed_game_session_drained, is_managed_game_window_visible,
+    build_account_operation_service, build_account_setup_service,
+    build_switching_operation_service, client_log_directory, discard_pending_account_profile,
+    finalize_account_profile_promotion, has_game_window_opened_in_log, has_saved_session,
+    is_managed_game_running, is_managed_game_session_drained, is_managed_game_window_visible,
+    probe_account_pending, promote_pending_account_profile, recover_account_profiles,
+    release_track_from_observation, rollback_account_profile_promotion,
     runtime_config_from_environment, stop_managed_game,
 };
 use crate::updater::{
@@ -30,7 +33,8 @@ use crate::updater::{
 
 use super::model::AppModel;
 use super::startup::{
-    ProductionStartupBackend, SilentStartupOutcome, StartupReady, run_account_startup,
+    ProductionStartupBackend, SilentStartupOutcome, StartupReady, live_region_mismatch,
+    run_account_startup,
 };
 use super::tray::TrayController;
 
@@ -147,6 +151,9 @@ pub enum AccountSetup {
         cancellation: CancellationToken,
     },
     SigningIn {
+        cancellation: CancellationToken,
+    },
+    Switching {
         cancellation: CancellationToken,
     },
     Confirmed,
@@ -369,13 +376,56 @@ impl LauncherState {
             .ok();
     }
 
-    pub fn cancel_sign_in(&mut self) {
-        if let AccountSetup::SigningIn { cancellation }
-        | AccountSetup::Resuming { cancellation, .. } = &self.account_setup
-        {
-            cancellation.cancel();
+    pub fn start_switch_account(&mut self) {
+        self.active_popover = ActivePopover::None;
+        self.active_modal = ActiveModal::None;
+        let Some(config) = self.runtime_config().cloned() else {
+            return;
+        };
+        if !matches!(self.account_setup, AccountSetup::Confirmed) || self.running_game.is_some() {
+            return;
         }
-        self.account_setup = AccountSetup::SignedOut { error: None };
+        if let BootstrapState::Ready(runtime) = &self.bootstrap
+            && runtime.snapshot.phase.is_active()
+        {
+            return;
+        }
+        self.cancel_sign_in();
+        let cancellation = CancellationToken::new();
+        let token = cancellation.clone();
+        self.account_setup = AccountSetup::Switching { cancellation };
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        std::thread::Builder::new()
+            .name("spatula-account-switch".to_owned())
+            .spawn(move || run_account_switch(handle, config, token))
+            .ok();
+    }
+
+    pub fn start_account_choice(&mut self) {
+        if matches!(self.account_setup, AccountSetup::Confirmed) {
+            self.start_switch_account();
+        } else {
+            self.start_sign_in();
+        }
+    }
+
+    pub fn cancel_sign_in(&mut self) {
+        match &self.account_setup {
+            AccountSetup::SigningIn { cancellation }
+            | AccountSetup::Resuming { cancellation, .. } => {
+                cancellation.cancel();
+                self.account_setup = AccountSetup::SignedOut { error: None };
+            }
+            AccountSetup::Switching { cancellation } => {
+                cancellation.cancel();
+                self.account_setup = AccountSetup::Confirmed;
+            }
+            AccountSetup::SignedOut { .. } | AccountSetup::Confirmed => {
+                self.account_setup = AccountSetup::SignedOut { error: None };
+            }
+        }
     }
 
     fn on_account_setup_finished(
@@ -390,38 +440,7 @@ impl LauncherState {
                 operation: service,
                 inspect_operation_id,
             }) => {
-                let track = config.preferences.release_track();
-                let already_running = is_managed_game_running(&config, track);
-                self.runtime_generation = self.runtime_generation.wrapping_add(1);
-                let generation = self.runtime_generation;
-                let mut snapshot = self.subscribe_operation(&service, generation);
-                let inspect_already_completed =
-                    snapshot.phase == OperationPhase::Completed && snapshot.health.is_some();
-                if !inspect_already_completed {
-                    if let Some(op_id) = inspect_operation_id {
-                        if snapshot.operation_id != Some(op_id) {
-                            snapshot.operation_id = Some(op_id);
-                            snapshot.request = Some(OperationRequest::Inspect);
-                            snapshot.phase = OperationPhase::ResolvingTarget;
-                        }
-                    } else if let Ok(op_id) = service.request(OperationRequest::Inspect) {
-                        snapshot.operation_id = Some(op_id);
-                        snapshot.request = Some(OperationRequest::Inspect);
-                        snapshot.phase = OperationPhase::ResolvingTarget;
-                    }
-                }
-                self.bootstrap = BootstrapState::Ready(Box::new(AppRuntime {
-                    config: config.clone(),
-                    operation: service,
-                    snapshot,
-                    generation,
-                }));
-                self.account_setup = AccountSetup::Confirmed;
-                self.active_modal = ActiveModal::None;
-                if already_running {
-                    self.enter_running_game(config, track, false, tx);
-                }
-                tx.instant();
+                self.install_ready_runtime(config, service, inspect_operation_id, tx);
             }
             SilentStartupOutcome::RegionMismatch(notice) => {
                 self.account_setup = AccountSetup::SignedOut { error: None };
@@ -435,6 +454,79 @@ impl LauncherState {
                 self.account_setup = AccountSetup::SignedOut {
                     error: interactive.then_some(message),
                 };
+            }
+        }
+    }
+
+    fn install_ready_runtime(
+        &mut self,
+        config: RuntimeConfig,
+        service: OperationService,
+        inspect_operation_id: Option<crate::operation::OperationId>,
+        tx: &mut Tx,
+    ) {
+        let track = config.preferences.release_track();
+        let already_running = is_managed_game_running(&config, track);
+        self.runtime_generation = self.runtime_generation.wrapping_add(1);
+        let generation = self.runtime_generation;
+        let mut snapshot = self.subscribe_operation(&service, generation);
+        let inspect_already_completed =
+            snapshot.phase == OperationPhase::Completed && snapshot.health.is_some();
+        if !inspect_already_completed {
+            if let Some(op_id) = inspect_operation_id {
+                if snapshot.operation_id != Some(op_id) {
+                    snapshot.operation_id = Some(op_id);
+                    snapshot.request = Some(OperationRequest::Inspect);
+                    snapshot.phase = OperationPhase::ResolvingTarget;
+                }
+            } else if let Ok(op_id) = service.request(OperationRequest::Inspect) {
+                snapshot.operation_id = Some(op_id);
+                snapshot.request = Some(OperationRequest::Inspect);
+                snapshot.phase = OperationPhase::ResolvingTarget;
+            }
+        }
+        self.bootstrap = BootstrapState::Ready(Box::new(AppRuntime {
+            config: config.clone(),
+            operation: service,
+            snapshot,
+            generation,
+        }));
+        self.account_setup = AccountSetup::Confirmed;
+        self.active_popover = ActivePopover::None;
+        self.active_modal = ActiveModal::None;
+        if already_running {
+            self.enter_running_game(config, track, false, tx);
+        }
+        tx.instant();
+    }
+
+    fn on_account_switch_finished(&mut self, outcome: AccountSwitchOutcome, tx: &mut Tx) {
+        let was_switching = matches!(self.account_setup, AccountSetup::Switching { .. });
+        match outcome {
+            AccountSwitchOutcome::Switched(ready) => {
+                self.install_ready_runtime(
+                    ready.config,
+                    ready.operation,
+                    ready.inspect_operation_id,
+                    tx,
+                );
+            }
+            AccountSwitchOutcome::RegionMismatch(notice) => {
+                if was_switching {
+                    self.account_setup = AccountSetup::Confirmed;
+                }
+                self.active_modal = ActiveModal::RegionMismatch(notice);
+            }
+            AccountSwitchOutcome::Cancelled => {
+                if was_switching {
+                    self.account_setup = AccountSetup::Confirmed;
+                }
+            }
+            AccountSwitchOutcome::Failed(message) => {
+                if was_switching {
+                    self.account_setup = AccountSetup::Confirmed;
+                }
+                log::warn!("account switch failed: {message}");
             }
         }
     }
@@ -472,12 +564,12 @@ impl LauncherState {
             let was_active = runtime.snapshot.phase.is_active();
             let now_ready = snapshot.phase == OperationPhase::Ready
                 && snapshot.request == Some(OperationRequest::Run);
-            let cleared = matches!(
+            let logged_out = matches!(
                 snapshot.phase,
                 OperationPhase::Completed | OperationPhase::Ready
-            ) && snapshot.request == Some(OperationRequest::ClearSignInData);
+            ) && snapshot.request == Some(OperationRequest::Logout);
             runtime.snapshot = snapshot;
-            if cleared {
+            if logged_out {
                 self.account_setup = AccountSetup::SignedOut { error: None };
                 self.active_popover = ActivePopover::None;
                 self.active_modal = ActiveModal::None;
@@ -706,11 +798,14 @@ impl LauncherState {
             .ok();
     }
 
-    pub fn request_clear_sign_in_data(&mut self) {
+    pub fn request_logout(&mut self) {
         self.active_popover = ActivePopover::None;
         self.active_modal = ActiveModal::None;
+        if !matches!(self.account_setup, AccountSetup::Confirmed) {
+            return;
+        }
         if let BootstrapState::Ready(runtime) = &self.bootstrap {
-            let _ = runtime.operation.request(OperationRequest::ClearSignInData);
+            let _ = runtime.operation.request(OperationRequest::Logout);
         }
     }
 
@@ -974,7 +1069,7 @@ impl LauncherState {
                     .as_ref()
                     .or(self.preloaded_account.as_ref())
                     .map(AccountIdentity::display_name),
-                AccountSetup::Confirmed => rt
+                AccountSetup::Confirmed | AccountSetup::Switching { .. } => rt
                     .snapshot
                     .account
                     .as_ref()
@@ -1367,6 +1462,7 @@ fn relocate_preferences(
     }
     let config = RuntimeConfig::from_preferences(preferences.clone())
         .map_err(BootstrapFailure::Preferences)?;
+    recover_account_profiles(&config.storage).map_err(BootstrapFailure::Runtime)?;
     let operation = match intent {
         InstallIntent::RegionSwitch(_) => {
             build_account_setup_service(&config).map_err(BootstrapFailure::Runtime)?
@@ -1420,6 +1516,161 @@ fn setup_account_with_mode(
 ) -> SilentStartupOutcome {
     let backend = ProductionStartupBackend { interactive };
     run_account_startup(config, &backend, cancellation, interactive)
+}
+
+enum AccountSwitchOutcome {
+    Switched(StartupReady),
+    RegionMismatch(RegionNotice),
+    Cancelled,
+    Failed(String),
+}
+
+fn run_account_switch(
+    handle: AppHandle<LauncherState>,
+    config: RuntimeConfig,
+    token: CancellationToken,
+) {
+    let outcome = switch_account(&config, &token);
+    handle.update(move |state, tx| {
+        if !token.is_cancelled() {
+            state.on_account_switch_finished(outcome, tx);
+        }
+    });
+}
+
+fn switch_account(
+    config: &RuntimeConfig,
+    cancellation: &CancellationToken,
+) -> AccountSwitchOutcome {
+    if cancellation.is_cancelled() {
+        return AccountSwitchOutcome::Cancelled;
+    }
+    if let Err(failure) = recover_account_profiles(&config.storage) {
+        return AccountSwitchOutcome::Failed(failure.to_string());
+    }
+    let observed = probe_account_pending(config, cancellation);
+    let (identity, observation) = match observed {
+        Ok(value) => value,
+        Err(failure) => {
+            if cancellation.is_cancelled() || failure.classification() == FailureCode::Cancelled {
+                discard_pending_after_switch(config);
+                return AccountSwitchOutcome::Cancelled;
+            }
+            discard_pending_after_switch(config);
+            return AccountSwitchOutcome::Failed(failure.to_string());
+        }
+    };
+    if cancellation.is_cancelled() {
+        discard_pending_after_switch(config);
+        return AccountSwitchOutcome::Cancelled;
+    }
+    let Ok(track) = release_track_from_observation(&observation) else {
+        discard_pending_after_switch(config);
+        return AccountSwitchOutcome::Failed(
+            "Could not determine whether this Riot account uses PBE or Live.".to_owned(),
+        );
+    };
+    match live_region_mismatch_for_switch(track, config) {
+        Ok(Some(notice)) => {
+            discard_pending_after_switch(config);
+            return AccountSwitchOutcome::RegionMismatch(notice);
+        }
+        Ok(None) => {}
+        Err(message) => {
+            discard_pending_after_switch(config);
+            return AccountSwitchOutcome::Failed(message);
+        }
+    }
+    let preferences = match config.preferences.clone().with_selection(
+        track.channel(),
+        track.live_region().or(config.preferences.live_region()),
+    ) {
+        Ok(preferences) => preferences,
+        Err(failure) => {
+            discard_pending_after_switch(config);
+            return AccountSwitchOutcome::Failed(failure.to_string());
+        }
+    };
+    let new_config =
+        match RuntimeConfig::new(config.source, preferences, config.capabilities.clone()) {
+            Ok(config) => config,
+            Err(failure) => {
+                discard_pending_after_switch(config);
+                return AccountSwitchOutcome::Failed(failure.to_string());
+            }
+        };
+    let service = match build_switching_operation_service(&new_config, track, identity.clone()) {
+        Ok(service) => service,
+        Err(failure) => {
+            discard_pending_after_switch(config);
+            return AccountSwitchOutcome::Failed(failure.to_string());
+        }
+    };
+    if cancellation.is_cancelled() {
+        discard_pending_after_switch(config);
+        return AccountSwitchOutcome::Cancelled;
+    }
+    if let Err(failure) = promote_pending_account_profile(&config.storage) {
+        let _ = recover_account_profiles(&config.storage);
+        return AccountSwitchOutcome::Failed(failure.to_string());
+    }
+    if new_config.source == ConfigurationSource::PersistedPreferences {
+        let saved = FilePreferencesStore::production()
+            .and_then(|store| store.save(&new_config.preferences));
+        if let Err(failure) = saved {
+            let _ = rollback_account_profile_promotion(&config.storage);
+            if let Ok(store) = FilePreferencesStore::production() {
+                let _ = store.save(&config.preferences);
+            }
+            return AccountSwitchOutcome::Failed(failure.to_string());
+        }
+    }
+    let account_store = AccountIdentityStore::new(new_config.storage.account_identity());
+    if let Err(failure) = account_store.save(&identity) {
+        log::warn!(
+            "validated account presentation could not be saved: {}",
+            failure.code()
+        );
+    }
+    if let Err(failure) = finalize_account_profile_promotion(&config.storage) {
+        log::warn!(
+            "replaced browser profile cleanup deferred: {}",
+            failure.code()
+        );
+    }
+    AccountSwitchOutcome::Switched(StartupReady {
+        config: new_config,
+        operation: service,
+        inspect_operation_id: None,
+    })
+}
+
+fn live_region_mismatch_for_switch(
+    track: ReleaseTrack,
+    config: &RuntimeConfig,
+) -> Result<Option<RegionNotice>, String> {
+    let Some(notice) = live_region_mismatch(track, config.preferences.live_region()) else {
+        return Ok(None);
+    };
+    let root = config.launcher_paths_for(TftChannel::Live).managed_root;
+    match crate::updater::inspect_local_install_for(&root, ReleaseTrack::live(notice.installed)) {
+        Ok(local) if local.status == LocalInstallStatus::Absent => Ok(None),
+        Ok(_) if config.source == ConfigurationSource::Environment => Err(
+            "This Live region needs another install location. Check the environment configuration."
+                .to_owned(),
+        ),
+        Ok(_) => Ok(Some(notice)),
+        Err(failure) => Err(failure.to_string()),
+    }
+}
+
+fn discard_pending_after_switch(config: &RuntimeConfig) {
+    if let Err(failure) = discard_pending_account_profile(&config.storage) {
+        log::warn!(
+            "could not discard pending sign-in profile: {}",
+            failure.code()
+        );
+    }
 }
 
 fn pixels_from_decoded(art: DecodedArtwork) -> Pixels {
@@ -1493,7 +1744,7 @@ pub fn activity_label(phase: OperationPhase, stage: Option<ProgressStage>) -> &'
         (OperationPhase::PreparingRuntime, _) => "Preparing runtime",
         (OperationPhase::AcquiringAuthorization, _) => "Signing in",
         (OperationPhase::StartingClient | OperationPhase::SupervisingStartup, _) => "Starting TFT",
-        (OperationPhase::ClearingSignInData, _) => "Clearing sign-in data",
+        (OperationPhase::LoggingOut, _) => "Logging out",
         _ => phase_label(phase),
     }
 }
@@ -1507,7 +1758,7 @@ pub fn phase_label(phase: OperationPhase) -> &'static str {
         OperationPhase::PreparingRuntime => "Preparing runtime",
         OperationPhase::AcquiringAuthorization => "Signing in",
         OperationPhase::StartingClient | OperationPhase::SupervisingStartup => "Starting TFT",
-        OperationPhase::ClearingSignInData => "Clearing sign-in data",
+        OperationPhase::LoggingOut => "Logging out",
         OperationPhase::Ready | OperationPhase::Completed => "Ready",
         OperationPhase::Cancelled => "Cancelled",
         OperationPhase::Failed => "Failed",

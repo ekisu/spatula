@@ -214,3 +214,20 @@ fn inspect_verification_upgrades_from_checking_pill_to_determinate_progress_dock
     assert!(disk_run.find("progress-dock").is_some());
     assert!(disk_run.find("starting-dock").is_none());
 }
+
+#[test]
+fn account_actions_offer_switch_and_logout_without_clear_sign_in_data() {
+    for size in [(1100.0, 720.0), (700.0, 640.0)] {
+        let mut popover = runtime_for_scene("popovers", size);
+        popover.frame(0.0);
+        assert!(popover.find("menu-switch-account").is_some());
+        assert!(popover.find("menu-logout").is_some());
+        assert!(popover.find("menu-clear-signin").is_none());
+
+        let mut settings = runtime_for_scene("settings", size);
+        settings.frame(0.0);
+        assert!(settings.find("settings-switch-acct").is_some());
+        assert!(settings.find("settings-logout").is_some());
+        assert!(settings.find("settings-clear-signin").is_none());
+    }
+}

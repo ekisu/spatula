@@ -85,7 +85,7 @@ pub trait OperationAuthorizer: Send + Sync {
         on_visible: Option<Box<dyn FnOnce() + Send>>,
     ) -> Result<OperationAuthorization, AuthorizationFailure>;
 
-    fn clear_sign_in_data(&self) -> Result<(), LauncherError> {
+    fn logout(&self) -> Result<(), LauncherError> {
         Err(LauncherError::of(FailureCode::MissingPrerequisite))
     }
 }
@@ -472,12 +472,12 @@ fn orchestrate(
     dependencies: &Dependencies,
 ) -> Result<(), LauncherError> {
     cancellation.check()?;
-    if request == OperationRequest::ClearSignInData {
+    if request == OperationRequest::Logout {
         let progress = ProgressAggregator::new(request);
         send_phase_with_progress(
             id,
             request,
-            OperationPhase::ClearingSignInData,
+            OperationPhase::LoggingOut,
             None,
             &progress,
             events,
@@ -486,7 +486,7 @@ fn orchestrate(
             .authorizer
             .as_deref()
             .ok_or(LauncherError::of(FailureCode::MissingPrerequisite))?
-            .clear_sign_in_data()?;
+            .logout()?;
         cancellation.check()?;
         let _ = events.send(RunEvent::Terminal(Box::new(OperationSnapshot {
             operation_id: Some(id),
@@ -616,7 +616,7 @@ fn orchestrate(
                 &mut progress,
             )?;
         }
-        OperationRequest::ClearSignInData => {
+        OperationRequest::Logout => {
             unreachable!("handled before target resolution")
         }
     }
@@ -1230,7 +1230,7 @@ impl ProgressAggregator {
                     95,
                 ),
             ],
-            OperationRequest::ClearSignInData => &[],
+            OperationRequest::Logout => &[],
         };
         let total_weight = weights
             .iter()
@@ -1491,7 +1491,7 @@ fn publish(
     if snapshot.account.is_none() {
         snapshot.account = current.account.clone();
     }
-    if snapshot.request == Some(OperationRequest::ClearSignInData)
+    if snapshot.request == Some(OperationRequest::Logout)
         && snapshot.phase == OperationPhase::Completed
     {
         snapshot.account = None;

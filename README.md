@@ -41,7 +41,7 @@ With flakes enabled, run `nix run github:ekisu/spatula`. The Nix package include
 2. **Install.** Choose a folder on a Linux filesystem, confirm **Install** and wait for the download to finish.
 3. **Play.** Spatula sets up Wine on the first launch, then opens TFT. You don’t need to install Wine yourself.
 
-To change accounts, open your name in the top-right corner and select **Switch account**. Your game files stay installed.
+To change accounts, open your name in the top-right corner and select **Switch account**. This opens a fresh Riot sign-in; cancelling or failing keeps your current account active. **Log out** clears the saved sign-in on this computer and returns to the welcome screen. Your game files stay installed.
 
 ## FAQ
 
@@ -59,7 +59,7 @@ Changes to the game, authentication services, or Riot’s policies may temporari
 
 **How does authentication work?**
 
-You sign in through Riot’s authentication page in an embedded browser. Spatula does not store your password. Session data is kept locally so you don’t have to sign in every time, and you can remove it at any time using **Clear sign-in data**.
+You sign in through Riot’s authentication page in an embedded browser. Spatula does not store your password. Session data is kept locally so you don’t have to sign in every time. **Switch account** starts a fresh sign-in and replaces the saved local session only when the new account succeeds; **Log out** removes the saved session from this computer.
 
 ## License
 

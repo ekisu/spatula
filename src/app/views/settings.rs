@@ -171,13 +171,13 @@ pub(super) fn settings_modal(state: &LauncherState) -> El {
                                     "Switch",
                                     |s, _| {
                                         s.active_modal = ActiveModal::None;
-                                        s.start_sign_in();
+                                        s.start_switch_account();
                                     },
                                 ))
                                 .child(small_danger_button(
-                                    "settings-clear-signin",
-                                    "Clear sign-in data",
-                                    |s, _| s.request_clear_sign_in_data(),
+                                    "settings-logout",
+                                    "Log out",
+                                    |s, _| s.request_logout(),
                                 )),
                         ),
                 ),

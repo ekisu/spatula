@@ -16,7 +16,7 @@ pub enum OperationRequest {
     Ensure,
     Verify,
     Repair,
-    ClearSignInData,
+    Logout,
 }
 
 impl OperationRequest {
@@ -27,7 +27,7 @@ impl OperationRequest {
             Self::Ensure => "Ensure",
             Self::Verify => "Verify",
             Self::Repair => "Repair",
-            Self::ClearSignInData => "Clear sign-in data",
+            Self::Logout => "Log out",
         }
     }
 }
@@ -42,7 +42,7 @@ pub enum OperationPhase {
     AcquiringAuthorization,
     StartingClient,
     SupervisingStartup,
-    ClearingSignInData,
+    LoggingOut,
     Ready,
     Completed,
     Cancelled,
@@ -60,7 +60,7 @@ impl OperationPhase {
             Self::AcquiringAuthorization => "Waiting for browser authorization",
             Self::StartingClient => "Starting TFTClient",
             Self::SupervisingStartup => "Waiting for client process",
-            Self::ClearingSignInData => "Clearing sign-in data",
+            Self::LoggingOut => "Logging out",
             Self::Ready => "Client running",
             Self::Completed => "Operation complete",
             Self::Cancelled => "Operation cancelled",
@@ -78,7 +78,7 @@ impl OperationPhase {
                 | Self::AcquiringAuthorization
                 | Self::StartingClient
                 | Self::SupervisingStartup
-                | Self::ClearingSignInData
+                | Self::LoggingOut
         )
     }
 }
@@ -175,7 +175,7 @@ impl OperationSnapshot {
             | OperationPhase::AcquiringAuthorization
             | OperationPhase::StartingClient
             | OperationPhase::SupervisingStartup
-            | OperationPhase::ClearingSignInData => None,
+            | OperationPhase::LoggingOut => None,
         }
     }
 }

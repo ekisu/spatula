@@ -7,7 +7,7 @@ use spatula::services::{build_operation_service, runtime_config_from_environment
 use tempfile::TempDir;
 
 #[test]
-fn service_composes_without_a_wine_runtime_and_can_clear_an_absent_profile() {
+fn service_composes_without_a_wine_runtime_and_creates_private_directories() {
     let temporary = TempDir::new().unwrap();
     let data_root = temporary.path().join("launcher-data");
     let config = RuntimeConfig::new(
@@ -34,7 +34,36 @@ fn service_composes_without_a_wine_runtime_and_can_clear_an_absent_profile() {
     }
     let snapshots = service.subscribe();
     snapshots.recv().unwrap();
-    service.request(OperationRequest::ClearSignInData).unwrap();
+    assert!(data_root.join("client").is_dir());
+    assert!(config.storage.auth_profile().is_dir());
+    assert!(!config.storage.auth_profile_pending().exists());
+    assert!(!config.storage.auth_profile_previous().exists());
+    assert!(config.storage.wine_prefix().is_dir());
+}
+
+#[test]
+fn service_composition_can_log_out_and_clear_saved_account_profiles() {
+    let temporary = TempDir::new().unwrap();
+    let data_root = temporary.path().join("launcher-data");
+    let config = RuntimeConfig::new(
+        ConfigurationSource::Environment,
+        LauncherPreferences::new(&data_root, "en_US").unwrap(),
+        CapabilitySources::default(),
+    )
+    .unwrap();
+    let service = build_operation_service(&config).unwrap();
+    std::fs::write(config.storage.account_identity(), b"{}").unwrap();
+    for directory in [
+        config.storage.auth_profile(),
+        config.storage.auth_profile_pending(),
+        config.storage.auth_profile_previous(),
+    ] {
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("opaque"), b"data").unwrap();
+    }
+    let snapshots = service.subscribe();
+    snapshots.recv().unwrap();
+    service.request(OperationRequest::Logout).unwrap();
 
     loop {
         let snapshot = snapshots.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -47,39 +76,12 @@ fn service_composes_without_a_wine_runtime_and_can_clear_an_absent_profile() {
             break;
         }
     }
-    assert!(data_root.join("client").is_dir());
+    assert!(!config.storage.account_identity().exists());
     assert!(!config.storage.auth_profile().exists());
+    assert!(!config.storage.auth_profile_pending().exists());
+    assert!(!config.storage.auth_profile_previous().exists());
+    assert!(config.storage.client().is_dir());
     assert!(config.storage.wine_prefix().is_dir());
-}
-
-#[test]
-fn clear_sign_in_data_fails_when_account_identity_cannot_be_deleted() {
-    let temporary = TempDir::new().unwrap();
-    let data_root = temporary.path().join("launcher-data");
-    let config = RuntimeConfig::new(
-        ConfigurationSource::Environment,
-        LauncherPreferences::new(&data_root, "en_US").unwrap(),
-        CapabilitySources::default(),
-    )
-    .unwrap();
-    let service = build_operation_service(&config).unwrap();
-    std::fs::create_dir(config.storage.account_identity()).unwrap();
-    let snapshots = service.subscribe();
-    snapshots.recv().unwrap();
-
-    service.request(OperationRequest::ClearSignInData).unwrap();
-
-    loop {
-        let snapshot = snapshots.recv_timeout(Duration::from_secs(1)).unwrap();
-        if snapshot.phase == OperationPhase::Failed {
-            assert_eq!(
-                snapshot.failure.unwrap().classification(),
-                FailureCode::Filesystem
-            );
-            break;
-        }
-    }
-    assert!(config.storage.auth_profile().is_dir());
 }
 
 #[test]
@@ -189,6 +191,14 @@ fn storage_layout_is_the_only_source_of_service_paths() {
     assert_eq!(
         config.storage.auth_profile(),
         data_root.join("auth-profile")
+    );
+    assert_eq!(
+        config.storage.auth_profile_pending(),
+        data_root.join("auth-profile.pending")
+    );
+    assert_eq!(
+        config.storage.auth_profile_previous(),
+        data_root.join("auth-profile.previous")
     );
     assert_eq!(config.storage.wine_prefix(), data_root.join("wine/prefix"));
     assert_eq!(config.preferences.locale(), "en_US");

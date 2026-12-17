@@ -17,7 +17,11 @@ use crate::operation::{ClientReadiness, OperationAuthorizer, OperationService, T
 use crate::updater::inspect_local_install_for;
 
 pub use account::has_saved_session;
-pub(crate) use account::{probe_account, probe_account_silent, release_track_from_observation};
+pub(crate) use account::{
+    discard_pending_account_profile, finalize_account_profile_promotion, probe_account,
+    probe_account_pending, probe_account_silent, promote_pending_account_profile,
+    recover_account_profiles, release_track_from_observation, rollback_account_profile_promotion,
+};
 pub use http::{HttpTimeouts, UreqSource};
 pub use launch::NativeClientAdapter;
 pub use release::AuthenticatedReleaseResolver;
@@ -54,6 +58,7 @@ pub(crate) fn build_account_setup_service(
     config: &RuntimeConfig,
 ) -> Result<OperationService, LauncherError> {
     let storage = &config.storage;
+    recover_account_profiles(storage)?;
     storage
         .prepare_sensitive_directories()
         .map_err(map_preferences_error)?;
@@ -69,7 +74,7 @@ pub fn build_operation_service_for_track(
     config: &RuntimeConfig,
     track: ReleaseTrack,
 ) -> Result<OperationService, LauncherError> {
-    build_operation_service_inner(config, track, None)
+    build_operation_service_inner(config, track, None, true)
 }
 
 pub(crate) fn build_account_operation_service(
@@ -77,7 +82,15 @@ pub(crate) fn build_account_operation_service(
     track: ReleaseTrack,
     identity: AccountIdentity,
 ) -> Result<OperationService, LauncherError> {
-    build_operation_service_inner(config, track, Some(identity))
+    build_operation_service_inner(config, track, Some(identity), true)
+}
+
+pub(crate) fn build_switching_operation_service(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+    identity: AccountIdentity,
+) -> Result<OperationService, LauncherError> {
+    build_operation_service_inner(config, track, Some(identity), false)
 }
 
 pub fn build_operation_service_with_components(
@@ -88,6 +101,26 @@ pub fn build_operation_service_with_components(
     authorizer: Arc<dyn OperationAuthorizer>,
     client: Arc<dyn ClientReadiness>,
 ) -> Result<OperationService, LauncherError> {
+    build_operation_service_with_components_inner(
+        config,
+        track,
+        confirmed_account,
+        resolver,
+        authorizer,
+        client,
+        true,
+    )
+}
+
+fn build_operation_service_with_components_inner(
+    config: &RuntimeConfig,
+    track: ReleaseTrack,
+    confirmed_account: Option<AccountIdentity>,
+    resolver: Arc<dyn TargetResolver>,
+    authorizer: Arc<dyn OperationAuthorizer>,
+    client: Arc<dyn ClientReadiness>,
+    persist_account: bool,
+) -> Result<OperationService, LauncherError> {
     let storage = &config.storage;
     storage
         .prepare_sensitive_directories()
@@ -95,7 +128,8 @@ pub fn build_operation_service_with_components(
     let paths = config.launcher_paths_for(track.channel());
     let local_installation = inspect_local_install_for(&paths.managed_root, track)?;
     let account_store = AccountIdentityStore::new(storage.account_identity());
-    if let Some(identity) = &confirmed_account
+    if persist_account
+        && let Some(identity) = &confirmed_account
         && let Err(failure) = account_store.save(identity)
     {
         log::warn!(
@@ -119,6 +153,7 @@ fn build_operation_service_inner(
     config: &RuntimeConfig,
     track: ReleaseTrack,
     confirmed_account: Option<AccountIdentity>,
+    persist_account: bool,
 ) -> Result<OperationService, LauncherError> {
     let storage = &config.storage;
     let paths = config.launcher_paths_for(track.channel());
@@ -135,13 +170,14 @@ fn build_operation_service_inner(
         storage,
         confirmed_account.as_ref().map(|identity| (identity, track)),
     )?;
-    build_operation_service_with_components(
+    build_operation_service_with_components_inner(
         config,
         track,
         confirmed_account,
         resolver,
         authorizer,
         client,
+        persist_account,
     )
 }
 

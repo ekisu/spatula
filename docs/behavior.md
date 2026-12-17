@@ -11,7 +11,8 @@ and privacy behavior. The trusted updater mechanics remain authoritative in
 Persisted configuration, install folder selection, local and authenticated install
 inspection, transactional reconciliation, embedded authorization, display-only
 account identity, managed Linux Wine preparation, direct launch, readiness
-supervision, Settings root replacement, and clear-sign-in-data are implemented.
+supervision, Settings root replacement, transactional account switching, and
+log out are implemented.
 Desktop sign-in selects PBE or region-bound Live from the Riot account. There
 is no manual channel selector.
 This does not promote live evidence: Windows execution, clean-machine support,
@@ -28,6 +29,8 @@ remain incomplete.
 | Bundle work set | `<root>/cache/` and `<root>/cache/live/` | Channel-isolated transient reconcile ranges and partials |
 | Account presentation | `<root>/account.json` | Account id, game name, and tagline only; display/reuse across startup |
 | Login profile | `<root>/auth-profile/` | Opaque browser-owned cookie/storage profile |
+| Pending login profile | `<root>/auth-profile.pending/` | Opaque profile staged by account switching; discarded on cancel or failure |
+| Previous login profile | `<root>/auth-profile.previous/` | Opaque parked profile kept only during promotion for rollback and cleanup |
 | Client state | `<root>/client/` | Opaque private client state |
 | Wine state | `<root>/wine/` | Managed runtime, strict runtime state, and opaque generated prefix |
 | Authorization material | Memory only | One-use code, PKCE verifier, authorization key, and launch settings |
@@ -35,9 +38,19 @@ remain incomplete.
 
 `account.json`, `auth-profile/`, client state, and the Wine prefix are restricted
 to the current OS user where supported and excluded from diagnostics, support
-output, logs, backup, and migration. Clear sign-in data deletes both
-`account.json` and the complete browser profile after browser use has ended.
-Changing storage never copies or deletes either item at the old root.
+output, logs, backup, and migration. Switching accounts opens a fresh pending
+profile so the login page is shown even when the active profile has a saved
+session. Only after the new account is validated, including any region decision,
+does the launcher promote the pending profile, replace `account.json` and saved
+channel preferences, and delete the replaced profile. Cancellation, timeout, or
+failure discards only the pending profile and leaves the active profile,
+`account.json`, preferences, and running launcher runtime unchanged. Log out
+deletes `account.json` and all active, pending, and parked browser profiles as
+whole directories after browser use has ended, returning to the signed-out
+screen while leaving game installs, preferences, client state, and the Wine
+prefix intact. Startup recovers interrupted promotions without inspecting
+profile contents. Changing storage never copies or deletes the profile or
+account record at the old root.
 
 The account presentation record is the only approved launcher-readable identity
 persistence. It contains no access/refresh token, password, cookie, auth code, or

@@ -112,7 +112,7 @@ pub(super) fn region_mismatch_modal(notice: RegionNotice) -> El {
                 "Switch account",
                 |s, _| {
                     s.active_modal = ActiveModal::None;
-                    s.start_sign_in();
+                    s.start_account_choice();
                 },
             ))
             .child(

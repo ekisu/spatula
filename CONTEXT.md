@@ -128,18 +128,23 @@ this glossary.
 - **Account presentation record** - `<data-root>/account.json`, containing only
   the Riot account id (`sub`), game name, and tagline read through the dedicated
   auth flow. It is persisted solely for account display/reuse across launcher
-  startup, restricted to the current OS user, deleted with Clear sign-in data,
-  and excluded from diagnostics, support output, logs, backup, and migration.
+  startup, restricted to the current OS user, replaced only after a successful
+  account switch, deleted by Log out, and excluded from diagnostics, support
+  output, logs, backup, and migration.
   Its claims are checked for expected issuer, audience, nonce, and required
   fields, but the current implementation does not cryptographically verify the
   ID-token signature. It is presentation metadata, not a credential or proof of
   account ownership.
 - **Opaque browser profile** - the persistent, dedicated profile the embedded
   login browser uses so Riot cookies can offer login reuse. It is
-  credential-bearing: launcher code deletes the whole profile
-  (`clear-sign-in-data`) and reads only the presence of the Riot session cookie
-  (`ssid`) to decide whether the login window must appear. Cookie contents are
-  never inspected, exported, copied, or migrated.
+  credential-bearing: launcher code deletes the whole profile and reads only the
+  presence of the Riot session cookie (`ssid`) to decide whether the login window
+  must appear. Account switching stages a fresh `auth-profile.pending/` profile,
+  promotes it through `auth-profile.previous/` only after validation, and deletes
+  the replaced profile; cancellation or failure discards only the pending
+  profile. Log out deletes all of those profiles and the account record as whole
+  directories. Cookie contents are never inspected, exported, copied, or
+  migrated.
 - **Auto-login window suppression** - the login window starts hidden. A profile
   holding a usable `ssid` session redirects the authorize navigation straight to
   the callback and completes with no window; an absent session reveals the

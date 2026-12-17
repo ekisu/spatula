@@ -41,13 +41,13 @@ pub(super) fn account_popover(state: &LauncherState) -> El {
             "menu-switch-account",
             "Switch account",
             colors::ink(),
-            |s, _| s.start_sign_in(),
+            |s, _| s.start_switch_account(),
         ))
         .child(popover_item(
-            "menu-clear-signin",
-            "Clear sign-in data",
+            "menu-logout",
+            "Log out",
             colors::danger(),
-            |s, _| s.request_clear_sign_in_data(),
+            |s, _| s.request_logout(),
         ))
 }
 

@@ -466,6 +466,14 @@ impl StorageLayout {
         self.data_root.join("auth-profile")
     }
 
+    pub fn auth_profile_pending(&self) -> PathBuf {
+        self.data_root.join("auth-profile.pending")
+    }
+
+    pub fn auth_profile_previous(&self) -> PathBuf {
+        self.data_root.join("auth-profile.previous")
+    }
+
     pub fn account_identity(&self) -> PathBuf {
         self.data_root.join("account.json")
     }
@@ -505,7 +513,7 @@ impl StorageLayout {
         }
     }
 
-    fn derived_directories(&self) -> [PathBuf; 15] {
+    fn derived_directories(&self) -> [PathBuf; 17] {
         [
             self.installs(),
             self.pbe_install(),
@@ -517,6 +525,8 @@ impl StorageLayout {
             self.client_integration(),
             self.client_sessions(),
             self.auth_profile(),
+            self.auth_profile_pending(),
+            self.auth_profile_previous(),
             self.wine(),
             self.wine_runtime(),
             self.wine_prefix(),

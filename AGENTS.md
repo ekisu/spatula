@@ -94,15 +94,23 @@ UI, matchmaking, or gameplay inside TFTClient.
   window; a missing or stale session reveals the window). Launcher code never
   persists, exports, copies, serializes, backs up, migrates, or includes profile
   contents in diagnostics. Isolate the profile from configuration and updater
-  data, restrict it to the current OS user, and provide a clear sign-in-data action
-  that deletes the whole profile after its webview closes.
+  data and restrict it to the current OS user. Switching accounts must use a
+  fresh pending profile, promote it only after the new account is fully
+  validated, and delete the replaced profile; a cancelled or failed switch
+  discards only the pending profile and leaves the active profile and account
+  record untouched. Whole-directory recovery for interrupted promotions must
+  remain opaque to profile contents. A Log out action must delete the whole
+  active, pending, and parked profiles plus the account record after browser use
+  has ended, returning the launcher to signed out without touching installs,
+  preferences, client state, or the Wine prefix.
 - The one approved exception outside the profile is `<data-root>/account.json`:
   a display-only record containing exactly the Riot account id (`sub`), game
   name, and tagline read by the dedicated auth flow. It may be loaded at startup
   solely to display/reuse the account presentation. Restrict it to the current
-  OS user; delete it with Clear sign-in data; and exclude it from diagnostics,
-  support output, logs, backup, and migration. Do not treat the current claim
-  decoding as cryptographic ID-token signature validation.
+  OS user; replace it only after a confirmed account switch succeeds, delete it
+  with Log out, and exclude it from diagnostics, support output, logs, backup,
+  and migration. Do not treat
+  the current claim decoding as cryptographic ID-token signature validation.
 - Outside that account presentation record and the dedicated browser-engine
   profile, do not persist access or refresh tokens, passwords, cookies, auth
   codes, PKCE verifiers, lockfile secrets, or authenticated traffic. If a
