@@ -31,7 +31,8 @@ Prefix initialization runs `wineboot -u` with
 
 `RuntimeManager::ensure_prefix` installs the runtime's bundled graphics DLLs
 byte-verified (comparing length and full content, recopying missing or
-mismatched copies):
+mismatched copies) and creates the prefix's `dxvk-cache` and `vkd3d-cache`
+directories so DXVK and vkd3d-proton can persist shader caches:
 
 | Prefix destination | Bundled payload |
 | --- | --- |

@@ -541,6 +541,7 @@ impl RuntimeManager {
                 install_graphics_payload(&runtime, &prefix)?;
                 bootstrap_step(progress, 2, 2)?;
             }
+            ensure_shader_cache_directories(&prefix)?;
             record.graphics = graphics_started.elapsed();
             log::info!("runtime prefix timings: {record}");
             return Ok(());
@@ -593,6 +594,7 @@ impl RuntimeManager {
                     record.wineboot = wineboot_started.elapsed();
                     let graphics_started = Instant::now();
                     install_graphics_payload(&runtime, &prefix)?;
+                    ensure_shader_cache_directories(&prefix)?;
                     record.graphics = graphics_started.elapsed();
                     bootstrap_step(progress, 2, 2)?;
                     log::info!("runtime prefix timings: {record}");
@@ -1239,6 +1241,20 @@ fn prefix_is_ready(prefix: &Path) -> bool {
             .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
         && expected_drive_link(&prefix.join("dosdevices/c:"), Path::new("../drive_c"))
         && expected_drive_link(&prefix.join("dosdevices/z:"), Path::new("/"))
+}
+
+/// Shader cache directories referenced by `DXVK_STATE_CACHE_PATH` and
+/// `VKD3D_SHADER_CACHE_PATH` on Linux launches. vkd3d-proton does not create a
+/// missing cache parent directory, so ensure both exist inside the prefix.
+#[cfg(target_os = "linux")]
+const SHADER_CACHE_DIRECTORIES: &[&str] = &["dxvk-cache", "vkd3d-cache"];
+
+#[cfg(target_os = "linux")]
+fn ensure_shader_cache_directories(prefix: &Path) -> Result<(), LauncherError> {
+    for name in SHADER_CACHE_DIRECTORIES {
+        ensure_prefix_directory(&prefix.join(name))?;
+    }
+    Ok(())
 }
 
 /// x64 graphics DLLs installed into `drive_c/windows/system32`, matching the
@@ -2142,5 +2158,77 @@ mod tests {
         assert_eq!(fs::read(&destination).unwrap(), b"payload-bytes");
 
         install_payload_file(&source, &destination).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_prefix_creates_shader_cache_directories_for_ready_prefix() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (_temporary, manager) = manager();
+        let runtime = manager.storage.wine_runtime();
+        let prefix = manager.storage.wine_prefix();
+
+        for name in SYSTEM32_DXVK_X64 {
+            let path = runtime.join("share/dxvk/x64").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name.as_bytes()).unwrap();
+        }
+        for name in SYSTEM32_VKD3D_X64 {
+            let path = runtime.join("share/vkd3d-proton/x64").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name.as_bytes()).unwrap();
+        }
+        for name in SYSWOW64_DXVK_X86 {
+            let path = runtime.join("share/dxvk/x32").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name.as_bytes()).unwrap();
+        }
+
+        fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+        fs::write(prefix.join("system.reg"), b"reg").unwrap();
+        symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
+        symlink("/", prefix.join("dosdevices/z:")).unwrap();
+        install_graphics_payload(&runtime, &prefix).unwrap();
+
+        assert!(!prefix.join("dxvk-cache").exists());
+        assert!(!prefix.join("vkd3d-cache").exists());
+
+        manager
+            .ensure_prefix(&CancellationToken::new(), &mut |_| {}, None)
+            .unwrap();
+
+        for name in SHADER_CACHE_DIRECTORIES {
+            let cache_dir = prefix.join(name);
+            let metadata = fs::symlink_metadata(&cache_dir).unwrap();
+            assert!(metadata.is_dir());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ensure_shader_cache_directories_rejects_symlinks_and_files() {
+        use std::os::unix::fs::symlink;
+
+        let temporary = TempDir::new().unwrap();
+        let file_prefix = temporary.path().join("file-prefix");
+        fs::create_dir_all(&file_prefix).unwrap();
+        fs::write(file_prefix.join("dxvk-cache"), b"not-a-dir").unwrap();
+        assert_eq!(
+            ensure_shader_cache_directories(&file_prefix),
+            Err(LauncherError::of(FailureCode::UnsafePath))
+        );
+
+        let symlink_prefix = temporary.path().join("symlink-prefix");
+        let outside = temporary.path().join("outside");
+        fs::create_dir_all(&symlink_prefix).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, symlink_prefix.join("vkd3d-cache")).unwrap();
+        assert_eq!(
+            ensure_shader_cache_directories(&symlink_prefix),
+            Err(LauncherError::of(FailureCode::UnsafePath))
+        );
     }
 }
