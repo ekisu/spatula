@@ -1,7 +1,7 @@
 //! Schedule downloads and staging jobs, including bounded windows for large files.
 
 use super::download::obtain_range;
-use super::files::{copy_excluded, copy_regular, staging_io};
+use super::files::{copy_excluded, copy_regular, preallocate_sequential, staging_io};
 use super::materialize::{
     MaterializationSources, MaterializeContext, Materialized, materialize_chunk_to_sink,
     materialize_temporary, materialize_with_store, materialize_worker_count,
@@ -421,6 +421,11 @@ pub(super) fn stage_pipeline<'a>(
                 .create_new(true)
                 .open(&temporary)
                 .map_err(staging_io)?;
+            if let Err(error) = preallocate_sequential(&output, file.size()) {
+                drop(output);
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
             let mut batches: Vec<std::ops::Range<usize>> = Vec::new();
             let mut start = 0usize;
             while start < file.chunks.len() {

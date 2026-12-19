@@ -14,6 +14,247 @@ pub(super) fn staging_io(error: io::Error) -> LauncherError {
     LauncherError::of(FailureCode::Filesystem).caused_by(error)
 }
 
+/// Preallocate a sequential output file before writing its chunks so a
+/// mechanical disk can allocate contiguous extents instead of growing the file
+/// incrementally. Best effort on filesystems without `fallocate`; only real
+/// space exhaustion is surfaced.
+#[cfg(target_os = "linux")]
+pub(super) fn preallocate_sequential(file: &File, size: u64) -> Result<(), LauncherError> {
+    use std::os::fd::AsRawFd;
+
+    const MIN_PREALLOCATE_BYTES: u64 = 1024 * 1024;
+    if size < MIN_PREALLOCATE_BYTES {
+        return Ok(());
+    }
+    let Ok(size) = libc::off_t::try_from(size) else {
+        return Ok(());
+    };
+    // SAFETY: `file` owns an open writable descriptor; fallocate only reserves
+    // blocks for that descriptor and does not change the file offset.
+    if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, size) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOSPC) | Some(libc::EDQUOT) => {
+            Err(LauncherError::of(FailureCode::InsufficientSpace).caused_by(error))
+        }
+        _ => {
+            log::debug!("fallocate preallocation unavailable: os_error={error}");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn preallocate_sequential(_file: &File, _size: u64) -> Result<(), LauncherError> {
+    Ok(())
+}
+
+/// Resolve the mount source for `canonical_path` from `/proc/self/mountinfo`.
+/// Chooses the longest mountpoint prefix (component-aware) and unescapes the
+/// kernel's octal path escapes.
+#[cfg(target_os = "linux")]
+pub(super) fn parse_mountinfo_source(mountinfo: &str, canonical_path: &Path) -> Option<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for line in mountinfo.lines() {
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() < 10 {
+            continue;
+        }
+        let Some(offset) = fields.iter().skip(6).position(|field| *field == "-") else {
+            continue;
+        };
+        let separator = offset + 6;
+        if fields.len() <= separator + 2 {
+            continue;
+        }
+        let mount_point = unescape_mountinfo_field(fields[4]);
+        if !canonical_path.starts_with(&mount_point) {
+            continue;
+        }
+        let source = unescape_mountinfo_field(fields[separator + 2]);
+        let length = mount_point.as_os_str().len();
+        if best
+            .as_ref()
+            .is_none_or(|(best_len, _)| length >= *best_len)
+        {
+            best = Some((length, source));
+        }
+    }
+    best.map(|(_, source)| source)
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_field(value: &str) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 3 < bytes.len() {
+            let digits = &bytes[index + 1..index + 4];
+            if digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                out.push(
+                    ((digits[0] - b'0') << 6) | ((digits[1] - b'0') << 3) | (digits[2] - b'0'),
+                );
+                index += 4;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    OsString::from_vec(out).into()
+}
+
+/// Check the Linux sysfs rotational bit for a block device or stacked device
+/// such as DM/LUKS/LVM/mdraid. Partitions expose `queue/rotational` on their
+/// parent disk; mapped devices expose their base devices under `slaves/`.
+#[cfg(target_os = "linux")]
+pub(super) fn is_rotational_sysfs(block_dir: &Path) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    is_rotational_sysfs_inner(block_dir, &mut visited, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn is_rotational_sysfs_inner(
+    block_dir: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) -> bool {
+    const MAX_DEPTH: usize = 16;
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let canonical = fs::canonicalize(block_dir).unwrap_or_else(|_| block_dir.to_path_buf());
+    if !visited.insert(canonical.clone()) {
+        return false;
+    }
+    let slaves = canonical.join("slaves");
+    if let Ok(entries) = fs::read_dir(&slaves) {
+        let mut any_slave = false;
+        for entry in entries.flatten() {
+            any_slave = true;
+            if is_rotational_sysfs_inner(&entry.path(), visited, depth + 1) {
+                return true;
+            }
+        }
+        if any_slave {
+            return false;
+        }
+    }
+    if let Some(rotational) = rotational_flag(&canonical.join("queue/rotational")) {
+        return rotational;
+    }
+    canonical
+        .parent()
+        .and_then(|parent| rotational_flag(&parent.join("queue/rotational")))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn rotational_flag(path: &Path) -> Option<bool> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim() == "1")
+}
+
+#[cfg(target_os = "linux")]
+fn device_major_minor(device: u64) -> (u64, u64) {
+    let major = ((device & 0x0000_0000_000f_ff00) >> 8) | ((device & 0xffff_f000_0000_0000) >> 32);
+    let minor = (device & 0xff) | ((device & 0x0000_0fff_fff0_0000) >> 12);
+    (major, minor)
+}
+
+#[cfg(target_os = "linux")]
+fn btrfs_multi_device_rotational(block_dir: &Path) -> Option<bool> {
+    let canonical = fs::canonicalize(block_dir).ok()?;
+    let filesystems = fs::read_dir("/sys/fs/btrfs").ok()?;
+    for filesystem in filesystems.flatten() {
+        let devices_dir = filesystem.path().join("devices");
+        let Ok(devices) = fs::read_dir(&devices_dir) else {
+            continue;
+        };
+        let device_paths = devices
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        let belongs = device_paths
+            .iter()
+            .any(|device| fs::canonicalize(device).ok().as_deref() == Some(canonical.as_path()));
+        if belongs {
+            return Some(
+                device_paths
+                    .iter()
+                    .any(|device| is_rotational_sysfs(device)),
+            );
+        }
+    }
+    None
+}
+
+/// Whether the filesystem containing `path` is backed by rotational storage.
+/// Returns false on non-Linux platforms and whenever the device cannot be
+/// resolved, so solid-state storage keeps the reflink fast path.
+#[cfg(target_os = "linux")]
+pub(super) fn is_rotational_storage(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let canonical = match fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let metadata = match fs::metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(_) => return false,
+    };
+    let (mut major, mut minor) = device_major_minor(metadata.dev());
+    let mut resolved_from_mountinfo = false;
+    if major == 0 {
+        // Btrfs (and overlay-style filesystems) report an anonymous st_dev that
+        // has no /sys/dev/block entry; map the mountpoint back to its source.
+        let mountinfo = match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(mountinfo) => mountinfo,
+            Err(_) => return false,
+        };
+        let Some(source) = parse_mountinfo_source(&mountinfo, &canonical) else {
+            return false;
+        };
+        let source_metadata = match fs::metadata(&source) {
+            Ok(metadata) => metadata,
+            Err(_) => return false,
+        };
+        let device = if source_metadata.rdev() != 0 {
+            source_metadata.rdev()
+        } else {
+            source_metadata.dev()
+        };
+        let (source_major, source_minor) = device_major_minor(device);
+        if source_major == 0 {
+            return false;
+        }
+        major = source_major;
+        minor = source_minor;
+        resolved_from_mountinfo = true;
+    }
+    let block_dir = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    if !block_dir.exists() {
+        return false;
+    }
+    if resolved_from_mountinfo && let Some(rotational) = btrfs_multi_device_rotational(&block_dir) {
+        return rotational;
+    }
+    is_rotational_sysfs(&block_dir)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn is_rotational_storage(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn try_clone_staging_file(
     source: &Path,

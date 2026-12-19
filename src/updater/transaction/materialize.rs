@@ -1,6 +1,6 @@
 //! Reconstruct staged files from verified local chunks, clone hints and compressed ranges.
 
-use super::files::{staging_io, try_clone_staging_file};
+use super::files::{preallocate_sequential, staging_io, try_clone_staging_file};
 use super::local::open_local_file;
 use super::ranges::{RangeIndex, RangeStore};
 use super::{
@@ -229,6 +229,7 @@ pub(super) fn materialize_with_store(
                 .open(&temporary)
                 .map_err(staging_io)?;
             owns_temporary = true;
+            preallocate_sequential(&output, file.size())?;
             output
         };
         let mut output = BufWriter::with_capacity(MATERIALIZE_WRITE_BUFFER, raw_output);

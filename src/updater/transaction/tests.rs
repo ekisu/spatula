@@ -1,12 +1,17 @@
 use super::files::{MAX_SYNC_WORKERS, sync_paths_parallel, sync_tree};
+#[cfg(target_os = "linux")]
+use super::files::{is_rotational_sysfs, parse_mountinfo_source};
 use super::materialize::{
     ClonedDraft, MaterializationSources, MaterializeContext, Materialized, materialize,
-    write_materialized_chunks,
+    materialize_temporary, write_materialized_chunks,
 };
-use super::planning::{MIN_RETAINED_CLONE_BYTES, clone_only_ids, clone_source};
+use super::planning::{
+    MIN_RETAINED_CLONE_BYTES, clone_only_ids, clone_source, plan_with_old_manifest_for_storage,
+};
 use super::ranges::{RangeIndex, download_ranges};
 use super::verification::verify_tree;
-use super::{ChunkExemptions, CloneSource, DownloadRange, ZeroChunks};
+use super::{ChunkExemptions, ClonePlanning, CloneSource, DownloadRange, ZeroChunks};
+use crate::config::LauncherPaths;
 use crate::error::{FailureCode, LauncherError};
 use crate::operation::CancellationToken;
 use crate::updater::model::{Chunk, ManagedFile, TrustedTarget};
@@ -58,6 +63,23 @@ fn sync_paths_parallel_visits_every_path_and_propagates_errors() {
     })
     .unwrap_err();
     assert_eq!(err.classification(), FailureCode::Filesystem);
+}
+
+fn patterned_bytes(size: usize, seed: u8) -> Vec<u8> {
+    let block = (0..4096)
+        .map(|index| ((index * 31 + usize::from(seed)) % 251) as u8)
+        .collect::<Vec<_>>();
+    let mut bytes = block.repeat(size.div_ceil(block.len()));
+    bytes.truncate(size);
+    bytes
+}
+
+fn content_chunk(content: &[u8]) -> Chunk {
+    let digest = blake3::hash(content);
+    Chunk {
+        id: u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()),
+        size: content.len() as u64,
+    }
 }
 
 fn encoded_chunk(content: &[u8], bundle_id: u64, offset: u64) -> (RmanChunk, Vec<u8>) {
@@ -705,4 +727,375 @@ fn replacement_keeps_the_active_source_intact_when_the_target_shrinks() {
     .unwrap();
     assert_eq!(fs::read(staging.join(&file.path)).unwrap(), a);
     assert_eq!(fs::read(old).unwrap(), prior);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mountinfo_source_resolves_longest_prefix_subvolumes_and_escapes() {
+    let mountinfo = concat!(
+        "1:43 1 259:3 / / rw,noatime shared:1 - ext4 /dev/nvme0n1p3 rw\n",
+        "27:386 43 0:45 / /mnt/data1 rw,relatime shared:841 - btrfs /dev/sda1 rw,compress=zstd:3,subvol=/\n",
+        "28:386 43 0:46 /subvol /mnt/data1/sub rw shared:842 - btrfs /dev/sda2 rw\n",
+        "29:386 43 0:47 / /mnt/data10 rw shared:843 - btrfs /dev/sdb1 rw\n",
+        "30:386 43 0:48 / /mnt/my\\040disk rw shared:844 - ext4 /dev/my\\040disk rw\n",
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/")),
+        Some(PathBuf::from("/dev/nvme0n1p3"))
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/home/eki")),
+        Some(PathBuf::from("/dev/nvme0n1p3"))
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/mnt/data1")),
+        Some(PathBuf::from("/dev/sda1"))
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/mnt/data1/sub/file")),
+        Some(PathBuf::from("/dev/sda2"))
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/mnt/data10/client")),
+        Some(PathBuf::from("/dev/sdb1"))
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/mnt/data1-other")),
+        Some(PathBuf::from("/dev/nvme0n1p3"))
+    );
+    assert_eq!(
+        parse_mountinfo_source(mountinfo, Path::new("/mnt/my disk/sub")),
+        Some(PathBuf::from("/dev/my disk"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn write_rotational_flag(block: &Path, value: &str) {
+    fs::create_dir_all(block.join("queue")).unwrap();
+    fs::write(block.join("queue/rotational"), format!("{value}\n")).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sysfs_rotational_handles_disks_partitions_slaves_and_missing_files() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = TempDir::new().unwrap();
+    let blocks = temporary.path().join("block");
+
+    let ssd = blocks.join("nvme0n1");
+    write_rotational_flag(&ssd, "0");
+    let ssd_partition = ssd.join("nvme0n1p1");
+    fs::create_dir_all(&ssd_partition).unwrap();
+    assert!(!is_rotational_sysfs(&ssd));
+    assert!(!is_rotational_sysfs(&ssd_partition));
+
+    let hdd = blocks.join("sda");
+    write_rotational_flag(&hdd, "1");
+    let hdd_partition = hdd.join("sda1");
+    fs::create_dir_all(&hdd_partition).unwrap();
+    assert!(!hdd_partition.join("queue/rotational").exists());
+    assert!(is_rotational_sysfs(&hdd));
+    assert!(is_rotational_sysfs(&hdd_partition));
+
+    let mixed = blocks.join("dm-0");
+    fs::create_dir_all(mixed.join("slaves")).unwrap();
+    symlink("../../sda/sda1", mixed.join("slaves/sda1")).unwrap();
+    symlink("../../nvme0n1/nvme0n1p1", mixed.join("slaves/nvme0n1p1")).unwrap();
+    assert!(is_rotational_sysfs(&mixed));
+
+    let nested = blocks.join("dm-1");
+    fs::create_dir_all(nested.join("slaves")).unwrap();
+    symlink("../../dm-0", nested.join("slaves/dm-0")).unwrap();
+    assert!(is_rotational_sysfs(&nested));
+
+    let all_ssd = blocks.join("dm-2");
+    fs::create_dir_all(all_ssd.join("slaves")).unwrap();
+    symlink("../../nvme0n1/nvme0n1p1", all_ssd.join("slaves/nvme0n1p1")).unwrap();
+    assert!(!is_rotational_sysfs(&all_ssd));
+
+    let missing = blocks.join("unknown");
+    fs::create_dir_all(&missing).unwrap();
+    assert!(!is_rotational_sysfs(&missing));
+    assert!(!is_rotational_sysfs(&blocks.join("absent")));
+}
+
+#[test]
+fn rotational_planning_skips_clone_sources_but_keeps_local_chunk_reuse() {
+    let temporary = TempDir::new().unwrap();
+    let half = usize::try_from(MIN_RETAINED_CLONE_BYTES / 2).unwrap();
+    let content_a = patterned_bytes(half, 1);
+    let content_b = patterned_bytes(half, 2);
+    let content_d_old = patterned_bytes(256, 3);
+    let content_d_new = patterned_bytes(256, 4);
+    let chunk_a = content_chunk(&content_a);
+    let chunk_b = content_chunk(&content_b);
+    let chunk_d_old = content_chunk(&content_d_old);
+    let chunk_d_new = content_chunk(&content_d_new);
+
+    let (rman_new, compressed_new) = encoded_chunk(&content_d_new, 1, 0);
+    assert_eq!(rman_new.id, chunk_d_new.id);
+    let manifest = AuthenticatedManifest {
+        version: [2, 1],
+        id: 2,
+        sha256: "2".repeat(64),
+        bundles: vec![Bundle {
+            id: 1,
+            chunks: vec![rman_new],
+        }],
+        chunks: BTreeMap::from([(rman_new.id, rman_new)]),
+        flags: BTreeMap::new(),
+        files: Vec::new(),
+    };
+    let old_target = TrustedTarget {
+        channel: crate::channel::TftChannel::Pbe,
+        version_set: "pbe-global".to_owned(),
+        release_id: 1,
+        release_version: "old".to_string(),
+        manifest_sha256: "1".repeat(64),
+        rman_version: [2, 1],
+        locale: "en_US".to_string(),
+        components: Vec::new(),
+        files: vec![ManagedFile::new(
+            "TFT/Content/Paks/pakchunk1-WindowsClient.ucas",
+            vec![chunk_d_old, chunk_a, chunk_b],
+        )],
+    };
+    let mut target = old_target.clone();
+    target.release_id = 2;
+    target.release_version = "new".to_string();
+    target.manifest_sha256 = "2".repeat(64);
+    target.files = vec![ManagedFile::new(
+        "TFT/Content/Paks/pakchunk1-WindowsClient.ucas",
+        vec![chunk_d_new, chunk_a, chunk_b],
+    )];
+
+    let root = temporary.path().join("installs");
+    let pak_dir = root.join("TFT/Content/Paks");
+    fs::create_dir_all(&pak_dir).unwrap();
+    let old_bytes = [
+        content_d_old.as_slice(),
+        content_a.as_slice(),
+        content_b.as_slice(),
+    ]
+    .concat();
+    fs::write(pak_dir.join("pakchunk1-WindowsClient.ucas"), &old_bytes).unwrap();
+    let old_state = InstallState::for_target(&old_target, "a".repeat(32));
+    old_state.write_staged(&root).unwrap();
+    let paths = LauncherPaths::new(
+        root,
+        temporary.path().join("cache"),
+        temporary.path().join("verification.sqlite3"),
+    )
+    .unwrap();
+
+    let prepared = plan_with_old_manifest_for_storage(
+        &paths,
+        &target,
+        Some(&manifest),
+        Some(&old_state),
+        None,
+        ClonePlanning::DeferToStaging,
+        true,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert!(prepared.clone_sources.is_empty());
+    assert!(prepared.exempt.deferred.is_empty());
+    assert!(prepared.local_chunks.contains_key(&chunk_a.id));
+    assert!(prepared.local_chunks.contains_key(&chunk_b.id));
+    assert!(!prepared.local_chunks.contains_key(&chunk_d_new.id));
+    assert_eq!(prepared.ranges.len(), 1);
+
+    let cache = temporary.path().join("cache");
+    write_ranges(&cache, &prepared.ranges, &compressed_new);
+    let ranges = RangeIndex::new(&prepared.ranges, &cache, None);
+    let sources = MaterializationSources {
+        manifest: &manifest,
+        ranges: &ranges,
+        local_chunks: &prepared.local_chunks,
+        clone_sources: &prepared.clone_sources,
+        exempt: &prepared.exempt,
+    };
+    let staging = temporary.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let mut ctx = MaterializeContext::new().unwrap();
+    assert_eq!(
+        materialize(
+            &target.files[0],
+            &sources,
+            &mut ctx,
+            &staging,
+            &CancellationToken::new(),
+            &mut |_| {}
+        )
+        .unwrap(),
+        Materialized::Ready
+    );
+    let expected = [
+        content_d_new.as_slice(),
+        content_a.as_slice(),
+        content_b.as_slice(),
+    ]
+    .concat();
+    let destination = staging.join("TFT/Content/Paks/pakchunk1-WindowsClient.ucas");
+    assert_eq!(fs::read(&destination).unwrap(), expected);
+    assert!(!materialize_temporary(&destination).exists());
+}
+
+fn large_sequential_scenario() -> (
+    AuthenticatedManifest,
+    TrustedTarget,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    TempDir,
+) {
+    let chunk_size = 600 * 1024;
+    let content_a = patterned_bytes(chunk_size, 11);
+    let content_b = patterned_bytes(chunk_size, 12);
+    let (chunk_a, compressed_a) = encoded_chunk(&content_a, 1, 0);
+    let (chunk_b, compressed_b) = encoded_chunk(&content_b, 1, compressed_a.len() as u64);
+    let chunks = BTreeMap::from([(chunk_a.id, chunk_a), (chunk_b.id, chunk_b)]);
+    let manifest = AuthenticatedManifest {
+        version: [2, 1],
+        id: 1,
+        sha256: "1".repeat(64),
+        bundles: vec![Bundle {
+            id: 1,
+            chunks: chunks.values().copied().collect(),
+        }],
+        chunks,
+        flags: BTreeMap::new(),
+        files: Vec::new(),
+    };
+    let target = TrustedTarget {
+        channel: crate::channel::TftChannel::Pbe,
+        version_set: "pbe-global".to_owned(),
+        release_id: 1,
+        release_version: "test".to_string(),
+        manifest_sha256: "1".repeat(64),
+        rman_version: [2, 1],
+        locale: "en_US".to_string(),
+        components: Vec::new(),
+        files: vec![ManagedFile::new(
+            "large.bin",
+            vec![
+                Chunk {
+                    id: chunk_a.id,
+                    size: chunk_size as u64,
+                },
+                Chunk {
+                    id: chunk_b.id,
+                    size: chunk_size as u64,
+                },
+            ],
+        )],
+    };
+    let temporary = TempDir::new().unwrap();
+    let mut payload = compressed_a;
+    payload.extend_from_slice(&compressed_b);
+    (manifest, target, content_a, content_b, payload, temporary)
+}
+
+#[test]
+fn sequential_materialization_preallocates_and_preserves_content() {
+    let (manifest, target, content_a, content_b, payload, temporary) = large_sequential_scenario();
+    let cache = temporary.path().join("cache");
+    let (_, ranges) = range_paths(&manifest, &target, &cache, &payload);
+    let sources = MaterializationSources {
+        manifest: &manifest,
+        ranges: &ranges,
+        local_chunks: &BTreeMap::new(),
+        clone_sources: &BTreeMap::new(),
+        exempt: &ChunkExemptions::default(),
+    };
+    let staging = temporary.path().join("staging");
+    let mut ctx = MaterializeContext::new().unwrap();
+    assert_eq!(
+        materialize(
+            &target.files[0],
+            &sources,
+            &mut ctx,
+            &staging,
+            &CancellationToken::new(),
+            &mut |_| {}
+        )
+        .unwrap(),
+        Materialized::Ready
+    );
+    let destination = staging.join("large.bin");
+    assert_eq!(
+        fs::read(&destination).unwrap(),
+        [content_a.as_slice(), content_b.as_slice()].concat()
+    );
+    assert!(!materialize_temporary(&destination).exists());
+}
+
+#[test]
+fn preallocated_materialization_cleans_up_on_cancel_and_error() {
+    let (manifest, target, _, _, payload, temporary) = large_sequential_scenario();
+    let cache = temporary.path().join("cache");
+    let (_, ranges) = range_paths(&manifest, &target, &cache, &payload);
+    let sources = MaterializationSources {
+        manifest: &manifest,
+        ranges: &ranges,
+        local_chunks: &BTreeMap::new(),
+        clone_sources: &BTreeMap::new(),
+        exempt: &ChunkExemptions::default(),
+    };
+    let first_chunk = target.files[0].chunks[0].size;
+
+    let cancelled_staging = temporary.path().join("cancelled");
+    fs::create_dir(&cancelled_staging).unwrap();
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let mut ctx = MaterializeContext::new().unwrap();
+    let result = materialize(
+        &target.files[0],
+        &sources,
+        &mut ctx,
+        &cancelled_staging,
+        &token,
+        &mut |bytes| {
+            if bytes >= first_chunk {
+                cancel.cancel();
+            }
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(failure) if failure.classification() == FailureCode::Cancelled
+    ));
+    assert!(fs::read_dir(&cancelled_staging).unwrap().next().is_none());
+
+    let broken = ManagedFile::new(
+        "broken.bin",
+        vec![
+            Chunk {
+                id: target.files[0].chunks[0].id,
+                size: first_chunk,
+            },
+            Chunk {
+                id: u64::MAX,
+                size: first_chunk,
+            },
+        ],
+    );
+    let failed_staging = temporary.path().join("failed");
+    fs::create_dir(&failed_staging).unwrap();
+    let mut ctx = MaterializeContext::new().unwrap();
+    let result = materialize(
+        &broken,
+        &sources,
+        &mut ctx,
+        &failed_staging,
+        &CancellationToken::new(),
+        &mut |_| {},
+    );
+    assert!(matches!(
+        result,
+        Err(failure) if failure.classification() == FailureCode::UntrustedRelease
+    ));
+    assert!(fs::read_dir(&failed_staging).unwrap().next().is_none());
 }

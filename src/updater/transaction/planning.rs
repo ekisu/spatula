@@ -1,6 +1,6 @@
 //! Classify files and budget space before staging a generation.
 
-use super::files::{probe_reflink_support, tree_bytes};
+use super::files::{is_rotational_storage, probe_reflink_support, tree_bytes};
 use super::local::{load_installed_manifest, reusable_local_chunks};
 use super::ranges::{download_ranges, retained_range_bytes};
 use super::verification::{file_matches_expected_size, verify_files_parallel};
@@ -71,6 +71,33 @@ pub(super) fn plan_with_old_manifest(
     preloaded_state: Option<&InstallState>,
     old_manifest: Option<&AuthenticatedManifest>,
     clone_planning: ClonePlanning,
+    cancellation: &CancellationToken,
+) -> Result<PreparedPlan, LauncherError> {
+    let rotational_storage = paths
+        .managed_root
+        .parent()
+        .is_some_and(is_rotational_storage);
+    plan_with_old_manifest_for_storage(
+        paths,
+        target,
+        manifest,
+        preloaded_state,
+        old_manifest,
+        clone_planning,
+        rotational_storage,
+        cancellation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_with_old_manifest_for_storage(
+    paths: &LauncherPaths,
+    target: &TrustedTarget,
+    manifest: Option<&AuthenticatedManifest>,
+    preloaded_state: Option<&InstallState>,
+    old_manifest: Option<&AuthenticatedManifest>,
+    clone_planning: ClonePlanning,
+    rotational_storage: bool,
     cancellation: &CancellationToken,
 ) -> Result<PreparedPlan, LauncherError> {
     let loaded_state;
@@ -191,23 +218,27 @@ pub(super) fn plan_with_old_manifest(
         if cfg!(any(target_os = "linux", target_os = "macos"))
             && let Some(old) = &old
         {
-            for record in old.file_records() {
-                cancellation.check()?;
-                let key = record.path().to_ascii_lowercase();
-                if !reusable.contains(&key)
-                    && let Some(file) = target_files.get(&key)
-                    && let Some(source) = clone_source(&paths.managed_root, &record, file)
-                {
-                    let supported = *reflink_supported.get_or_insert_with(|| {
-                        paths
-                            .managed_root
-                            .parent()
-                            .is_some_and(|parent| probe_reflink_support(parent, &source.path))
-                    });
-                    if !supported {
-                        break;
+            if rotational_storage {
+                log::debug!("reconcile: skipping replacement clone sources on rotational storage");
+            } else {
+                for record in old.file_records() {
+                    cancellation.check()?;
+                    let key = record.path().to_ascii_lowercase();
+                    if !reusable.contains(&key)
+                        && let Some(file) = target_files.get(&key)
+                        && let Some(source) = clone_source(&paths.managed_root, &record, file)
+                    {
+                        let supported = *reflink_supported.get_or_insert_with(|| {
+                            paths
+                                .managed_root
+                                .parent()
+                                .is_some_and(|parent| probe_reflink_support(parent, &source.path))
+                        });
+                        if !supported {
+                            break;
+                        }
+                        clone_sources.insert(file.path.clone(), source);
                     }
-                    clone_sources.insert(file.path.clone(), source);
                 }
             }
         }

@@ -386,6 +386,22 @@ XFS `FICLONE` into a distinct create-new destination, preserves permissions,
 and removes a failed clone destination before falling back to `fs::copy`.
 Other platforms use `fs::copy`; managed files are never hardlinked.
 
+On Linux, replacement clone hints are skipped when the volume holding the
+managed root is backed by rotational storage. Detection reads
+`queue/rotational` from sysfs, resolving the real block device through
+`/proc/self/mountinfo` when the filesystem exposes an anonymous `st_dev` such
+as Btrfs, following partition parents and `slaves/` for DM/LUKS/LVM/mdraid,
+and checking all devices for Btrfs multi-device filesystems. Detection failures
+fall back to the solid-state behavior, and non-Linux platforms are unchanged.
+Repeatedly overwriting partial slices of a reflink-cloned replacement on a
+mechanical disk fragments it into thousands of extents; on rotational storage,
+unchanged chunks are therefore copied sequentially from the old file into a
+newly materialized file while `FICLONE` still applies to whole unchanged files
+and excluded paths. Linux also preallocates large sequentially materialized
+files with best-effort `fallocate` (ignoring unsupported filesystems and failing
+only on real space exhaustion) so the output can be allocated contiguously.
+Local chunk reuse and all verification and rollback gates are unchanged.
+
 On Linux and the macOS headless benchmark, a replacement can also start from a
 copy-on-write clone. A schema 2/3 record must predict that at least 16 MiB and at
 least half of the replacement file retain the same chunk ID, size, and offset.
