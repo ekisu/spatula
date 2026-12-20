@@ -127,6 +127,7 @@ fn popover_item(
     row()
         .key(key)
         .role("button")
+        .focusable(true)
         .label(label)
         .hit()
         .cursor(Cursor::Pointer)
@@ -135,6 +136,6 @@ fn popover_item(
         .px(14.0)
         .items_center()
         .hover_fill(colors::surface_subtle_hover())
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(label).font(font(13.0, 550.0)).color(color))
 }

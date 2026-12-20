@@ -129,6 +129,7 @@ pub(super) fn install_location_modal(modal: &InstallLocationModal) -> El {
         row()
             .key("confirm-install-location")
             .role("button")
+            .focusable(true)
             .label(confirm_label)
             .hit()
             .cursor(Cursor::Pointer)

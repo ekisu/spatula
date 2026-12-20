@@ -18,6 +18,32 @@ fn runtime_for_scene(scene_name: &str, size: (f32, f32)) -> Runtime<LauncherStat
     rt
 }
 
+fn find_a11y<'a>(
+    node: &'a rune::rune_json::Value,
+    key: &str,
+) -> Option<&'a rune::rune_json::Value> {
+    if node["key"] == key {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_a11y(child, key))
+}
+
+fn has_a11y_state(node: &rune::rune_json::Value, state: &str) -> bool {
+    node["states"]
+        .as_array()
+        .is_some_and(|states| states.iter().any(|s| s == state))
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .and_then(|element| element.key)
+}
+
 #[test]
 fn signed_out_screen_has_no_install_folder_widget() {
     let rt = runtime_for_scene("signed-out", (1100.0, 720.0));
@@ -230,4 +256,124 @@ fn account_actions_offer_switch_and_logout_without_clear_sign_in_data() {
         assert!(settings.find("settings-logout").is_some());
         assert!(settings.find("settings-clear-signin").is_none());
     }
+}
+
+#[test]
+fn open_modals_trap_focus_and_isolate_background_accessibility() {
+    for (scene, card_key, name, role) in [
+        ("settings", "settings-card", "Settings", "dialog"),
+        (
+            "install-prompt",
+            "install-modal-card",
+            "Install Teamfight Tactics",
+            "dialog",
+        ),
+        (
+            "branches",
+            "region-mismatch-card",
+            "Account region changed",
+            "alert-dialog",
+        ),
+    ] {
+        let mut rt = runtime_for_scene(scene, (1100.0, 720.0));
+        rt.frame(0.0);
+        let tree = rt.accessibility_json();
+        let modal = find_a11y(&tree, card_key)
+            .unwrap_or_else(|| panic!("{scene}: missing modal {card_key} in a11y tree"));
+        assert_eq!(modal["role"], role, "{scene}: modal role");
+        assert_eq!(modal["name"], name, "{scene}: modal name");
+        assert!(
+            has_a11y_state(modal, "modal"),
+            "{scene}: modal must report the modal state"
+        );
+        for background in [
+            "settings-btn",
+            "game-menu-btn",
+            "account-pill",
+            "primary-cta",
+        ] {
+            assert!(
+                find_a11y(&tree, background).is_none(),
+                "{scene}: background element {background} leaked into the a11y tree"
+            );
+        }
+
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            let focus =
+                focused_key(&rt).unwrap_or_else(|| panic!("{scene}: no focused modal control"));
+            assert!(
+                ![
+                    "settings-btn",
+                    "game-menu-btn",
+                    "account-pill",
+                    "primary-cta"
+                ]
+                .contains(&focus.as_str()),
+                "{scene}: focus escaped to background control {focus}"
+            );
+            seen.insert(focus);
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+        assert!(
+            seen.len() >= 2,
+            "{scene}: Tab should cycle controls inside the modal, saw {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn opening_settings_prunes_background_and_outside_press_only_dismisses() {
+    let mut rt = runtime_for_scene("ready", (1100.0, 720.0));
+    rt.frame(0.0);
+    let before = rt.accessibility_json();
+    assert!(find_a11y(&before, "settings-btn").is_some());
+    assert!(find_a11y(&before, "primary-cta").is_some());
+
+    let (sx, sy) = rt.find("settings-btn").expect("settings button");
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    assert!(matches!(rt.state.active_modal, ActiveModal::Settings));
+    assert!(rt.find("settings-card").is_some());
+
+    let open = rt.accessibility_json();
+    assert!(find_a11y(&open, "settings-card").is_some());
+    assert!(find_a11y(&open, "settings-btn").is_none());
+    assert!(find_a11y(&open, "primary-cta").is_none());
+
+    // Pressing the background settings button while the dialog is open
+    // dismisses the dialog instead of activating that button again.
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    assert!(matches!(rt.state.active_modal, ActiveModal::None));
+    assert!(rt.find("settings-card").is_none());
+}
+
+#[test]
+fn focused_modal_controls_activate_from_keyboard() {
+    let mut rt = runtime_for_scene("settings", (1100.0, 720.0));
+    rt.update(|_, tx| tx.focus("launch-keep", true));
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("launch-keep"));
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.on_game_launch(), OnGameLaunch::KeepOpen);
+
+    rt.update(|_, tx| tx.focus("close-quit", true));
+    rt.frame(0.0);
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.close_action(), CloseWindowAction::Quit);
 }

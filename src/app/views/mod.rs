@@ -25,6 +25,7 @@ use std::f32::consts::PI;
 pub fn view(state: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
     cx.foreground(colors::ink());
     cx.press_cursor(Cursor::Pointer);
+    cx.press_on_return();
 
     let screen = resolve_screen(state);
     let art = match screen {
@@ -94,7 +95,7 @@ pub fn view(state: &LauncherState, cx: &mut Cx<LauncherState>) -> El {
                     // Pressable only to dismiss: keep the arrow cursor.
                     .cursor(Cursor::Default)
                     .hit()
-                    .on_press(|s: &mut LauncherState| {
+                    .on_background_press(|s: &mut LauncherState| {
                         s.active_popover = ActivePopover::None;
                     }),
             )

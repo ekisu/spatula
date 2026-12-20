@@ -135,6 +135,7 @@ fn idle_dock(state: &LauncherState, model: &AppModel) -> El {
             row()
                 .key("game-menu-btn")
                 .role("button")
+                .focusable(true)
                 .label("Game options")
                 .hit()
                 .cursor(Cursor::Pointer)
@@ -253,6 +254,7 @@ fn running_dock(state: &LauncherState) -> El {
             row()
                 .key("stop-game-btn")
                 .role("button")
+                .focusable(true)
                 .label("Stop")
                 .hit()
                 .cursor(Cursor::Pointer)
@@ -266,7 +268,7 @@ fn running_dock(state: &LauncherState) -> El {
                 .hover_fill(colors::danger_surface_hover())
                 .border(1.0, colors::danger_border())
                 .press_scale(0.98)
-                .on_press_tx(|s: &mut LauncherState, tx: &mut Tx| {
+                .on_press(|s: &mut LauncherState, tx: &mut Tx| {
                     s.request_stop_game(tx);
                 })
                 .child(icon_stop(14.0, colors::danger()))

@@ -153,6 +153,7 @@ pub(super) fn progress_dock(state: &LauncherState, model: &AppModel) -> El {
                             row()
                                 .key("toggle-details")
                                 .role("button")
+                                .focusable(true)
                                 .label(if state.details_expanded {
                                     "Hide details"
                                 } else {
@@ -186,6 +187,7 @@ pub(super) fn progress_dock(state: &LauncherState, model: &AppModel) -> El {
                             row()
                                 .key("cancel-op")
                                 .role("button")
+                                .focusable(true)
                                 .label("Cancel")
                                 .hit()
                                 .cursor(Cursor::Pointer)
@@ -197,7 +199,7 @@ pub(super) fn progress_dock(state: &LauncherState, model: &AppModel) -> El {
                                 .hover_fill(colors::danger_surface())
                                 .press_fill(colors::danger_surface_hover())
                                 .press_color(colors::danger_hover())
-                                .on_press_tx(|s: &mut LauncherState, tx: &mut Tx| {
+                                .on_press(|s: &mut LauncherState, tx: &mut Tx| {
                                     s.cancel_active_operation(tx);
                                 })
                                 .child(

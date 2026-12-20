@@ -3,17 +3,13 @@ use crate::app::state::{ActiveModal, InstallIntent, LauncherState, RegionNotice}
 use crate::app::theme::{colors, font, icon_close};
 use rune::{Cursor, El, col, el, row, text};
 
-/// Dims the launcher behind a modal; a press outside the card closes it.
+/// Dims the launcher behind a modal. The modal itself owns outside-dismissal so
+/// the backdrop stays visual-only and never becomes an accessible control.
 pub(super) fn modal_scrim(key: &'static str) -> El {
-    // Pressable only to dismiss: keep the arrow instead of the app's press cursor.
     el().key(key)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(colors::modal_scrim())
         .cursor(Cursor::Default)
-        .hit()
-        .on_press(|s: &mut LauncherState| {
-            s.active_modal = ActiveModal::None;
-        })
 }
 
 /// Centers the modal card. The layer stays mounted (and never hit-tests), so the
@@ -40,6 +36,8 @@ pub(super) fn modal_card(
 ) -> El {
     col()
         .key(key)
+        .role("dialog")
+        .label(title)
         .w_full()
         .max_w(width)
         .padding(24.0)
@@ -50,8 +48,13 @@ pub(super) fn modal_card(
         .border(1.0, colors::border_strong())
         .shadow(18.0, 48.0, colors::shadow_dark())
         .cursor(Cursor::Default)
-        .hit()
-        .on_press(|_: &mut LauncherState| {})
+        // Rune makes the whole launcher behind the dialog inert to pointer,
+        // hover, keyboard and assistive technology, traps Tab inside the card,
+        // and dismisses it on Escape or an outside press. Whole-window modality
+        // (rather than `modal_scope`) also reports the ARIA `modal` state.
+        .modal(true, |s: &mut LauncherState| {
+            s.active_modal = ActiveModal::None;
+        })
         // Header
         .child(
             row()
@@ -71,6 +74,7 @@ fn modal_close_button() -> El {
     row()
         .key("modal-close")
         .role("button")
+        .focusable(true)
         .label("Close")
         .hit()
         .cursor(Cursor::Pointer)
@@ -92,6 +96,7 @@ pub(super) fn region_mismatch_modal(notice: RegionNotice) -> El {
         "Account region changed",
         18.0,
     )
+    .role("alertdialog")
     .child(
         col()
             .w_full()
@@ -119,6 +124,7 @@ pub(super) fn region_mismatch_modal(notice: RegionNotice) -> El {
                 row()
                     .key("region-choose-folder")
                     .role("button")
+                    .focusable(true)
                     .label("Choose folder")
                     .hit()
                     .cursor(Cursor::Pointer)

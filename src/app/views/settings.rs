@@ -214,6 +214,7 @@ fn small_danger_button(
     row()
         .key(key)
         .role("button")
+        .focusable(true)
         .label(label)
         .hit()
         .cursor(Cursor::Pointer)
@@ -224,7 +225,7 @@ fn small_danger_button(
         .fill(colors::danger_surface())
         .hover_fill(colors::danger_surface_hover())
         .border(1.0, colors::danger_border())
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(label).font(font(12.5, 600.0)).color(colors::danger()))
 }
 
@@ -256,6 +257,7 @@ fn segment_item(
     row()
         .key(key)
         .role("button")
+        .focusable(true)
         .label(label)
         .hit()
         .cursor(Cursor::Pointer)
@@ -281,7 +283,7 @@ fn segment_item(
                 Color::TRANSPARENT
             },
         )
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(
             text(label)
                 .font(font(12.0, if active { 650.0 } else { 550.0 }))

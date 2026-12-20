@@ -42,6 +42,7 @@ pub(super) fn top_bar(state: &LauncherState, show_account: bool, show_channel: b
             row()
                 .key("account-pill")
                 .role("button")
+                .focusable(true)
                 .label(format!("Account {account}"))
                 .hit()
                 .cursor(Cursor::Pointer)
@@ -88,6 +89,7 @@ pub(super) fn top_bar(state: &LauncherState, show_account: bool, show_channel: b
         row()
             .key("settings-btn")
             .role("button")
+            .focusable(true)
             .label("Settings")
             .hit()
             .cursor(Cursor::Pointer)
@@ -180,6 +182,7 @@ pub(super) fn gold_cta_button(
     let mut btn = row()
         .key(key)
         .role("button")
+        .focusable(true)
         .label(label)
         .hit()
         .cursor(Cursor::Pointer)
@@ -194,7 +197,7 @@ pub(super) fn gold_cta_button(
         .press_scale(0.98)
         .shadow(8.0, 26.0, colors::accent_glow())
         .shadow(4.0, 14.0, colors::shadow_dark())
-        .on_press_tx(on_press);
+        .on_press(on_press);
     if let Some(ic) = icon {
         btn = btn.child(ic);
     }
@@ -214,6 +217,7 @@ pub(super) fn glass_cta_button(
     let mut btn = row()
         .key(key)
         .role("button")
+        .focusable(true)
         .label(label)
         .hit()
         .cursor(Cursor::Pointer)
@@ -230,7 +234,7 @@ pub(super) fn glass_cta_button(
         .border(1.0, colors::border_strong())
         .press_scale(0.98)
         .shadow(6.0, 20.0, colors::shadow_dark())
-        .on_press_tx(on_press);
+        .on_press(on_press);
     if let Some(ic) = icon {
         btn = btn.child(ic);
     }
@@ -245,6 +249,7 @@ pub(super) fn glass_pill_button(
     row()
         .key(key)
         .role("button")
+        .focusable(true)
         .label(label)
         .hit()
         .cursor(Cursor::Pointer)
@@ -258,7 +263,7 @@ pub(super) fn glass_pill_button(
         .press_fill(colors::glass_press())
         .border(1.0, colors::border())
         .press_scale(0.98)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(text(label).font(font(14.0, 600.0)).color(colors::ink()))
 }
 
@@ -297,6 +302,7 @@ pub(super) fn small_glass_button_enabled(
     let base = row()
         .key(key)
         .role("button")
+        .focusable(enabled)
         .label(label)
         .h(36.0)
         .px(14.0)
@@ -304,6 +310,7 @@ pub(super) fn small_glass_button_enabled(
         .radius(10.0)
         .fill(colors::surface_subtle())
         .border(1.0, colors::border())
+        .disabled(!enabled)
         .child(text(label).font(font(12.5, 600.0)).color(if enabled {
             colors::ink()
         } else {
@@ -313,7 +320,7 @@ pub(super) fn small_glass_button_enabled(
         base.hit()
             .cursor(Cursor::Pointer)
             .hover_fill(colors::surface_subtle_hover())
-            .on_press_tx(on_press)
+            .on_press(on_press)
     } else {
         base
     }
