@@ -31,8 +31,10 @@ UI, matchmaking, or gameplay inside TFTClient.
   live acceptance remain incomplete. Keep the native Rune window rather than
   replacing it with a webview renderer unless a demonstrated blocker requires
   revisiting that choice.
-- Rune is pinned to an explicit Git revision in `Cargo.toml` alongside its
-  patched `winit = "=0.30.13"` matching `wry = "=0.55.1"`.
+- Rune is pinned to an explicit Git revision in `Cargo.toml`; no
+  `[patch.crates-io]` entries are needed because Rune no longer vendors
+  `winit`, `wgpu`, `accesskit`, or `parley_engine`. `winit = "=0.30.13"` and
+  `wry = "=0.55.1"` are Spatula's own pins for the embedded-auth browser only.
 - Rust comes from devenv's nightly channel (used to enable the Cranelift codegen
   backend for fast dev builds) and the generated lock file makes each
   checked-out environment reproducible. Test/release builds still run on the

@@ -77,8 +77,10 @@ post-frontend automation.
 ## Publishing a release
 
 1. Set the package version in `Cargo.toml`, update `Cargo.lock` with
-   `check-fast`, and commit both. Keep the Rust nightly in the workflow and
-   flake in sync. When updating Rune, refresh its source hash in `flake.nix`.
+   `check-fast`, and commit both. Keep the Rust nightly in the release workflow,
+   `flake.nix`, and `devenv.lock`'s `rust-overlay` input in sync. When updating
+   Rune, refresh its source hash in `flake.nix` and remove `[patch.crates-io]`
+   entries for any workspace vendor crates Rune has retired.
 2. To rehearse, run **Actions → Linux release → Run workflow** on the desired
    branch. This runs offline tests, builds both packages and checks their
    `--help` output. Download the AppImage from the workflow artifacts for

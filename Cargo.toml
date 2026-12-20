@@ -20,7 +20,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 log = "0.4"
 env_logger = "0.11"
 rsa = { version = "0.9", features = ["pem", "sha2"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "efabe33d6a5978d30e3e839a8b57e0c567672205" }
 rusqlite = { version = "0.40", features = ["bundled"] }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
@@ -70,16 +70,11 @@ opt-level = 3
 codegen-backend = "llvm"
 opt-level = 3
 
+# Rune's CPU-first startup rasterizer uses AVX2 intrinsics Cranelift does not
+# lower yet; keep the live dev window on LLVM like the decoders above.
+[profile.dev.package.rune-cpu-boot]
+codegen-backend = "llvm"
+opt-level = 3
+
 [profile.test]
 debug = 0
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "0eddd235203634f49ea8456ba7fd55e695b6a53f" }

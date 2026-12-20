@@ -15,7 +15,7 @@
         overlays = [ rust-overlay.overlays.default ];
       };
       inherit (pkgs) lib;
-      rust = pkgs.rust-bin.nightly."2026-08-07".minimal;
+      rust = pkgs.rust-bin.nightly."2026-12-18".minimal;
       platform = pkgs.makeRustPlatform { cargo = rust; rustc = rust; };
     in {
       packages.${system}.default = platform.buildRustPackage {
@@ -28,7 +28,7 @@
         };
         cargoLock = {
           lockFile = ./Cargo.lock;
-          outputHashes."rune-0.0.1" = "sha256-MFv+MOrgl5lX80kqBZSWmpx4GmmJwbZyCNw9f5jp2H8=";
+          outputHashes."rune-0.0.1" = "sha256-GKLsPmaMBAucLmBJEYO4t5WQjkXEcj8ciq1hztUSpY0=";
         };
         # rune-text includes fonts from its sibling crate by relative path.
         # Cargo vendoring adds the version to each crate's directory name.
